@@ -1,0 +1,68 @@
+[package]
+name = "kelvac-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kelva compiler CLI, dev server, and project scaffolder"
+
+[lib]
+name = "kelvac_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kelvac"
+path = "src/main.rs"
+
+[features]
+default = ["view-rs", "transport-rs-hyper", "dev-server", "inspect"]
+view-rs = ["dep:kelvac-view-rs"]
+transport-rs-hyper = ["dep:kelvac-transport-rs-hyper"]
+dev-server = [
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:kelva-kbp",
+    "dep:notify",
+    "dep:tokio",
+]
+inspect = ["dep:tokio"]
+
+[dependencies]
+bytes = { workspace = true, optional = true }
+clap.workspace = true
+cliclack.workspace = true
+http = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["http1", "server"], optional = true }
+hyper-util = { workspace = true, optional = true }
+kelva-kbp = { workspace = true, default-features = false, optional = true }
+kelvac-frontend.workspace = true
+kelvac-ir.workspace = true
+kelvac-transport-rs-hyper = { workspace = true, optional = true }
+kelvac-view-rs = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+toml.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/kelvac-{ target }.tar.gz"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/kelvac-{ target }.zip"
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/kelvac-{ target }.zip"
+pkg-fmt = "zip"

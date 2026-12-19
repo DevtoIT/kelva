@@ -1,0 +1,159 @@
+---
+title: Rust backend overview and routing
+description: Wiring kelva::app!(App), holding application state, implementing Routes with PageContext and RouteOutput, error handling, and wrapping KelvaService.
+canonical: https://kelva.dev/docs/backends/rust
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Rust backend overview and routing
+
+The Rust backend connects generated SSR views and transport dispatch to your application struct with `kelva::app!`, `Routes`, and `kelva_hyper::Server`.
+
+## Wiring `kelva::app!(App)` and state
+
+In `server/src/main.rs`, import the prelude, invoke `kelva::app!(App)`, and define your `App` struct:
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kelva_hyper::prelude::*;
+
+kelva::app!(App);
+
+#[derive(Debug, Default)]
+struct App {
+    requests: AtomicU64,
+}
+
+impl Routes for App {
+    async fn index(&self, _ctx: &mut PageContext<'_>) -> Result<HomeProps> {
+        let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(HomeProps {
+            message: format!("Request #{count}"),
+        })
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    Server::new(App::default())
+        .static_assets(static_assets!("../web/dist"))
+        .public_assets(static_assets!("../web/public"))
+        .serve()
+        .await
+}
+```
+
+`kelva::app!(App)` expands to `kelva::app!("../gen", App)` and does four things:
+
+1. Includes `../gen/views.gen.rs` as `pub mod views` and `../gen/transport.gen.rs` as `pub mod transport` (relative to `CARGO_MANIFEST_DIR`).
+2. Re-exports `transport::Routes` and `views::props::*` into the current module.
+3. Invokes `transport::bind_app!(App)`, generating internal action glue (`__KelvaActions`) and implementing `kelva_hyper::KelvaService` for `App`.
+
+If your generated files live in a different directory, pass it explicitly: `kelva::app!("custom/gen", App);`. Your `App` struct must be `Send + Sync + 'static` and typically holds database pools, configuration, `Vault<T>` instances, or shared `Arc` state.
+
+## Implementing `Routes`
+
+`kelvac-transport-rs-hyper` generates one async method on `Routes` for each route, layout with props, and `<AsyncBoundary>` child component:
+
+- **Static routes with `EmptyProps`**: Receive a default implementation returning `Ok(EmptyProps {})`. You can leave `impl Routes for App {}` empty when all routes are static.
+- **Dynamic path parameters**: Routes like `users/[id]/index.tsx` generate a typed parameter struct (for example, `UsersIdParams { pub id: String }`) passed before `ctx`.
+- **Layout and boundary loaders**: Layouts with props and `<AsyncBoundary>` children generate their own async methods on `Routes` taking `ctx: &mut PageContext<'_>`.
+
+## `PageContext` and `RouteOutput`
+
+Every loader receives `ctx: &mut PageContext<'_>`:
+
+| Method | Purpose |
+| --- | --- |
+| `ctx.headers()` | Read incoming HTTP request headers |
+| `ctx.uri()` / `ctx.query()` | Read the request URI or raw query string |
+| `ctx.swap_depth()` | Active layout swap depth (`0` on full load, shared layout prefix on soft nav) |
+| `ctx.actor_hash()` | 32-byte client actor hash for handle binding |
+| `ctx.response_headers()` / `response_headers_mut()` | Inspect or mutate outgoing response headers |
+| `ctx.set_cookie(val)` | Append a `Set-Cookie` header (forces `Cache-Control: no-store`) |
+| `ctx.seal*` / `ctx.mint_vault*` | Mint stateless or Vault `SealedHandle<T>` tokens |
+| `ctx.ssr()` | Access the underlying `&mut SsrContext` |
+
+Routes that support dynamic head or redirects return `Result<RouteOutput<Props>>`:
+
+```rust
+use kelva::http::{HeaderValue, header};
+use kelva_hyper::prelude::*;
+
+impl Routes for App {
+    async fn article(
+        &self,
+        params: ArticleSlugParams,
+        _ctx: &mut PageContext<'_>,
+    ) -> Result<RouteOutput<ArticleProps>> {
+        if params.slug == "legacy" {
+            return Ok(RouteOutput::temporary_redirect("/docs"));
+        }
+
+        let head = DocumentHead::with_title(format!("Article: {}", params.slug))
+            .with_description("Loaded dynamically from Rust.")
+            .with_canonical(format!("https://example.com/articles/{}", params.slug));
+
+        let output = RouteOutput::with_head(ArticleProps { slug: params.slug }, head)
+            .with_status(StatusCode::OK)
+            .with_header(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            );
+
+        Ok(output)
+    }
+}
+```
+
+`RouteOutput<P>` implements `From<P>` and provides `new(props)`, `with_head(props, head)`, `redirect(status, location)`, `temporary_redirect(location)` (`302`), `see_other(location)` (`303`), `with_status(status)`, `with_header(name, value)`, and `map_props(f)`.
+
+## Error handling and 5xx masking
+
+`kelva::Error` pairs an `http::StatusCode`, a message string, and an optional boxed source error. Constructors include `Error::bad_request`, `Error::unauthorized`, `Error::forbidden`, `Error::not_found`, `Error::internal`, `Error::with_status`, `Error::with_source`, and `Error::internal_with_source`.
+
+`Error` implements `From` for `StatusCode`, `HandleError`, `SsrHandleError`, `std::io::Error`, `VaultError`, and `RpcDispatchError`, so `?` works directly inside loaders and actions.
+
+<Callout variant="note" title="5xx error masking">
+`Error::public_message()` returns the error message for `4xx` responses, but replaces all `5xx` messages with the canonical HTTP reason phrase (such as `"Internal Server Error"`) so internal details are never leaked to clients.
+</Callout>
+
+## Wrapping `KelvaService` for custom endpoints or middleware
+
+`kelva` does not impose a generic Tower middleware stack. To add custom HTTP endpoints, request logging, or auth checks around generated routes, wrap `Arc<App>` in a struct implementing `KelvaService` and delegate unmatched requests to `self.app`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use kelva::http::{Method, Request, Response, StatusCode};
+use kelva::transport::{SsrStreamBody, status_text_response};
+use kelva_hyper::Incoming;
+use kelva_hyper::prelude::*;
+
+struct CustomService {
+    app: Arc<App>,
+}
+
+impl KelvaService for CustomService {
+    fn default_asset_base(&self) -> &'static str {
+        self.app.default_asset_base()
+    }
+
+    fn handle(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        runtime: Arc<ServerRuntime>,
+    ) -> Pin<Box<dyn Future<Output = Response<SsrStreamBody>> + Send>> {
+        if *req.method() == Method::GET && req.uri().path() == "/api/ping" {
+            return Box::pin(async { status_text_response(StatusCode::OK, "pong") });
+        }
+        Arc::clone(&self.app).handle(req, runtime)
+    }
+}
+```
+
+Pass `CustomService { app: Arc::new(App::default()) }` to `Server::new(...)`. All `kelva-hyper` features (static assets, response caching, security headers, compression, panic catching) still wrap your custom service.

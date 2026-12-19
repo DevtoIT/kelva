@@ -1,0 +1,50 @@
+{
+	"name": "@kelva/router",
+	"version": "0.1.0",
+	"description": "Client router and streaming navigation transport for Kelva.",
+	"license": "ISC",
+	"homepage": "https://github.com/devtoit/kelva",
+	"bugs": {
+		"url": "https://github.com/devtoit/kelva/issues"
+	},
+	"keywords": [
+		"kelva",
+		"router",
+		"routing",
+		"streaming",
+		"navigation"
+	],
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/devtoit/kelva.git",
+		"directory": "packages/router"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"engines": {
+		"node": ">=22"
+	},
+	"type": "module",
+	"sideEffects": false,
+	"files": [
+		"dist",
+		"LICENSE"
+	],
+	"peerDependencies": {
+		"@kelva/core": "workspace:^"
+	},
+	"devDependencies": {
+		"@kelva/core": "workspace:*"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./stream": {
+			"types": "./dist/stream.d.ts",
+			"import": "./dist/stream.js"
+		}
+	}
+}

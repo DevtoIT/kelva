@@ -1,0 +1,236 @@
+/* SVG schematic drawings and timing diagrams */
+svg.draw {
+	display: block;
+	width: 100%;
+	max-width: 100%;
+	height: auto;
+}
+
+.draw text {
+	font-family: var(--font-mono);
+	font-size: 11px;
+	fill: var(--text);
+}
+
+.draw .t1 {
+	font-family: var(--font-sans);
+	font-weight: 600;
+	font-size: 14px;
+	fill: var(--ink);
+}
+
+.draw .t2 {
+	font-family: var(--font-sans);
+	font-weight: 600;
+	font-size: 11px;
+	letter-spacing: 0.08em;
+	fill: var(--ink);
+}
+
+.draw .sub {
+	font-size: 10.5px;
+	fill: var(--dim);
+}
+
+.draw .box {
+	fill: var(--paper);
+	stroke: var(--ink);
+	stroke-width: 1.4;
+}
+
+.draw .box2 {
+	fill: var(--th);
+	stroke: var(--ink);
+	stroke-width: 1;
+}
+
+.draw .boxa {
+	fill: var(--accent-tint);
+	stroke: var(--accent);
+	stroke-width: 1.5;
+}
+
+.draw .ln {
+	fill: none;
+	stroke: var(--ink);
+	stroke-width: 1.3;
+}
+
+.draw .lna {
+	fill: none;
+	stroke: var(--accent);
+	stroke-width: 1.5;
+}
+
+.draw .dash {
+	fill: none;
+	stroke: var(--ink);
+	stroke-width: 1;
+	stroke-dasharray: 5 4;
+}
+
+.draw .hair {
+	fill: none;
+	stroke: var(--dim);
+	stroke-width: 0.8;
+}
+
+.draw .fk {
+	fill: var(--ink);
+}
+
+.draw .fa {
+	fill: var(--accent);
+}
+
+.draw .bg {
+	fill: var(--paper);
+}
+
+/* Timing diagram lanes */
+.td text {
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	fill: var(--text);
+}
+
+.td .rl {
+	font-family: var(--font-sans);
+	font-weight: 600;
+	font-size: 13px;
+	fill: var(--ink);
+}
+
+.td .rs {
+	font-size: 10px;
+	fill: var(--dim);
+}
+
+.td .kd {
+	font-family: var(--font-sans);
+	font-weight: 600;
+	font-size: 11px;
+	letter-spacing: 0.05em;
+	fill: var(--ink);
+}
+
+.td .tt,
+.td .lab {
+	font-size: 10px;
+	fill: var(--dim);
+}
+
+.td .labx {
+	font-size: 10.5px;
+	fill: var(--accent);
+	font-weight: 600;
+}
+
+.td .wv {
+	fill: none;
+	stroke: var(--ink);
+	stroke-width: 1.6;
+	stroke-linejoin: miter;
+}
+
+.td .wx {
+	fill: none;
+	stroke: var(--accent);
+	stroke-width: 2;
+}
+
+.td .pf {
+	fill: var(--info-bg);
+	stroke: var(--info);
+	stroke-width: 1;
+}
+
+.td .cache {
+	fill: var(--ok-bg);
+	stroke: var(--ok);
+	stroke-width: 1;
+}
+
+.td .exec {
+	fill: var(--accent-tint);
+	stroke: var(--accent);
+	stroke-width: 1.4;
+}
+
+.td .idle {
+	stroke: var(--rule);
+	stroke-width: 1.2;
+}
+
+.td .sep {
+	stroke: var(--rule2);
+	stroke-width: 1;
+}
+
+.td .evl {
+	stroke: var(--ink);
+	stroke-width: 0.9;
+	stroke-dasharray: 3 3;
+	opacity: 0.65;
+}
+
+.td .ph {
+	stroke: var(--accent);
+	stroke-width: 1.8;
+	transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.td .td-in {
+	transform-box: fill-box;
+	transform-origin: left center;
+	animation: td-bar-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes td-bar-in {
+	from {
+		opacity: 0;
+		transform: scaleX(0);
+	}
+	to {
+		opacity: 1;
+		transform: scaleX(1);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.td .ph {
+		transition: none;
+	}
+	.td .td-in {
+		animation: none;
+	}
+}
+
+.td .ax {
+	stroke: var(--ink);
+	stroke-width: 1;
+}
+
+/* Score scale bars */
+.score-bar * {
+	vector-effect: non-scaling-stroke;
+}
+
+.score-bar .bar {
+	stroke: var(--ink);
+	stroke-width: 1;
+}
+
+.score-bar .band {
+	fill: var(--th);
+}
+
+.score-bar .good {
+	fill: var(--accent-tint);
+	stroke: var(--accent);
+	stroke-width: 1;
+}
+
+.score-bar .mk {
+	fill: var(--accent);
+}

@@ -1,0 +1,86 @@
+---
+title: Assets, styling, and security
+description: Configure asset delivery modes, public static files, route-scoped CSS, precompressed assets, security headers, CSP, and HTTP Link preloads.
+canonical: https://kelva.dev/docs/assets-security
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Assets, styling, and security
+
+Kelva separates compiled client bundles (`/_kv/*`), static public files, route-scoped CSS, and HTTP security headers so pages paint cleanly without runtime asset lookups.
+
+## Asset delivery modes
+
+Layer 2 applications support three strategies for serving compiled frontend assets (`web/dist/`):
+
+| Strategy | Where assets live | How requests are served | When to use |
+| :--- | :--- | :--- | :--- |
+| `self-hosted` | Disk directory (`web/dist/`) | Backend serves `/_kv/*` from disk | Container or VM deployments where assets ship alongside the binary |
+| `embedded` | Compiled into the server binary | Backend serves `/_kv/*` from memory | Single-binary deployments (such as distroless containers) with no runtime filesystem dependency |
+| `cdn` | External object store or CDN | HTML points asset URLs to `KELVA_ASSET_BASE`; backend static serving disabled | High-traffic deployments offloading static bandwidth to an edge CDN |
+
+In `kelva.toml`, `[build].chunk_base` sets the default URL prefix (default `"/_kv/"`). At runtime, set `KELVA_ASSET_BASE` to override the prefix (for example, `https://cdn.example.com/_kv/`) and set `KELVA_SERVE_STATIC=0` when an external CDN serves those files.
+
+## Public static files (`public_assets`)
+
+Files placed in `web/public/` (such as `favicon.ico`, `favicon.svg`, `robots.txt`, `sitemap.xml`, or static JSON indexes) are served at the site root (`/robots.txt`, `/favicon.svg`) rather than under `chunk_base`.
+
+Configure your server to mount both `web/dist` (compiled chunks under `chunk_base`) and `web/public` (root-relative static files). For Rust + Hyper wiring (`static_assets!`, `embed_dir!`, and `Server::public_assets`), see [`kelva-hyper` server](/docs/backends/rust/server).
+
+## Precompressed assets
+
+`@kelva/vite` automatically emits precompressed `.br` (Brotli), `.gz` (Gzip), and `.zst` (Zstandard) siblings alongside compiled JS, CSS, and HTML outputs during `vite build`.
+
+- The server negotiates `Accept-Encoding` (`zstd`, `br`, `gzip`) and streams the matching precompressed file directly with `Content-Encoding` and `Vary: Accept-Encoding`, avoiding per-request compression CPU cost.
+- Hashed assets under `/_kv/*` are safe to cache with `Cache-Control: public, max-age=31536000, immutable`.
+
+## Route-scoped CSS and inlining
+
+Import CSS files from layouts, routes, or components (`import '../global.css'`, `import '../../prose.css'`).
+
+- `kelvac` records which stylesheets each route and layout imports in `gen/kelva-manifest.json`.
+- On SSR, the server emits only the stylesheet links required by the matched route and its active layout chain.
+- In `web/vite.config.ts`, set `inlineCssThreshold` (bytes) on `kelva({ mode: 'ssr', inlineCssThreshold: 18_000 })` to inline small stylesheets directly into `<style>` tags during SSR, eliminating render-blocking CSS round trips before First Contentful Paint.
+- Tailwind CSS v4 works across all three layers via `@tailwindcss/vite` registered before `kelva(...)` in `vite.config.ts`.
+
+## HTTP `Link` preload headers and font preloading
+
+To let the browser discover critical fonts or assets before parsing HTML, add preload links to your default or per-route `DocumentHead`.
+
+- Font preloads emit both `<link rel="preload" as="font" crossorigin>` in `<head>` and matching HTTP `Link` response headers where supported by the transport.
+- Pair preloaded variable fonts with fallback metric adjustment (such as `fontaine`) to keep Cumulative Layout Shift (`CLS`) at `0.000`.
+
+## Security headers and CSP
+
+Configure security headers at the server layer so every HTML, stream, and static response carries consistent browser protections.
+
+Default security headers in Kelva's transport layer:
+
+| Header | Default value | Purpose |
+| :--- | :--- | :--- |
+| `X-Content-Type-Options` | `nosniff` | Prevents MIME-type sniffing |
+| `Referrer-Policy` | `strict-origin-when-cross-origin` | Limits cross-origin referrer leakage |
+| `X-Frame-Options` | `SAMEORIGIN` | Blocks cross-origin clickjacking |
+| `Cross-Origin-Opener-Policy` | `same-origin` | Isolates the browsing context group |
+| `Strict-Transport-Security` | Opt-in (`max-age=63072000; includeSubDomains`) | Enforces HTTPS on subsequent visits |
+| `Content-Security-Policy` | Opt-in | Restricts script, style, worker, and connect origins |
+
+### Recommended CSP directives for Kelva
+
+A strict Layer 2 CSP needs:
+
+- `script-src 'self' 'unsafe-inline'` if you inline the compact loader (`inlineLoader: true`) or a pre-paint theme script; otherwise `script-src 'self'`.
+- `style-src 'self' 'unsafe-inline'` when using `inlineCssThreshold` or inline `style` attributes.
+- `worker-src 'self'` when background chunk prefetching (`prefetch-worker.js` and `prefetch-sw.js`) is enabled.
+- `connect-src 'self'` for `KVRQ` RPC (`/_kv/rpc`), soft navigation (`x-kelva-stream: 1`), and background prefetch requests.
+
+```
+default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'
+```
+
+<Callout variant="warning" title="Cookies over HTTPS">
+Keep `[transport].secure_cookie = true` (the default in `kelva.toml`) in production so Kelva client identity cookies always carry the `Secure` attribute.
+</Callout>
+
+For `kelva-hyper` builder methods (`SecurityHeaders`, `DocumentHead`, `StaticResponseCache`, and compression), see [`kelva-hyper` server](/docs/backends/rust/server).

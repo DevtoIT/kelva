@@ -1,0 +1,73 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+min_version = "2026.12.0"
+
+[settings]
+experimental = true
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+biome = "2.6.11"
+node = "26.15.1"
+pnpm = "12.30.1"
+
+[task_config]
+includes = [
+  ".mise/lint.toml",
+  ".mise/packages.toml",
+  ".mise/release.toml",
+]
+
+[tasks.build]
+description = "Build JS packages and Rust workspace"
+depends = ["js:build", "rust:build"]
+
+[tasks.typecheck]
+description = "Typecheck JS packages, root configs, site web, e2e, and testbeds"
+depends = ["root:typecheck", "core:typecheck", "router:typecheck", "vite:typecheck", "create-kelva:typecheck", "site:web:typecheck", "e2e:typecheck", "e2e:testbed:web:typecheck", "e2e:testbed:mpa:typecheck", "e2e:testbed:spa:typecheck"]
+
+[tasks.lint]
+description = "Lint and format-check JS and Rust"
+depends = ["js:lint", "rust:lint"]
+
+[tasks."lint:fix"]
+description = "Lint and auto-fix JS and Rust"
+depends = ["js:lint:fix", "rust:lint:fix"]
+
+[tasks.check]
+description = "Run lint, typecheck, and changelog validation"
+depends = ["lint", "typecheck", "changelog:validate"]
+
+[tasks."site:index"]
+description = "Generate docs TOC and static search index"
+run = "node apps/site/scripts/gen-docs-index.ts"
+
+[tasks."site:dev"]
+description = "Run the site in dev mode"
+depends = ["build", "site:index"]
+dir = "apps/site"
+run = "../../target/debug/kelvac dev"
+
+[tasks."site:build"]
+description = "Build the site and check the server crate"
+depends = ["build", "site:index"]
+dir = "apps/site"
+run = [
+  "../../target/debug/kelvac build",
+  "pnpm --dir web exec vite build",
+  "cargo check --manifest-path server/Cargo.toml",
+]
+
+[tasks."e2e:contracts"]
+description = "Run CLI, external plugin, scaffolder, and dev server contract tests"
+depends = ["build"]
+run = "pnpm --filter @kelva/e2e run test:contracts"
+
+[tasks."e2e:browser"]
+description = "Run browser behavior and kelvac inspect invariant tests"
+depends = ["build"]
+run = "pnpm --filter @kelva/e2e run test:browser"
+
+[tasks.e2e]
+description = "Run all end-to-end contract and browser tests"
+depends = ["build"]
+run = "pnpm --filter @kelva/e2e run test"

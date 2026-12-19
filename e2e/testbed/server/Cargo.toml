@@ -1,0 +1,32 @@
+[package]
+name = "kelva-testbed"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "ISC"
+publish = false
+
+[dependencies]
+kelva = { path = "../../../crates/runtime/kelva" }
+kelva-hyper = { path = "../../../crates/runtime/kelva-hyper" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+too_many_lines = "allow"

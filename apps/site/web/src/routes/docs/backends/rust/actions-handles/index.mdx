@@ -1,0 +1,226 @@
+---
+title: Rust actions, handles, and Vault
+description: Defining #[kelva::action] methods, Rust boundary type rules, RequestContext, HandlePayload, SealedHandle, Vault<T>, and Keyring rotation.
+canonical: https://kelva.dev/docs/backends/rust/actions-handles
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Rust actions, handles, and Vault
+
+This page covers the Rust APIs behind [server actions](/docs/actions) and [sealed handles](/docs/server-handles).
+
+## Defining `#[kelva::action]` methods
+
+Annotate methods inside `impl App` with `#[kelva::action]` (or `#[action]` when using `kelva_hyper::prelude::*`):
+
+```rust
+impl App {
+    #[kelva::action]
+    fn submit_note(name: String, message: String) -> String {
+        format!("saved:{name}:{message}")
+    }
+
+    #[kelva::action]
+    async fn save_profile(
+        &self,
+        req: &mut RequestContext,
+        display_name: String,
+    ) -> Result<bool> {
+        req.set_cookie("profile_updated=1; Path=/; HttpOnly; SameSite=Lax")?;
+        Ok(!display_name.is_empty())
+    }
+}
+```
+
+Rules for `#[kelva::action]`:
+
+- The attribute takes **no arguments** (`#[kelva::action(foo)]` is a compile error) and can only be placed on a `fn` item.
+- Methods can be static (`fn foo(...)`) or take `&self`, and can be sync or `async`.
+- An optional `req: &RequestContext` or `req: &mut RequestContext` parameter injects request metadata, response header/cookie mutation, and handle helpers. It is omitted from the generated TypeScript signature.
+- Return type can be `T` or `kelva::Result<T>`.
+- List every Rust file containing `#[kelva::action]` under `[view].actions` in `kelva.toml`.
+
+## Rust boundary type rules and pitfalls
+
+`kelvac-view-rs` inspects action signatures and local `struct`/`enum` definitions in scanned action files.
+
+| Rust type | Wire / TS mapping | Notes |
+| --- | --- | --- |
+| `bool`, `i32`, `i64`, `f64` | `boolean`, `i32`, `i64`, `f64` | Exact scalar width |
+| `String`, `&str` | `string` | UTF-8 |
+| `Vec<u8>`, `&[u8]` | `Uint8Array` | Raw binary slice |
+| `TrustedHtml` | `TrustedHtml` | Pre-sanitized HTML string |
+| `Option<T>` | `T \| null` | Nested `Option<Option<T>>` is rejected |
+| `Vec<T>` | `T[]` | List |
+| `BTreeMap<K, V>` | `Map<K, V>` | Deterministic ordering |
+| `BTreeSet<T>` | `Set<T>` | Deterministic ordering |
+| `(A, B, ...)` | `[A, B, ...]` | Non-empty tuples only |
+| `ServerHandle<Tag>` | `ServerHandle<'Tag'>` | Used by both stateless and Vault actions; requires a named tag type |
+| Local `struct` / `enum` | TS `interface` / discriminated union | Names must be unique across scanned files |
+
+<Callout variant="warning" title="Rejected Rust types in #[kelva::action]">
+`kelvac` rejects these types at build time with a clear diagnostic:
+- `()` (unit): return `bool` or a serializable value instead.
+- `HashMap` / `HashSet`: use `BTreeMap` / `BTreeSet` for deterministic iteration.
+- `Box<T>`: pass `T` directly.
+- `Cow<'_, T>`: use `String` or `&str`.
+- Nested `Option<Option<T>>`.
+</Callout>
+
+## `RequestContext`
+
+Inside an action, `RequestContext` provides:
+
+- `req.headers()`, `req.uri()`, `req.query()`, `req.actor_hash()`, `req.handle_codec()`.
+- `req.response_headers()`, `req.response_headers_mut()`, `req.set_cookie(val)` (appends `Set-Cookie`).
+- Stateless handle opening: `req.open(&handle)` and `req.open_for_user(&handle, user_id)`.
+- Vault handle access: `req.with_vault`, `req.with_vault_mut`, `req.get_vault_cloned`, `req.remove_vault`, plus `*_for_user` variants for user-bound handles.
+
+## Stateless handles: `HandlePayload` and `SealedHandle<T>`
+
+Implement `HandlePayload` for types encrypted into stateless tokens:
+
+```rust
+#[derive(Debug, Clone)]
+struct SessionToken {
+    user_id: u64,
+    role: String,
+}
+
+impl HandlePayload for SessionToken {
+    const SCHEMA_ID: u16 = schema_id("SessionToken");
+
+    fn encode_handle(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(8 + self.role.len());
+        buf.extend_from_slice(&self.user_id.to_le_bytes());
+        buf.extend_from_slice(self.role.as_bytes());
+        buf
+    }
+
+    fn decode_handle(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 8 {
+            return None;
+        }
+        let user_id = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+        let role = std::str::from_utf8(&bytes[8..]).ok()?.to_owned();
+        Some(Self { user_id, role })
+    }
+}
+```
+
+Seal during SSR in `Routes` and open in an action:
+
+```rust
+impl Routes for App {
+    async fn actions(&self, ctx: &mut PageContext<'_>) -> Result<ActionsProps> {
+        let session = ctx.seal_with_ttl(
+            &SessionToken {
+                user_id: 42,
+                role: "editor".to_owned(),
+            },
+            300,
+        )?;
+        Ok(ActionsProps {
+            session: session.cast(),
+        })
+    }
+}
+
+impl App {
+    #[kelva::action]
+    fn verify_session(
+        &self,
+        req: &RequestContext,
+        token: ServerHandle<SessionToken>,
+    ) -> Result<String> {
+        let session = req.open(&token)?;
+        Ok(format!("{}:{}", session.user_id, session.role))
+    }
+}
+```
+
+<Callout variant="tip" title="Why .cast() is needed on SealedHandle">
+Generated props structs in `views.gen.rs` erase the Rust phantom type to `SealedHandle<()>`. Call `session.cast()` when assigning a typed `SealedHandle<SessionToken>` into a generated props struct. On the action side, generated dispatch casts incoming `ServerHandle<()>` to your typed `ServerHandle<SessionToken>` automatically.
+</Callout>
+
+To bind a handle to an application user ID instead of the browser cookie, seal with `ctx.seal_for_user(&payload, user_id.as_bytes(), ttl_secs)` and open with `req.open_for_user(&token, user_id.as_bytes())`. Mixing client-bound and user-bound calls fails with `401 Unauthorized`.
+
+## Stateful handles: `Vault<T>` and `VaultPayload`
+
+Implement `VaultPayload` (`Send + Sync + 'static`) and store a `Vault<T>` on `App`:
+
+```rust
+#[derive(Debug, Clone)]
+struct DraftState {
+    counter: i32,
+    note: String,
+}
+
+impl VaultPayload for DraftState {
+    const SCHEMA_ID: u16 = schema_id("DraftState");
+}
+
+#[derive(Debug, Default)]
+struct App {
+    vault: Vault<DraftState>,
+}
+
+impl Routes for App {
+    async fn editor(&self, ctx: &mut PageContext<'_>) -> Result<EditorProps> {
+        let token = ctx.mint_vault_with(
+            &self.vault,
+            DraftState {
+                counter: 1,
+                note: "draft".to_owned(),
+            },
+            300,
+        )?;
+        Ok(EditorProps {
+            draft: token.cast(),
+        })
+    }
+}
+
+impl App {
+    #[kelva::action]
+    fn increment_draft(
+        &self,
+        req: &RequestContext,
+        token: ServerHandle<DraftState>,
+    ) -> Result<i32> {
+        req.with_vault_mut(&self.vault, &token, |entry| {
+            entry.counter = entry.counter.saturating_add(1);
+            entry.counter
+        })
+    }
+}
+```
+
+`Vault<T>` uses 32 internal `RwLock` shards, defaults to `DEFAULT_MAX_VAULT_ENTRIES = 100_000` (configurable via `Vault::with_max_entries(node_id, max)`), and reads `KELVA_NODE_ID` in `Vault::default()` (fallback `1`).
+
+- Full vault returns `VaultError::CapacityExceeded` -> `503 Service Unavailable`.
+- Wrong node returns `VaultError::WrongNode` -> `409 Conflict`.
+- Missing entry returns `VaultError::NotFound` -> `404 Not Found`.
+- Call `vault.evict_expired(now_unix())` periodically if you want eager cleanup beyond lazy per-shard eviction.
+
+## `Keyring` rotation
+
+By default, `kelva-hyper` constructs a single-key `Keyring` (key ID `1`) from `KELVA_SECRET_KEY`. For zero-downtime key rotation, configure `Keyring` explicitly:
+
+```rust
+use kelva::Keyring;
+use kelva_hyper::prelude::*;
+
+let mut keyring = Keyring::new(1, old_key_bytes);
+keyring.rotate(2, new_key_bytes);
+// New handles and cookies are sealed with key_id 2;
+// existing tokens sealed with key_id 1 still verify.
+
+Server::new(App::default())
+    .keyring(keyring)
+    .serve()
+    .await?;
+```
+
+`Keyring::remove_key(id)` removes retired keys and returns `false` if you try to remove the active key.

@@ -1,0 +1,20 @@
+[package]
+name = "kelvac-transport-rs-hyper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hyper HTTP transport compiler plugin for Kelva."
+
+[[bin]]
+name = "kelvac-transport-rs-hyper"
+path = "src/main.rs"
+
+[dependencies]
+kelvac-ir.workspace = true
+kelvac-rs-common.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

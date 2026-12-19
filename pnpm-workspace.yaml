@@ -1,0 +1,7 @@
+packages:
+  - 'packages/*'
+  - 'apps/*/web'
+  - 'e2e'
+  - 'e2e/testbed/web'
+  - 'e2e/testbed/mpa'
+  - 'e2e/testbed/spa'

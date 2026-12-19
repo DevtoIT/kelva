@@ -1,0 +1,11 @@
+.git
+node_modules
+**/node_modules
+target
+apps/site/server/target
+apps/site/gen
+apps/site/web/dist
+e2e
+.idea
+*.log
+.DS_Store

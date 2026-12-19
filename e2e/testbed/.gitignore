@@ -1,0 +1,6 @@
+gen/
+server/target/
+web/dist/
+web/src/rpc.gen.ts
+mpa/dist/
+spa/dist/

@@ -1,0 +1,134 @@
+{
+	"$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true
+	},
+	"files": {
+		"ignoreUnknown": true,
+		"includes": [
+			"**",
+			"!!**/dist",
+			"!!**/node_modules",
+			"!!**/*.md",
+			"!!**/pnpm-lock.yaml",
+			"!!**/public/**/*.svg"
+		]
+	},
+	"formatter": {
+		"enabled": true,
+		"indentStyle": "tab",
+		"lineWidth": 180,
+		"expand": "never",
+		"bracketSpacing": true,
+		"delimiterSpacing": false,
+		"bracketSameLine": true,
+		"attributePosition": "auto",
+		"trailingNewline": true
+	},
+	"linter": {
+		"enabled": true,
+		"domains": {
+			"types": "all",
+			"tailwind": "all"
+		},
+		"rules": {
+			"preset": "recommended",
+			"style": {
+				"useImportType": {
+					"level": "error",
+					"options": {
+						"style": "separatedType"
+					}
+				}
+			},
+			"suspicious": {
+				"noEmptySource": {
+					"level": "warn",
+					"options": {
+						"allowComments": true
+					}
+				}
+			},
+			"nursery": {
+				"noDuplicateMapKeys": "error"
+			}
+		}
+	},
+	"javascript": {
+		"formatter": {
+			"quoteStyle": "single",
+			"operatorLinebreak": "after",
+			"arrowParentheses": "always",
+			"semicolons": "always",
+			"trailingCommas": "all"
+		}
+	},
+	"json": {
+		"formatter": {
+			"expand": "always"
+		}
+	},
+	"yaml": {
+		"formatter": {
+			"quoteStyle": "single"
+		}
+	},
+	"css": {
+		"parser": {
+			"tailwindDirectives": true
+		}
+	},
+	"assist": {
+		"enabled": true,
+		"actions": {
+			"source": {
+				"organizeImports": {
+					"level": "on",
+					"options": {
+						"groups": [
+							{
+								"type": true,
+								"source": [
+									":URL:",
+									":NODE:",
+									":BUN:",
+									":PACKAGE_WITH_PROTOCOL:",
+									":PACKAGE:"
+								]
+							},
+							":BLANK_LINE:",
+							{
+								"type": false,
+								"source": [
+									":URL:",
+									":NODE:",
+									":BUN:",
+									":PACKAGE_WITH_PROTOCOL:",
+									":PACKAGE:"
+								]
+							},
+							":BLANK_LINE:",
+							{
+								"type": true,
+								"source": [
+									":ALIAS:",
+									":PATH:"
+								]
+							},
+							":BLANK_LINE:",
+							{
+								"type": false,
+								"source": [
+									":ALIAS:",
+									":PATH:"
+								]
+							}
+						]
+					}
+				}
+			}
+		}
+	}
+}

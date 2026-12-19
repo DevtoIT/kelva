@@ -1,0 +1,129 @@
+---
+title: Performance inspection
+description: Record network waterfalls, streamed HTML chunks, Web Vitals, Perfetto traces, and Kelva source attribution with kelvac inspect.
+canonical: https://kelva.dev/docs/inspect
+---
+
+# Performance inspection
+
+`kelvac inspect` is a built-in profiler in the `kelvac` binary. It launches a local Chromium-based browser over Chrome DevTools Protocol (CDP), routes traffic through an in-process shaping proxy, and records factual page load and interaction metrics.
+
+`kelvac inspect` does not enforce built-in pass or fail rules. Read the terminal report directly or assert your own budgets against the `--json` output in CI.
+
+## Prerequisites
+
+`kelvac inspect` requires a local installation of Chrome, Chromium, Edge, or Brave. It checks standard paths on macOS, Linux, and Windows.
+
+To pick a specific executable, pass `--chrome <path>` or set `KELVA_CHROME`.
+
+## Basic usage
+
+Inspect a local server or any remote URL:
+
+```bash
+kelvac inspect http://127.0.0.1:4173/store/shoes \
+  --network slow-3g \
+  --cpu 4 \
+  --do "wait load" \
+  --do "click button#add-to-bag" \
+  --do "scroll-to footer" \
+  --do "hover a[href='/cart']" \
+  --do "click a[href='/cart']" \
+  --trace ./debug/shoes-trace.json
+```
+
+When `kelva.toml` is present in the working directory (or passed with `-c <path>`), `kelvac inspect` loads `kelva-manifest.json` and `asset-manifest.json` automatically. It maps `/_kv/*` chunks, `[data-kv-mount]` attributes, and `[data-kv-slot]` elements back to source files, routes, and mount triggers.
+
+Without `kelva.toml`, `kelvac inspect` still captures network traffic, CDP events, and DOM metrics for any URL.
+
+## CLI options
+
+Syntax: `kelvac [--json] [-c <kelva.toml>] inspect <url> [options]`.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `-c <path>` | Auto-detected `kelva.toml` | Global flag. Config path for manifest source attribution |
+| `--json` | Off | Global flag. Print `FlightRecord` or `DiffReport` JSON to stdout |
+| `--network <profile>` | `fast` | Shaping profile: `fast`, `fast-4g`, `slow-3g`, or `high-rtt` |
+| `--rtt-ms <ms>` | From profile | Custom round-trip latency in milliseconds |
+| `--down-kbps <kbps>` | From profile | Custom download bandwidth limit in kbps |
+| `--up-kbps <kbps>` | From profile | Custom upload bandwidth limit in kbps |
+| `--cpu <rate>` | `1.0` | CPU slowdown multiplier applied via CDP |
+| `--viewport <WxH>` | `1280x800` | Viewport width and height in pixels |
+| `--chrome <path>` | Auto-detected | Browser executable path; overrides `KELVA_CHROME` |
+| `--headed` | Off | Launch a visible browser window instead of headless mode |
+| `--do "<step>"` | None | Repeatable scripted interaction executed after navigation |
+| `--trace <path>` | None | Write a Perfetto-compatible Chrome trace JSON file |
+| `--filmstrip <dir>` | None | Save captured PNG frame screenshots into a directory |
+
+The in-process proxy enforces RTT and bandwidth limits even on loopback addresses (`127.0.0.1`) and records exact chunk flush times for streamed HTML and `x-kelva-stream: 1` responses.
+
+## Scripting interactions (`--do`)
+
+Pass `--do` multiple times to script user actions in one browser session:
+
+| Step | Action |
+| :--- | :--- |
+| `wait fcp` | Wait until First Contentful Paint fires |
+| `wait lcp` | Wait until Largest Contentful Paint updates |
+| `wait load` | Wait until `window.load` completes |
+| `wait idle` | Wait for network and main-thread idle |
+| `wait <N>ms` | Wait for `N` milliseconds |
+| `wait selector <css>` | Wait until `<css>` matches an element in the DOM |
+| `click <css>` | Click the element matching `<css>` |
+| `hover <css>` | Move the pointer over the element matching `<css>` |
+| `type <css> <text>` | Focus `<css>` and type `<text>` |
+| `press <key>` | Dispatch a keyboard key press |
+| `scroll <x> <y>` | Scroll the window to `(x, y)` |
+| `scroll-to <css>` | Scroll the element matching `<css>` into view |
+| `back` / `forward` / `reload` | Browser history and reload actions |
+| `gc` | Trigger garbage collection via CDP and record a memory snapshot |
+| `http <METHOD> <url>` | Send an out-of-band HTTP request from `kelvac` |
+
+## Reading the terminal report
+
+The terminal report prints four sections:
+
+- **Vitals and main thread**: `TTFB`, `FP`, `FCP`, `LCP` (with target selector), `CLS` (with shifted elements), `TBT` (with long tasks over 50 ms), `INP`, plus console error, warning, and CSP violation counts.
+- **Phase traffic**: origin requests, cache or Service Worker hits, wire bytes, raw bytes, external JS file counts, and JS execution coverage grouped by `pre_fcp`, `fcp_to_load`, `post_load_idle`, each `--do` step, and `total`.
+- **Timeline**: timestamped HTTP requests, streamed HTML chunks, `[data-kv-slot]` swaps, paint events, long tasks, layout shifts, soft navigations, CDP initiator call stacks, and Kelva source attribution.
+- **Resources and memory**: unique URL count, duplicate origin fetch count, JS heap usage, DOM node count, and JS event listener count.
+
+## Comparing captures (`inspect diff`)
+
+Save two `--json` captures and compare them with `kelvac inspect diff`:
+
+```bash
+kelvac --json inspect http://127.0.0.1:4173/store/shoes --network slow-3g --cpu 4 > before.json
+kelvac --json inspect http://127.0.0.1:4173/store/shoes --network slow-3g --cpu 4 > after.json
+kelvac inspect diff before.json after.json
+```
+
+`kelvac inspect diff` compares `TTFB`, `FCP`, `LCP`, `CLS`, `TBT`, pre-FCP external JS bytes, total wire bytes, and duplicate origin fetches, and lists JS files added to or removed from the pre-FCP phase.
+
+Pass `--json` before `inspect diff` to emit a `DiffReport` JSON object (`before_url`, `after_url`, `metrics`, `added_pre_fcp_js`, `removed_pre_fcp_js`).
+
+## `FlightRecord` v1 JSON and CI checks
+
+`kelvac --json inspect <url>` writes a `FlightRecord` JSON document with `schema_version: 1`:
+
+| Top-level field | Contents |
+| :--- | :--- |
+| `schema_version` | Schema version (`1`) |
+| `url` | Inspected URL |
+| `profile` | Active network profile, RTT, bandwidth limits, CPU rate, viewport |
+| `manifests` | Resolved paths to `kelva_manifest`, `asset_manifest`, and `build_hash` |
+| `vitals` | `ttfb_ms`, `fp_ms`, `fcp_ms`, `lcp_ms`, `lcp_selector`, `lcp_candidates`, `cls`, `layout_shifts`, `tbt_ms`, `long_tasks`, `inp_ms`, `dom_content_loaded_ms`, `load_ms` |
+| `phases` | `pre_fcp`, `fcp_to_load`, `post_load_idle`, `steps`, and `total` traffic summaries |
+| `timeline` | Chronological events with `ts_ms`, `kind`, `label`, `detail`, `initiator`, and `kelva` attribution |
+| `resources` | Per-URL status, encoding, cache headers, origin/cache hits, wire/raw bytes, JS/CSS coverage, `initiator`, `kelva`, and streamed `chunks` |
+| `console` | Recorded `errors`, `warnings`, and `csp_violations` |
+| `memory` | `initial`, `final_snapshot`, and intermediate `snapshots` (heap bytes, DOM nodes, event listeners) |
+| `summary` | `unique_urls`, `duplicate_origin_fetches`, `inline_loader_detected`, `document_stream_chunks`, `document_status`, `document_encoding`, `trace_path`, `filmstrip_dir` |
+
+Pipe the JSON into `jq` in CI to assert budgets:
+
+```bash
+kelvac --json inspect https://staging.example.com/ --network fast-4g | \
+  jq -e '.vitals.cls <= 0.05 and .phases.pre_fcp.external_js_files == 0 and (.resources | all(.origin_hits <= 1))'
+```

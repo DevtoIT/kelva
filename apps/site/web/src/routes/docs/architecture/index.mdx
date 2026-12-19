@@ -1,0 +1,101 @@
+---
+title: Architecture
+description: End-to-end Kelva compilation pipeline, resumability without hydration, and Tier 0 and Tier 1 client chunk splitting.
+canonical: https://kelva.dev/docs/architecture
+---
+
+# Architecture
+
+Kelva splits rendering into three layers. You can use Layer 0 for static multi-page apps, Layer 1 for client-routed single-page apps, or Layer 2 for native server-rendered apps with zero hydration.
+
+| Layer | Packages and binaries | Role | State store | Backend requirement |
+| :--- | :--- | :--- | :--- | :--- |
+| Layer 0 | `@kelva/core`, `@kelva/vite` | Signals, `computed`, `store`, client hooks, `lazy$()` chunking, MPA page discovery | `ScopeRegistry` | None |
+| Layer 1 | `@kelva/router`, `@kelva/vite` | File-system routing, route groups, nested layouts, URL state, MDX, prefetching | `ScopeRegistry` | Any HTTP API |
+| Layer 2 | `kelvac`, `kelva`, `kelva-hyper` | AOT SSR compiler, KBP state frames, `ServerHandle`, KVRQ RPC, native HTTP server | `KBP` frames + `ScopeRegistry` | Native host runtime |
+
+See [Choosing a layer](/docs/layers) for trade-offs and migration paths.
+
+## Compilation pipeline
+
+In Layer 2, `kelvac` compiles your routes ahead of time into target-neutral intermediate representation (`SSR-IR`) and a client split manifest. The core compiler crates do not emit Rust, Go, or any other backend language directly.
+
+```
+Backend sources (optional)
+  │  [view] plugin (discover phase)
+  ▼
+DiscoverOutput (RPC signatures, schemas, rpc.gen.ts)
+  │
+  ▼
+TSX / TS / MDX routes ──▶ kelvac-frontend (oxc) ──▶ SsrIrModule (kelvac-ir)
+                                                          │
+                       ┌──────────────────────────────────┼───────────────────────┐
+                       ▼                                  ▼                       ▼
+             kelva-manifest.json                  [view] plugin          [transport] plugin
+                       │                        (e.g. kelvac-view-rs)  (e.g. kelvac-transport-rs-hyper)
+                       ▼                                  │                       │
+                @kelva/vite                               ▼                       ▼
+       (split chunks, loader, nav, CSS)              views.gen.rs          transport.gen.rs
+```
+
+Each stage has one job:
+
+1. **Action discovery (`discover`)**: When `[view].actions` is configured in `kelva.toml`, `kelvac` runs the view plugin's discovery phase on backend source files. The plugin returns `DiscoverOutput` with RPC endpoint signatures and schemas. `kelvac` writes `rpc.gen.ts` unless the plugin emits its own.
+2. **Frontend lowering (`kelvac-frontend`)**: Parses TypeScript, TSX, and MDX with `oxc`, resolves imports and `tsconfig` aliases, discovers file-system routes, extracts boundary schemas, verifies pure functions, and lowers components into `SsrIrModule`.
+3. **IR optimization (`kelvac-ir`)**: Runs static byte coalescing, dead scope and node elimination, HTML escape elision, dead component pruning, and dead struct pruning. Computes a BLAKE3 `build_hash` over all schemas and the client manifest.
+4. **Manifest emission (`kelva-manifest.json`)**: Writes `ClientSplitManifest` containing struct and enum layouts, extracted client chunks, and per-route chunk and stylesheet lists. `@kelva/vite` reads this manifest to bundle `loader.js`, `nav.js`, `prefetch.js`, CSS, and split chunks.
+5. **View codegen (`ViewPlugin`)**: Receives `SsrIrModule`, asset summary, and `rpc_meta`. Emits native prop structs, KBP encoders, and streaming HTML render functions (for Rust, `views.gen.rs`), plus an optional `view_abi` payload.
+6. **Transport codegen (`TransportPlugin`)**: Receives `SsrIrModule`, asset summary, and `view_abi`. Emits route matching, handler traits, document head rendering, and binary RPC dispatch (for Rust + Hyper, `transport.gen.rs`).
+
+See [Writing compiler plugins](/docs/guides/plugins) for the full plugin protocol.
+
+## Resumability without hydration
+
+Traditional SSR frameworks serialize component props as JSON, download the full component tree in the browser, and re-execute every component to attach event listeners. Kelva skips hydration.
+
+During SSR, the compiled view function writes two things in one pass:
+
+1. **HTML with lightweight markers**: Interactive elements receive `data-kv-*` attributes (such as `data-kv-click`, `data-kv-mount`, or `data-kv-ref`) and compact node IDs only where the client needs a handle.
+2. **A KBP binary frame**: Embedded in `<script type="application/x-kelva-b85">`. It stores initial signal values, computed dependency metadata, DOM binding descriptors, and opaque `ServerHandle` tokens in an 8-byte-aligned little-endian buffer.
+
+In the browser, `loader.js` installs delegated listeners on `document` and attaches a `DataView` to the KBP buffer in O(1) time. No component code runs on page load unless a component explicitly registers `onMountClient` or `effectClient`.
+
+When the user triggers an event:
+
+1. The delegated listener reads the `data-kv-<event>` attribute to locate the chunk symbol and scope.
+2. `loader.js` dynamically imports only that handler chunk and restores captured signal references directly from the KBP frame.
+3. Mutating a signal walks its contiguous 12-byte DOM binding entries and updates only the affected text run, attribute, or structural block.
+
+Client-only heap objects (such as `WebSocket` instances or third-party DOM widgets) live in `ScopeRegistry` (`window.__KELVA__.scopes`). They stay in JavaScript memory and never cross the KBP boundary.
+
+## Client chunk splitting (Tier 0 and Tier 1)
+
+`kelvac-frontend` extracts five kinds of client code into `ClientSplitManifest`:
+
+- `mount_hook`: `onMountClient(...)` callbacks
+- `effect_hook`: `effectClient(...)` callbacks
+- `lazy_handler`: `lazy$(...)` event handlers
+- `computed_fn`: client-side `computed(...)` expressions
+- `structural_block`: reactive conditional or list template blocks
+
+For each component, the compiler groups extracted entries into two tiers:
+
+- **Tier 0 (mount tier)**: `mount_hook`, `effect_hook`, and any `computed_fn` or `structural_block` that captures a signal referenced by those hooks.
+- **Tier 1 (interaction tier)**: `lazy_handler` entries and remaining `computed_fn` or `structural_block` entries that only run after user interaction.
+
+When a component has both tiers, `kelvac` splits Tier 1 into a separate `<component>_i` chunk if either condition holds:
+
+- Total Tier 1 source size is at least 2048 bytes.
+- Tier 1 imports a third-party package (not relative `.` or `/`, and not `@kelva/*`) that Tier 0 does not import.
+
+Otherwise, the compiler keeps both tiers in a single component chunk to avoid an extra network round trip for tiny handlers.
+
+## Soft navigation and streaming
+
+In Layer 2, clicking a `<Link>` sends a request with `x-kelva-stream: 1` and the active layout chain in `x-kelva-layouts`.
+
+- If the target route shares a prefix of the current layout chain, the server streams only the changed subtree and its KBP frame over `application/x-kelva-stream`. Outer layouts keep their DOM nodes and `ScopeRegistry` state.
+- If the root layout differs, the server falls back to a full document navigation.
+- `<AsyncBoundary>` slots stream out-of-order HTML and KBP delta chunks using independent `frame_id` namespaces so concurrent server tasks need no shared locks.
+
+See [Wire protocols](/docs/reference/protocols) for frame layouts and headers, and [Streaming and prefetch](/docs/streaming) for usage patterns.

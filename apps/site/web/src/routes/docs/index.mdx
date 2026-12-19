@@ -1,0 +1,33 @@
+---
+title: Overview
+description: Kelva is an AOT-compiled, resumable, zero-hydration web framework with three incremental layers and native server code generation.
+canonical: https://kelva.dev/docs
+---
+
+# Overview
+
+Kelva is an ahead-of-time compiled, resumable web framework. It pairs an ES2022+ browser runtime with a Rust compiler (`kelvac`) that lowers TypeScript, TSX, and MDX into native server code.
+
+On page load, the browser paints server-rendered HTML with zero component hydration. Interactive handlers split into lazy chunks via `lazy$()` and execute only when a user interacts with the page.
+
+## Three decoupled layers
+
+Adopt only the layer your application needs. Each layer depends only on the public contract of the layer beneath it.
+
+| Layer | Packages | Rendering model | Backend requirement |
+| :--- | :--- | :--- | :--- |
+| Layer 0 (MPA) | `@kelva/core`, `@kelva/vite` | Static multi-page HTML with resumable islands | Any static host or existing server |
+| Layer 1 (SPA) | `@kelva/core`, `@kelva/router`, `@kelva/vite` | Client-side router, nested layouts, route loaders | Any static host or HTTP API |
+| Layer 2 (SSR) | `kelvac`, `@kelva/core`, `@kelva/router`, `@kelva/vite`, host SDK | Native streaming SSR, binary `KBP` state, `KVRQ` RPC | Native host runtime (Rust + Hyper or custom plugins) |
+
+See [Choosing a layer](/docs/layers) for a full comparison and upgrade path.
+
+## Where to go next
+
+- **Start**: Scaffold a project in [Getting started](/docs/getting-started) or compare architectures in [Choosing a layer](/docs/layers).
+- **Core concepts**: Read [Architecture](/docs/architecture), [Reactivity and components](/docs/reactivity), [Routing and layouts](/docs/routing), [MDX content](/docs/mdx), and [Compiler rules and diagnostics](/docs/compiler).
+- **Full-stack concepts**: Learn [Data loading and responses](/docs/data-loading), [Server actions and RPC](/docs/actions), [Sealed handles and Vault](/docs/server-handles), [Streaming and prefetch](/docs/streaming), and [Assets, styling, and security](/docs/assets-security).
+- **Backends**: Wire a Rust server in [Rust overview and routing](/docs/backends/rust), [Actions, handles, and Vault](/docs/backends/rust/actions-handles), [`kelva-hyper` server](/docs/backends/rust/server), and the [Rust API reference](/docs/backends/rust/api).
+- **Guides**: Follow end-to-end walkthroughs for [Layer 0 static MPA](/docs/guides/layer-0-mpa), [Layer 1 SPA](/docs/guides/layer-1-spa), [Layer 2 full-stack SSR](/docs/guides/layer-2-ssr), and [Writing compiler plugins](/docs/guides/plugins).
+- **Operations**: Measure real pages with [Performance inspection](/docs/inspect) and ship with [Production and deployment](/docs/deployment).
+- **Reference**: Look up [`kelvac` CLI](/docs/reference/cli), [`kelva.toml`](/docs/reference/config), [`@kelva/core`](/docs/reference/core), [`@kelva/router`](/docs/reference/router), [`@kelva/vite`](/docs/reference/vite), and [Wire protocols](/docs/reference/protocols).

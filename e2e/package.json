@@ -1,0 +1,16 @@
+{
+	"name": "@kelva/e2e",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build:testbed": "node src/shared/build-testbed.ts",
+		"test": "pnpm run build:testbed && KELVA_TESTBED_PREBUILT=1 node --test --test-concurrency=1 src/contracts/*.test.ts src/browser/*.test.ts",
+		"test:contracts": "node --test --test-concurrency=1 src/contracts/*.test.ts",
+		"test:browser": "pnpm run build:testbed && KELVA_TESTBED_PREBUILT=1 node --test --test-concurrency=1 src/browser/*.test.ts",
+		"typecheck": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@types/node": "^26.6.12",
+		"playwright-core": "^1.66.1"
+	}
+}

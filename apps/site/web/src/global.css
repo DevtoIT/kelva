@@ -1,0 +1,177 @@
+@import "tailwindcss";
+
+@font-face {
+	font-family: "Geist Variable";
+	font-style: normal;
+	font-display: swap;
+	font-weight: 100 900;
+	src: url("@fontsource-variable/geist/files/geist-latin-wght-normal.woff2") format("woff2");
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+	font-family: "Geist Mono Variable";
+	font-style: normal;
+	font-display: swap;
+	font-weight: 100 900;
+	src: url("@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2") format("woff2");
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+	color-scheme: light;
+	--desk: #e6e5e1;
+	--paper: #ffffff;
+	--ink: #111214;
+	--text: #1c1d20;
+	--dim: #565a62;
+	--rule: #c6c8cc;
+	--rule2: #e4e5e7;
+	--th: #f4f4f2;
+	--codebg: #f7f7f5;
+	--accent: #c8191f;
+	--accent-ink: #ffffff;
+	--accent-tint: rgb(200 25 31 / 0.08);
+	--frame: #cdcdc8;
+	--shadow: rgb(0 0 0 / 0.24);
+	--ok: #137347;
+	--ok-bg: rgb(19 115 71 / 0.09);
+	--info: #0e5aa7;
+	--info-bg: rgb(14 90 167 / 0.09);
+	--sy-kw: #9e1b52;
+	--sy-fn: #0e5aa7;
+	--sy-ty: #0f6b5b;
+	--sy-str: #8c4b00;
+	--sy-num: #c8191f;
+	--sy-tag: #1b5e8a;
+	--sy-attr: #6f3596;
+	--sy-cm: #6b7280;
+	--sheet-px: 1.125rem;
+
+	@variant dark {
+		color-scheme: dark;
+		--desk: #090a0c;
+		--paper: #131519;
+		--ink: #eeece6;
+		--text: #dcdad4;
+		--dim: #9ba0aa;
+		--rule: #353942;
+		--rule2: #23262d;
+		--th: #1a1d23;
+		--codebg: #0f1115;
+		--accent: #ff6352;
+		--accent-ink: #140806;
+		--accent-tint: rgb(255 99 82 / 0.13);
+		--frame: #282c34;
+		--shadow: rgb(0 0 0 / 0.7);
+		--ok: #4ade97;
+		--ok-bg: rgb(74 222 151 / 0.12);
+		--info: #78b8ff;
+		--info-bg: rgb(120 184 255 / 0.12);
+		--sy-kw: #ff7ab2;
+		--sy-fn: #78b8ff;
+		--sy-ty: #5cd6b8;
+		--sy-str: #f2b866;
+		--sy-num: #ff7d6b;
+		--sy-tag: #78b8ff;
+		--sy-attr: #cfa3ff;
+		--sy-cm: #7d8596;
+	}
+}
+
+@media (min-width: 768px) {
+	:root {
+		--sheet-px: 3.25rem;
+	}
+}
+
+@theme inline {
+	--color-desk: var(--desk);
+	--color-paper: var(--paper);
+	--color-th: var(--th);
+	--color-code: var(--codebg);
+	--color-ink: var(--ink);
+	--color-body: var(--text);
+	--color-dim: var(--dim);
+	--color-rule: var(--rule);
+	--color-rule-subtle: var(--rule2);
+	--color-frame: var(--frame);
+	--color-accent: var(--accent);
+	--color-accent-ink: var(--accent-ink);
+	--color-accent-tint: var(--accent-tint);
+	--color-ok: var(--ok);
+	--color-ok-bg: var(--ok-bg);
+	--color-info: var(--info);
+	--color-info-bg: var(--info-bg);
+	--color-sy-kw: var(--sy-kw);
+	--color-sy-fn: var(--sy-fn);
+	--color-sy-ty: var(--sy-ty);
+	--color-sy-str: var(--sy-str);
+	--color-sy-num: var(--sy-num);
+	--color-sy-tag: var(--sy-tag);
+	--color-sy-attr: var(--sy-attr);
+	--color-sy-cm: var(--sy-cm);
+
+	--font-sans: "Geist Variable", "Geist Variable fallback", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+	--font-mono: "Geist Mono Variable", "Geist Mono Variable fallback", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+	html {
+		background-color: var(--desk);
+		color: var(--text);
+		font-family: var(--font-sans);
+		scroll-padding-top: 4.5rem;
+		scroll-behavior: smooth;
+		-webkit-font-smoothing: antialiased;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		html {
+			scroll-behavior: auto;
+		}
+	}
+
+	body {
+		min-height: 100vh;
+		background-color: var(--desk);
+		color: var(--text);
+	}
+
+	code,
+	pre {
+		font-family: var(--font-mono);
+	}
+
+	:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+
+	::selection {
+		background-color: var(--accent);
+		color: var(--accent-ink);
+	}
+}
+
+@utility content-auto {
+	content-visibility: auto;
+	contain-intrinsic-size: auto 500px;
+}
+
+@keyframes row-in {
+	0% {
+		background-color: var(--accent-tint);
+	}
+	100% {
+		background-color: transparent;
+	}
+}
+
+.row-in td {
+	animation: row-in 1s ease-out;
+}

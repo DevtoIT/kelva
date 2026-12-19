@@ -1,0 +1,22 @@
+[package]
+name = "kelvac-view-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kelva compiler view codegen and RPC discovery plugin for Rust."
+
+[[bin]]
+name = "kelvac-view-rs"
+path = "src/main.rs"
+
+[dependencies]
+kelva-kbp = { workspace = true, default-features = false }
+kelvac-ir.workspace = true
+kelvac-rs-common.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+
+[lints]
+workspace = true

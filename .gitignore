@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+node_modules/
+dist/
+*.tsbuildinfo
+*.log
+.env
+.env.*
+.DS_Store
+.idea/

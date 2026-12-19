@@ -1,0 +1,14 @@
+["changelog:validate"]
+description = "Validate unreleased changelog fragments"
+hide = true
+run = "node scripts/changelog-validate.ts"
+
+["changelog:extract"]
+description = "Extract changelog release notes for a tag"
+hide = true
+run = "node scripts/changelog-extract.ts"
+
+["release:prepare"]
+description = "Roll unreleased changelog fragments and bump workspace package versions"
+hide = true
+run = "node scripts/release-prepare.ts"

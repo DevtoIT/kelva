@@ -1,0 +1,89 @@
+---
+title: Rust API reference
+description: Public types, traits, macros, and Cargo features for kelva, kelva-macros, kelva-hyper, and kelva-kbp.
+canonical: https://kelva.dev/docs/backends/rust/api
+---
+
+# Rust API reference
+
+Kelva's Rust runtime is split into four crates under `crates/runtime/`: `kelva`, `kelva-macros`, `kelva-hyper`, and `kelva-kbp`. Most applications depend directly on `kelva` and `kelva-hyper` and import `kelva_hyper::prelude::*`.
+
+## Cargo features
+
+| Crate | Default features | Optional features |
+| --- | --- | --- |
+| `kelva` | `http`, `compression` | `http` (HTTP/transport/contexts/errors/tokio/serde), `compression` (implies `http`; `brotli`, `flate2`, `zstd`), `dev-json` (`ToDevIrJson` + dev-props dispatch outside debug builds) |
+| `kelva-hyper` | `compression` | `compression` (forwards `kelva/compression`) |
+| `kelva-kbp` | `handles`, `bytes` | `handles` (`chacha20poly1305`, `getrandom`, `subtle`), `bytes` (`bytes::Bytes` stream helpers) |
+| `kelva-macros` | none | Proc-macro crate, no optional features |
+
+## Macros
+
+| Macro | Crate | Syntax & behavior |
+| --- | --- | --- |
+| `kelva::app!` | `kelva` | `app!(App)`, `app!("dir", App)`, or `app!("dir")`. Includes `views.gen.rs` and `transport.gen.rs`, re-exports `Routes` and `views::props::*`, and invokes `transport::bind_app!(App)` when an app ident is given. |
+| `#[kelva::action]` | `kelva-macros` (re-exported by `kelva`) | Attribute macro on `fn` items. Takes no arguments. Pass-through at Rust compile time; scanned by `kelvac` to generate RPC dispatch and `rpc.gen.ts`. |
+| `kelva::embed_dir!` | `kelva-macros` (re-exported by `kelva`) | `embed_dir!("rel/path")` relative to `CARGO_MANIFEST_DIR`. Expands to `&'static [(&'static str, &'static [u8])]` sorted by relative path. Skips dotfiles except `.well-known`. |
+| `kelva_hyper::static_assets!` | `kelva-hyper` | `static_assets!("rel/path")`. Expands to `StaticAssets::Dir(...)` in debug builds and `StaticAssets::Embedded(kelva::embed_dir!(...))` in release builds. |
+
+## `kelva` crate
+
+### Top-level re-exports and `kelva::prelude`
+
+- Re-exported crates and macros: `kelva::http`, `kelva::kbp`, `kelva::action`, `kelva::embed_dir`, `kelva::app!`.
+- `kelva::prelude::*` exports: `AssetConfig`, `HandlePayload`, `Keyring`, `SealedHandle`, `ServerHandle`, `TaggedSlot`, `TrustedHtml`, `Vault`, `VaultPayload`, `action`, `app`, `embed_dir`, `schema_id`, and (with `http`) `DocumentHead`, `Error`, `HeadLink`, `PageContext`, `RequestContext`, `Result`, `RouteOutput`, `SecurityHeaders`, `StatusCode`.
+
+### Core types and traits
+
+| Item | Summary |
+| --- | --- |
+| `PageContext<'a>` | Route/layout/slot loader context: request metadata, response headers/cookies, `ssr()`, `seal*`, `mint_vault*` |
+| `RequestContext` | RPC action context: request metadata, response headers/cookies, `handle_codec()`, `open*`, `with_vault*`, `get_vault_cloned*`, `remove_vault*` |
+| `RouteOutput<P>` | `Render { props, head, status, headers }` or `Redirect { status, location, headers }` |
+| `DocumentHead`, `HeadLink` | Dynamic and default `<head>` builder and `x-kelva-head` serializer (`build_head_header_value`). Supports `%title%` interpolation when merged beneath layout or route titles |
+| `Error`, `Result<T, E = Error>` | HTTP-aware error with `status()`, `message()`, `public_message()` (5xx masking), and `From` conversions |
+| `HandlePayload`, `VaultPayload` | Traits defining `SCHEMA_ID: u16` (and encode/decode for stateless handles) |
+| `SealedHandle<T = ()>` | Copy SSR handle wrapper (`from_slot`, `as_slot`, `into_slot`, `cast`) |
+| `Vault<T>`, `VaultError` | 32-shard bounded in-memory handle store (`DEFAULT_MAX_VAULT_ENTRIES = 100_000`) |
+| `schema_id(&str) -> u16`, `now_unix() -> i64` | Const FNV-1a schema ID helper and current Unix timestamp |
+| `DEFAULT_HANDLE_TTL_SECS` | Default handle TTL (`3600` seconds) |
+| `AssetConfig`, `ASSET_BASE_ENV` | Asset base URL (`KELVA_ASSET_BASE`), external origin detection, manifest/default-head holder |
+| `match_route_path`, `match_not_found_prefix`, `percent_decode_segment` | Route pattern matching (`:param`, `*splat`) and percent-decoding |
+
+### `kelva::ssr`
+
+- `SsrContext`, `SsrHandleError`, `TrustedHtml`: HTML + KBP rendering context with frame stacking (`with_frame`), node IDs, and stream/delta emitters.
+- `DynamicAttrValue`, `open_dynamic_tag`, `close_dynamic_tag`, `write_dynamic_attrs`: dynamic tag and attribute rendering.
+- `js_str_slice`, `js_arr_slice`, `js_arr_at`, `js_to_number`, `encode_uri_component`: JS-compatible runtime helpers.
+- `format::*` and `stream::*`: re-exported from `kelva-kbp`.
+- `dev_json::ToDevIrJson` (under `debug_assertions` or `dev-json`): dev proxy JSON IR serializer.
+
+### `kelva::transport` (`http` feature)
+
+- `SsrStreamBody`: `http_body::Body` over empty, single `Bytes`, chunk queue, or `mpsc::Receiver<Bytes>`.
+- `AssetManifest`: `asset-manifest.json` loader (`from_dir`, `from_embedded`, `from_json_bytes`, `resolve_entry`, `route_preloads`, `build_hash`, `protocol_version`).
+- `SecurityHeaders`: configurable security headers (`default`, `with_hsts`, `with_default_hsts`, `with_csp`, `with_x_frame_options`, `with_referrer_policy`, `with_coop`, `apply`, `compiled_entries`).
+- `StaticDir`, `serve_dir_for_method*_async`, `serve_embedded*`: static asset serving with precompression, byte ranges, and ETags.
+- `StaticResponseCache`, `ResponseCacheKey`, `CacheServeResult`: in-memory precompressed response cache.
+- `ContentEncoding`, `preferred_encodings`, `ensure_vary_accept_encoding`, `compress_response` (`compression` feature).
+- `RpcConfig`, `RpcDispatchError`, `dispatch_rpc`, `consume_rpc_budget`, `DEFAULT_MAX_RPC_BODY_BYTES` (`1 MiB`), `DEFAULT_RPC_BODY_TIMEOUT_SECS` (`15`).
+- `DocumentAssets`, `RouteMeta`, `write_document_head`, `run_after_guard_route`, `run_after_guard_streaming_route`, `run_immediate_head_route`, `finalize_route_response`, `route_error_response`.
+- Protocol header and cookie helpers: `ClientIdResolution`, `resolve_client_id`, `extract_or_mint_signed_client_id`, `is_stream_request`, `resolve_swap_depth`, `SECURE_CLIENT_COOKIE_NAME` (`__Host-kv_cid`), `DEV_CLIENT_COOKIE_NAME` (`kv_cid`), `CONTENT_TYPE_HTML`, `CONTENT_TYPE_KELVA_STREAM`, `CONTENT_TYPE_KELVA_RPC`, `DEFAULT_PUBLIC_CACHE_CONTROL`.
+
+## `kelva-hyper` crate
+
+- `Server<S: KelvaService>`: HTTP/1.1 + HTTP/2 server builder (`new`, `bind`, `port`, `static_assets`, `static_dir`, `embedded_assets`, `public_assets`, `static_prefix`, `assets`, `default_head`, `security_headers`, `disable_security_headers`, `default_cache_control`, `healthz_path`, `disable_healthz`, `keyring`, `handle_codec`, `max_connections`, `header_read_timeout`, `keep_alive_timeout`, `shutdown_grace_period`, `with_graceful_shutdown`, `serve`, `serve_with_listener`, `into_handler`).
+- `KelvaService`: trait (`default_asset_base`, `handle`) implemented by `kelva::app!(App)` or custom wrappers.
+- `ServerRuntime`: holds `assets: AssetConfig` and `handle_codec: Arc<HandleCodec>`.
+- `StaticAssets`: `Dir(PathBuf)` | `Embedded(&'static [(&'static str, &'static [u8])])`.
+- `Incoming`: re-exported `hyper::body::Incoming`.
+- `kelva_hyper::prelude::*`: re-exports `kelva::prelude::*` plus `KelvaService`, `Server`, `ServerRuntime`, `StaticAssets`, `static_assets`.
+
+## `kelva-kbp` crate
+
+- **Frame & slot primitives**: `KbpBuilder`, `TaggedSlot`, `Tag`, `BindingKind`, `HandleMode`, `ServerHandle<Tag = ()>`, `KBP_MAGIC` (`b"KLVA"`), `WIRE_VERSION` (`1`), `HEADER_LEN` (`48`), `FLAG_LITTLE_ENDIAN`, `FLAG_DELTA_FRAME`, `pack_id`, `unpack_id`.
+- **Base85 (`b85`)**: `ALPHABET`, `B85Error`, `encoded_len`, `encode`, `encode_into`, `decode`.
+- **Stream framing (`stream`)**: `StreamChunkKind`, `STREAM_CHUNK_HEADER_LEN` (`8`), `padded_chunk_len`, `write_chunk`, and (with `bytes`) `encode_chunk`, `encode_rpc_value_stream`, `encode_boundary_error`, `encode_stream_end`.
+- **RPC decoder (`rpc`)**: `KVRQ_MAGIC` (`b"KVRQ"`), `KVRQ_HEADER_LEN` (`16`), `RpcRequest`, `RpcSlotArray`, `RpcMap`, `RpcError`.
+- **Handles & keys (`handles` feature)**: `Keyring`, `HandleCodec`, `HandleError`, `StatelessHeader`, `OpenedStateless`, `VerifiedVaultHandle`, `NONCE_LEN` (`24`), `TAG_LEN` (`16`), `STATELESS_HEADER_LEN` (`16`), `STATELESS_OVERHEAD` (`56`), `HANDLE_UUID_LEN` (`16`), `MAC_LEN` (`32`), `VAULT_HANDLE_LEN` (`64`).
+- **Utilities**: `handle_schema_id`, `compute_rpc_id`, `derive_key`, `actor_hash`, `client_actor_hash`, `user_actor_hash`, `extract_kbp_handles`, `HANDLE_FLAG_BIND_USER_ID`, `KEY_LEN` (`32`), `ACTOR_HASH_LEN` (`32`), `format::*`, hex helpers (`encode_hex`, `decode_hex_array`, `push_hex`, `is_lowercase_hex`).

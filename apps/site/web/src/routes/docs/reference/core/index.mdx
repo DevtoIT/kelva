@@ -1,0 +1,97 @@
+---
+title: "@kelva/core"
+description: Complete API reference for @kelva/core exports, reactivity, lifecycle hooks, JSX types, and subpath modules.
+canonical: https://kelva.dev/docs/reference/core
+---
+
+# `@kelva/core`
+
+`@kelva/core` provides fine-grained signals, stores, component scopes, the JSX runtime, KBP/stream decoders, and the binary RPC client.
+
+## TypeScript JSX setup
+
+Configure `tsconfig.json` to use the `@kelva/core` JSX runtime:
+
+```js
+{
+	"compilerOptions": {
+		"jsx": "react-jsx",
+		"jsxImportSource": "@kelva/core"
+	}
+}
+```
+
+## Main entry (`@kelva/core`)
+
+### Reactivity
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `signal` | `signal<T>(initialValue: T): Signal<T>` | Creates a writable signal (`.value`, `.peek()`, `.subscribe(fn)`). |
+| `computed` | `computed<T>(fn: () => T): ReadonlySignal<T>` | Creates a lazy memoized derived signal. |
+| `store` | `store<T extends object>(initial: T, options?: { deep?: boolean }): T` | Creates a fine-grained reactive proxy (deep by default). |
+| `batch` | `batch<T>(fn: () => T): T` | Defers effect flushes until `fn` returns. |
+| `untracked` | `untracked<T>(fn: () => T): T` | Reads signals without subscribing the current consumer. |
+| `ref` | `ref<E extends Element = Element>(): ElementRef<E>` | Creates a `Signal<E \| null>` for element `ref` binding. |
+| `isSignal` | `isSignal(value: unknown): value is ReadonlySignal<unknown>` | Checks whether a value is a signal or computed signal. |
+| `isStore` | `isStore(value: unknown): boolean` | Checks whether a value is a reactive store proxy. |
+
+### Components, rendering, and scopes
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `mount` | `mount(Component, [props], target: Element \| string): () => void` | Mounts a component tree and returns an unmount/dispose function. |
+| `onMountClient` | `onMountClient(fn: (rootEl: Element) => Cleanup \| void, options?: MountOptions): void` | Registers a browser-only mount hook with optional `trigger`. |
+| `effectClient` | `effectClient(fn: () => Cleanup \| void): void` | Registers a reactive browser-only effect tied to the component scope. |
+| `ScopeRegistry` | `Map<number, unknown>` | Client heap registry backed by `globalThis.__KELVA__.scopes`. |
+| `Fragment` | `Component<{ children?: KelvaNode }>` | Groups children without a wrapper element. |
+| `AsyncBoundary` | `Component<AsyncBoundaryProps>` | Marks an asynchronous streaming boundary (`fallback`, `name`, `children`). |
+| `lazy` | `lazy<P>(loader): LazyComponent<P>` | Client-side lazy component wrapper with `.preload()`. |
+| `isLazyComponent` | `isLazyComponent(value: unknown): value is LazyComponent` | Type guard for `lazy()` components. |
+| `lazy$` | `lazy$<Args, R>(fn): (...args: Args) => Promise<R>` | Marks a resumable split boundary for event handlers and async client work. |
+| `trustedHtml` | `trustedHtml(html: string): TrustedHtml` | Marks raw HTML string for unescaped insertion. |
+| `isTrustedHtml` | `isTrustedHtml(value: unknown): value is TrustedHtml` | Type guard for `TrustedHtml`. |
+
+### Branded numeric types and server handles
+
+| Export | Type | Description |
+| :--- | :--- | :--- |
+| `i32` | `i32` / `i32(value: number): i32` | 32-bit signed integer brand for SSR/RPC boundaries. |
+| `i64` | `i64` / `i64(value: bigint \| number): i64` | 64-bit signed integer brand (`bigint`). |
+| `f64` | `f64` / `f64(value: number): f64` | 64-bit floating-point brand. |
+| `ServerHandle` | `type ServerHandle<Name extends string = string>` | Opaque token type sealed by the backend. |
+
+### Key exported types
+
+`Component`, `KelvaNode`, `KelvaElement`, `AsyncBoundaryProps`, `LazyComponent`, `TrustedHtml`, `Signal`, `ReadonlySignal`, `ElementRef`, `ElementRefTarget`, `StoreOptions`, `Cleanup`, `MountCallback`, `EffectCallback`, `MountOptions`, `MountTrigger`, `KelvaGlobal`, `MaybeSignal`, `EventHandler`, `StyleObject`, `DOMEventHandlers`, `HTMLAttributes`, `SVGAttributes`, `MathMLAttributes`, `JSX`.
+
+## Subpath exports
+
+| Subpath | Primary exports | Purpose |
+| :--- | :--- | :--- |
+| `@kelva/core/jsx-runtime` | `jsx`, `jsxs`, `jsxDEV`, `Fragment` | Automatic JSX transform runtime (`./jsx-dev-runtime` aliases here). |
+| `@kelva/core/rpc` | `callRpc`, `encodeKvrq`, `KelvaSkewError`, `rpcI32`, `rpcU32`, `rpcF64`, `rpcI64`, `rpcStruct`, `rpcEnum` | Binary KVRQ RPC encoding and transport (`/_kv/rpc`). |
+| `@kelva/core/loader` | `KelvaRuntime`, `KbpFrameView`, `KbpScopeView`, `HandlerContext` | Resumable loader side-effect entry and runtime interfaces (`window.__KELVA__`). |
+| `@kelva/core/stream` | `parseKelvaStream`, `decodeKelvaStreamBuffer`, `KELVA_STREAM_CHUNK`, `validateKbpHeader` | Binary `application/x-kelva-stream` chunk parser (`HtmlShell`, `KbpFrame`, `AsyncHtmlSwap`, `RpcValue`, `BoundaryError`, `StreamEnd`). |
+| `@kelva/core/prefetch` | `initChunkPrefetcher`, `installSpeculativePrefetch`, `getSpeculativePrefetcher` | Speculative chunk and route prefetching (visibility, idle, worker, service worker). |
+| `@kelva/core/prefetch-worker` | Side-effect Web Worker entry | Background chunk prefetch worker. |
+| `@kelva/core/prefetch-sw` | Side-effect Service Worker entry | Cache-first `/_kv/*` prefetch Service Worker. |
+| `@kelva/core/kbp` | `parseKbpFrame`, `decodeKbpSignal`, `decodeKbpSlot`, `decodeStruct`, `registerManifestSchemas`, `registerStructSchema`, `registerEnumSchema` | KBP binary frame and schema decoding. |
+| `@kelva/core/ext` | `installSsrExt`, `createMemoryCompactor`, `compactRuntimeMemory` | Extended SSR runtime utilities and memory compaction. |
+| `@kelva/core/lifecycle` | `installNavExt`, `getKelvaRuntime`, `scheduleIdle` | Runtime lifecycle integration used by `@kelva/router/stream`. |
+| `@kelva/core/structural` | `installStructuralReconciler`, `reconcileBlock`, `reconcileKeyedList` | Resumable conditional and keyed-list DOM reconciliation. |
+
+### `RpcCallOptions` (`@kelva/core/rpc`)
+
+```ts
+export interface RpcCallOptions {
+	readonly endpoint?: string; // default '/_kv/rpc'
+	readonly buildHash?: number;
+	readonly signal?: AbortSignal;
+	readonly headers?: Readonly<Record<string, string>>;
+	readonly onSkew?: 'reload' | 'throw' | ((response: Response) => void);
+	readonly fetch?: typeof fetch;
+}
+```
+
+When the server responds with `x-kelva-skew: 1`, `callRpc` reloads the page by default (`onSkew: 'reload'`), throws `KelvaSkewError` if `onSkew: 'throw'`, or invokes your custom handler.

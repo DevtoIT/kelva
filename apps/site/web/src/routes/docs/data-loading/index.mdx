@@ -1,0 +1,118 @@
+---
+title: Data loading and responses
+description: How route and layout loaders supply typed props, redirects, status codes, headers, cookies, dynamic head metadata, and errors across the SSR boundary.
+canonical: https://kelva.dev/docs/data-loading
+---
+
+import { Callout } from '~/components/docs/Callout';
+import { CodeTab, CodeTabs } from '~/components/docs/CodeTabs';
+
+# Data loading and responses
+
+In Layer 2 SSR, TSX components declare the shape of their input props and the server supplies those props at request time. `kelvac` compiles each route, layout, and `<AsyncBoundary>` child into a typed loader contract implemented by your backend.
+
+## Route and layout loaders
+
+When a route component declares props, `kelvac` generates a loader method for that route. Routes with no props receive an empty default loader so you do not need to write boilerplate for static pages.
+
+Nested layouts can also declare props. On a full document load, the server runs every layout loader in the chain along with the leaf route loader. On a soft navigation (`x-kelva-stream: 1`), the client sends its active layout chain in `x-kelva-layouts`. The server computes the longest common prefix (`swap_depth`) and only loads and renders layouts deeper than the shared prefix.
+
+<CodeTabs labels={['TSX', 'Rust']}>
+<CodeTab>
+
+```tsx
+import type { Component } from '@kelva/core';
+
+export interface ProfileProps {
+	username: string;
+	bio: string;
+}
+
+export const ProfilePage: Component<ProfileProps> = (props) => (
+	<section>
+		<h1>{props.username}</h1>
+		<p>{props.bio}</p>
+	</section>
+);
+
+export default ProfilePage;
+```
+
+</CodeTab>
+<CodeTab>
+
+```rust
+impl Routes for App {
+    async fn users_id(
+        &self,
+        params: UsersIdParams,
+        _ctx: &mut PageContext<'_>,
+    ) -> Result<ProfileProps> {
+        Ok(ProfileProps {
+            username: params.id,
+            bio: "Backend engineer".to_owned(),
+        })
+    }
+}
+```
+
+</CodeTab>
+</CodeTabs>
+
+## Dynamic head, status codes, and redirects
+
+A route that exports static `head` metadata returns props directly. When a route needs per-request `<title>`, `<meta>`, `<link>`, canonical URL, custom HTTP status code, or a redirect, export `export const head = 'dynamic'` (or use the accepted alias `export const dynamicHead = true`) and return `RouteOutput<Props>` from the generated loader.
+
+A loader returning `RouteOutput<P>` can produce one of two outcomes:
+
+- **Render**: supplies `props`, optional `DocumentHead`, optional `StatusCode` (default `200 OK`, or `404 Not Found` for `404` routes), and extra response headers.
+- **Redirect**: supplies a redirect `StatusCode` (such as `302 Found` or `303 See Other`), a `Location` URL, and extra response headers. Redirect responses always set `Cache-Control: no-store`.
+
+The dynamic `DocumentHead` returned by a Rust loader merges on top of any static `export const head` from enclosing layouts and the server `default_head`. Title templates using `%title%` in layout heads or `default_head` interpolate the dynamic title from the loader. On full page loads, the merged result renders into the HTML `<head>`. On soft navigations (`x-kelva-stream: 1`), the server serializes the merged head into the `x-kelva-head` JSON response header and `x-kelva-title` so `@kelva/router` updates `document.title`, meta tags, canonical link, and route stylesheets without a full reload.
+
+<CodeTabs labels={['Rust']}>
+<CodeTab>
+
+```rust
+impl Routes for App {
+    async fn account(&self, ctx: &mut PageContext<'_>) -> Result<RouteOutput<AccountProps>> {
+        if ctx.query().unwrap_or_default().contains("logout=1") {
+            ctx.set_cookie("session=; Path=/; HttpOnly; Max-Age=0")?;
+            return Ok(RouteOutput::see_other("/"));
+        }
+
+        let head = DocumentHead::with_title("Account settings")
+            .with_description("Manage your profile and active sessions.");
+
+        Ok(RouteOutput::with_head(AccountProps { name: "Ada".to_owned() }, head))
+    }
+}
+```
+
+</CodeTab>
+</CodeTabs>
+
+## Request metadata, headers, and cookies
+
+Every loader receives a request context with read access to:
+
+- Request headers (`headers()`).
+- Full request URI and query string (`uri()`, `query()`).
+- Active layout swap depth (`swap_depth()`), which is `0` on full page loads and the shared prefix length on soft navigations.
+- The derived 32-byte `actor_hash` used to bind [sealed handles](/docs/server-handles).
+
+Loaders can also attach response headers and `Set-Cookie` values directly on the context. Multiple `Set-Cookie` headers are appended rather than overwritten.
+
+<Callout variant="note" title="Automatic cache safety">
+Whenever a response emits a `Set-Cookie` header or the route uses sealed handles, the transport automatically sets `Cache-Control: no-store` and suppresses `x-kelva-cache-ttl` so user-specific state is never cached by intermediaries or the in-memory response cache.
+</Callout>
+
+## Error semantics
+
+Loaders return a typed `Result`. When a loader returns an error:
+
+- `4xx` errors return the status code and the error message as `text/plain; charset=utf-8` with `Cache-Control: no-store`.
+- `5xx` errors hide the internal message from clients and return only the canonical HTTP reason phrase (for example, `"Internal Server Error"`).
+- Any `Set-Cookie` or extra response headers already recorded on the context before the error are still attached to the error response.
+
+For Rust-specific loader signatures, `PageContext` methods, and `RouteOutput` builders, see [Rust backend overview](/docs/backends/rust).

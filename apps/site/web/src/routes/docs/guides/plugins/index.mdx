@@ -1,0 +1,287 @@
+---
+title: Writing compiler plugins
+description: Implement custom ViewPlugin and TransportPlugin backends using Plugin Protocol v1 over stdio JSON or as Rust crates.
+canonical: https://kelva.dev/docs/guides/plugins
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Writing compiler plugins
+
+`kelvac` separates frontend compilation from backend code generation. You can target a new language, runtime, or HTTP framework by implementing a view plugin, a transport plugin, or both.
+
+## Plugin Protocol v1
+
+`kelvac` defines `PLUGIN_PROTOCOL_VERSION = 1` in `kelvac-ir` and invokes plugins across three phases:
+
+| Phase (`kind`) | Configured section | Input context | Output payload |
+| :--- | :--- | :--- | :--- |
+| `discover` | `[view]` (when `actions` is non-empty) | `DiscoverContext` | `DiscoverOutput` |
+| `view` | `[view]` | `ViewEmitContext` | `ViewEmitOutput` |
+| `transport` | `[transport]` | `TransportEmitContext` | `PluginResponse` |
+
+The phases run in order during `kelvac build`:
+
+1. **`discover`** scans backend source files listed in `[view].actions` and returns RPC endpoints, schemas, `handle_tags`, `rpc_meta`, optional `files`, and `diagnostics`.
+2. **`view`** receives the compiled `SsrIrModule`, `AssetManifestSummary`, `rpc_meta`, and `[view]` options. It emits view code files and an optional opaque `view_abi` JSON value.
+3. **`transport`** receives `SsrIrModule`, `AssetManifestSummary`, the `view_abi` returned by the view plugin, and `[transport]` options. It emits HTTP routing, handler traits, and RPC dispatch files.
+
+## Configuring plugins in `kelva.toml`
+
+Each `[view]` and `[transport]` section must specify either `plugin` or `cmd` (never both). Extra keys in the section are converted from TOML to JSON and passed in `options`.
+
+### Option 1: Named plugin (`plugin`)
+
+```toml
+[view]
+plugin = "go"
+package_name = "views"
+
+[transport]
+plugin = "go-nethttp"
+```
+
+When `plugin = "<name>"` is set, `kelvac` checks its built-in `PluginRegistry` first (`rs` for view and `rs-hyper` for transport). If not built in, `kelvac` spawns an executable from `PATH`:
+
+- View plugin: `kelvac-view-<name>`
+- Transport plugin: `kelvac-transport-<name>`
+
+### Option 2: Explicit command (`cmd`)
+
+```toml
+[view]
+cmd = ["node", "./tools/my-view-plugin.mjs"]
+abi_tag = "custom-v1"
+
+[transport]
+cmd = ["./bin/my-transport-plugin", "--strict"]
+```
+
+`cmd` always spawns an external process over stdio, even if the command name matches a built-in plugin.
+
+## External stdio JSON protocol
+
+External plugins communicate with `kelvac` over standard I/O:
+
+1. `kelvac` writes one JSON `PluginEnvelope` to `stdin` and closes `stdin`.
+2. The plugin writes one JSON response object to `stdout` and exits with status `0`.
+3. `stderr` is inherited directly by `kelvac` for error messages and logs. Any non-zero exit code aborts the build.
+
+### Request envelopes (`stdin`)
+
+All envelopes include `kind` and `protocol_version` at the top level alongside the flattened context fields.
+
+**`discover` envelope:**
+
+```json
+{
+  "kind": "discover",
+  "protocol_version": 1,
+  "project_root": ".",
+  "source_files": ["server/src/main.rs"],
+  "options": {}
+}
+```
+
+**`view` envelope:**
+
+```json
+{
+  "kind": "view",
+  "protocol_version": 1,
+  "project_root": ".",
+  "ir": { "module_id": 123, "build_hash": 456, "components": [], "routes": [] },
+  "assets": { "chunk_base": "/_kv/", "has_nav": true, "stylesheet": "style.css" },
+  "rpc_meta": {},
+  "options": {}
+}
+```
+
+**`transport` envelope:**
+
+```json
+{
+  "kind": "transport",
+  "protocol_version": 1,
+  "project_root": ".",
+  "ir": { "module_id": 123, "build_hash": 456, "components": [], "routes": [] },
+  "assets": { "chunk_base": "/_kv/", "has_nav": true, "stylesheet": "style.css" },
+  "view_abi": { "abi_version": 1 },
+  "options": {}
+}
+```
+
+`view_abi` is omitted if no view plugin ran or if the view plugin returned `null`.
+
+### Response payloads (`stdout`)
+
+**`DiscoverOutput`:**
+
+```json
+{
+  "type_pool": [],
+  "structs": [],
+  "enums": [],
+  "tuples": [],
+  "unions": [],
+  "rpcs": [],
+  "handle_tags": {},
+  "rpc_meta": {},
+  "files": [],
+  "diagnostics": []
+}
+```
+
+**`ViewEmitOutput`:**
+
+```json
+{
+  "files": [
+    { "path": "views.gen.go", "content": "package views\n" }
+  ],
+  "diagnostics": [],
+  "view_abi": { "package": "views" }
+}
+```
+
+**`PluginResponse` (for `transport`):**
+
+```json
+{
+  "files": [
+    { "path": "transport.gen.go", "content": "package server\n" }
+  ],
+  "diagnostics": []
+}
+```
+
+### Example external plugin in TypeScript
+
+Any language that reads `stdin` and writes JSON to `stdout` can implement a plugin:
+
+```ts
+#!/usr/bin/env node
+const chunks: Buffer[] = [];
+for await (const chunk of process.stdin) {
+  chunks.push(Buffer.from(chunk));
+}
+
+const envelope = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+if (envelope.protocol_version !== 1) {
+  process.stderr.write(`unsupported protocol version: ${envelope.protocol_version}\n`);
+  process.exit(1);
+}
+
+if (envelope.kind === 'discover') {
+  process.stdout.write(JSON.stringify({
+    type_pool: [],
+    structs: [],
+    enums: [],
+    tuples: [],
+    unions: [],
+    rpcs: [],
+    handle_tags: {},
+    rpc_meta: {},
+    files: [],
+    diagnostics: [],
+  }));
+} else if (envelope.kind === 'view') {
+  const routes = envelope.ir?.routes?.length ?? 0;
+  process.stdout.write(JSON.stringify({
+    files: [{ path: 'summary.txt', content: `routes=${routes}\n` }],
+    diagnostics: [],
+    view_abi: { routes },
+  }));
+} else if (envelope.kind === 'transport') {
+  process.stdout.write(JSON.stringify({
+    files: [{ path: 'transport-info.json', content: JSON.stringify(envelope.view_abi ?? null) }],
+    diagnostics: [],
+  }));
+}
+```
+
+## Implementing a Rust plugin crate
+
+If you write your plugin in Rust, depend on `kelvac-ir` and implement `ViewPlugin` or `TransportPlugin`:
+
+```rust
+use kelvac_ir::{
+    DiscoverContext, DiscoverOutput, GeneratedFile, PluginError,
+    ViewEmitContext, ViewEmitOutput, ViewPlugin,
+};
+
+pub struct MyViewPlugin;
+
+impl ViewPlugin for MyViewPlugin {
+    fn name(&self) -> &str {
+        "my-lang"
+    }
+
+    fn discover(&self, _ctx: &DiscoverContext) -> Result<DiscoverOutput, PluginError> {
+        Ok(DiscoverOutput::default())
+    }
+
+    fn emit(&self, ctx: &ViewEmitContext) -> Result<ViewEmitOutput, PluginError> {
+        let content = format!("// build_hash = 0x{:08X}\n", ctx.ir.build_hash);
+        Ok(ViewEmitOutput {
+            files: vec![GeneratedFile {
+                path: "views.gen.txt".to_owned(),
+                content,
+            }],
+            diagnostics: Vec::new(),
+            view_abi: None,
+        })
+    }
+}
+```
+
+Expose the plugin as a standalone stdio executable in three lines using `kelvac_ir::run_view_cli` (or `kelvac_ir::run_transport_cli`):
+
+```rust
+fn main() -> std::process::ExitCode {
+    kelvac_ir::run_view_cli(&my_view_plugin::MyViewPlugin)
+}
+```
+
+`run_view_cli` and `run_transport_cli` deserialize `stdin`, check `protocol_version == 1`, validate `kind`, validate all output paths, and write the JSON response to `stdout`.
+
+## Diagnostics, `rpc.gen.ts`, and path security
+
+### Diagnostics
+
+Each diagnostic entry has the shape:
+
+```json
+{
+  "level": "error",
+  "message": "unknown [view] plugin option `foo`",
+  "source_file": "server/src/main.rs",
+  "span_start": null,
+  "span_end": null
+}
+```
+
+Valid levels are `"error"`, `"warning"`, and `"info"`.
+
+- Warnings and info messages print to `stderr`.
+- Any diagnostic with `level: "error"` aborts `kelvac build` or `kelvac check`, even if the plugin exited with status `0`.
+
+### Overriding `rpc.gen.ts` in `discover`
+
+When `[view].actions` is set, `kelvac` automatically generates the TypeScript RPC client (`rpc.gen.ts`) from `DiscoverOutput` unless the discover plugin emits a file with `path: "rpc.gen.ts"`. If `[view].actions_client_out` is set and the discover plugin emits a single file (or `"rpc.gen.ts"`), `kelvac` writes that file directly to `actions_client_out`.
+
+### Output path validation
+
+<Callout variant="warning" title="Strict relative paths">
+  Every `GeneratedFile.path` is validated by `kelvac_ir::validate_output_path` before writing to disk. Invalid paths fail the build immediately.
+</Callout>
+
+Output paths must obey all of these rules:
+
+- Non-empty relative POSIX path (forward slashes only; backslashes `\` are rejected)
+- No NUL bytes
+- No leading `/` or trailing `/`
+- No Windows drive prefix (`C:`)
+- No `.` or `..` path components and no empty segments (`a//b`)
+
+All validated plugin files are written inside `[build].out_dir` using content-addressed write-if-changed. Stale files from previous builds are tracked in `<out_dir>/.kelva-generated.json` and removed automatically when a plugin stops emitting them.

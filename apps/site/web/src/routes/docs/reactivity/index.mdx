@@ -1,0 +1,202 @@
+---
+title: Reactivity and components
+description: Fine-grained signals, computed values, stores, client lifecycle hooks, refs, lazy$() boundaries, and Kelva JSX conventions.
+canonical: https://kelva.dev/docs/reactivity
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Reactivity and components
+
+`@kelva/core` updates DOM nodes directly from fine-grained reactive primitives. There is no virtual DOM diffing and no full-tree hydration on page load.
+
+## Signals and computed values
+
+Use `signal(initialValue)` for mutable state and `computed(fn)` for derived values. Read and write signals through `.value`.
+
+```tsx
+import type { Component } from '@kelva/core';
+
+import { computed, lazy$, signal } from '@kelva/core';
+
+export const Counter: Component = () => {
+	const count = signal(0);
+	const doubled = computed(() => count.value * 2);
+
+	return (
+		<div>
+			<p>
+				Count: {count} (doubled: {doubled})
+			</p>
+			<button
+				type="button"
+				onClick$={lazy$(() => {
+					count.value += 1;
+				})}>
+				Increment
+			</button>
+		</div>
+	);
+};
+```
+
+Signals also expose two helper methods:
+
+- `.peek()` reads the current value without registering a reactive dependency.
+- `.subscribe(listener)` invokes `listener(nextValue)` on changes and returns an unsubscribe function.
+
+`computed(fn)` evaluates lazily, caches its value using `Object.is`, and throws if a cycle occurs.
+
+## Reactive stores
+
+Use `store(initialObject, options)` for fine-grained property tracking on plain objects and arrays.
+
+```tsx
+import { lazy$, store } from '@kelva/core';
+
+const state = store({ title: 'Kelva', clicks: 0, items: ['alpha', 'beta'] });
+```
+
+- By default, nested plain objects and arrays are wrapped recursively (`{ deep: true }`). Pass `{ deep: false }` for shallow tracking.
+- Mutating methods on store arrays (`push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`) batch their updates automatically.
+- Use `isStore(value)` to check whether an object is a reactive store proxy.
+
+## Batching and untracked reads
+
+Use `batch(fn)` to group multiple signal writes into a single effect flush. Use `untracked(fn)` to read signals inside an effect or computed function without subscribing to them.
+
+```ts
+import { batch, signal, untracked } from '@kelva/core';
+
+const first = signal('Ada');
+const last = signal('Lovelace');
+
+batch(() => {
+	first.value = 'Grace';
+	last.value = 'Hopper';
+});
+
+const snapshot = untracked(() => `${first.value} ${last.value}`);
+```
+
+## DOM events and JSX conventions
+
+Configure `tsconfig.json` with `"jsx": "react-jsx"` and `"jsxImportSource": "@kelva/core"`.
+
+- **Event handlers use a trailing `$`**: `onClick$`, `onInput$`, `onSubmit$`, `onKeyDown$`, and other DOM events end with `$`.
+- **Reactive attributes**: Element attributes accept `MaybeSignal<T>` (`T | ReadonlySignal<T> | (() => T)`).
+- **Classes and styles**: Both `class` and `className` are supported. `style` accepts a CSS string or a `StyleObject` including CSS custom properties (`--*`).
+- **Raw HTML**: Pass `trustedHtml(html)` as a child node instead of `dangerouslySetInnerHTML`. Only pass sanitized or trusted markup.
+
+## Lazy event boundaries (`lazy$`) and `lazy`
+
+Wrapping a handler in `lazy$(fn)` tells `kelvac` and `@kelva/vite` to split the handler into an on-demand client chunk.
+
+- On initial SSR load, the browser receives server-rendered HTML, a compact KBP state frame, and the loader.
+- Component functions do not re-run on page load.
+- When the user triggers the event, the loader fetches the split chunk, reads captured signals from KBP, and updates only the bound DOM nodes.
+
+For client-side code splitting of whole components in Layer 0 or Layer 1, use `lazy(loader)`:
+
+```tsx
+import { lazy } from '@kelva/core';
+
+const HeavyChart = lazy(() => import('./HeavyChart'));
+```
+
+Call `HeavyChart.preload()` to warm the component chunk before it renders.
+
+## Client lifecycle hooks, refs, and `ScopeRegistry`
+
+Use `onMountClient(fn, options)` and `effectClient(fn)` for browser-only work inside a component render. Both accept an optional cleanup callback that runs when the component scope is disposed.
+
+### Mount triggers
+
+`onMountClient` accepts an optional `{ trigger }` option to defer execution and chunk loading:
+
+| Trigger | When the callback runs |
+| :--- | :--- |
+| `'load'` | Immediately on mount (default) |
+| `'visible'` | When the root element enters the viewport (`IntersectionObserver`, `200px` margin) |
+| `'idle'` | On `requestIdleCallback` (with timeout fallback) |
+| `'interaction'` | On first `pointerdown`, `focusin`, or `keydown` on the root element |
+| `{ media: string }` | When `window.matchMedia(media)` matches |
+
+```tsx
+import type { Component } from '@kelva/core';
+
+import { onMountClient, ref, signal } from '@kelva/core';
+
+export const BelowFoldWidget: Component = () => {
+	const inputEl = ref<HTMLInputElement>();
+	const status = signal('waiting');
+
+	onMountClient(
+		() => {
+			status.value = 'mounted';
+			inputEl.value?.focus();
+			return () => {
+				status.value = 'disposed';
+			};
+		},
+		{ trigger: 'visible' },
+	);
+
+	return (
+		<section>
+			<p>Status: {status}</p>
+			<input ref={inputEl} type="text" />
+		</section>
+	);
+};
+```
+
+### Storing non-serializable client objects
+
+`ScopeRegistry` is a `Map<number, unknown>` backed by `globalThis.__KELVA__.scopes`. Use it to keep browser-only instances such as `WebSocket`, `CanvasRenderingContext2D`, or chart widgets across `lazy$()` handlers without serializing them into KBP.
+
+```tsx
+import type { Component } from '@kelva/core';
+
+import { lazy$, onMountClient, ScopeRegistry, signal } from '@kelva/core';
+
+export const LiveWidget: Component = () => {
+	const pings = signal(0);
+
+	onMountClient(() => {
+		const widget = { pings: 0 };
+		ScopeRegistry.set(9001, widget);
+		return () => {
+			ScopeRegistry.delete(9001);
+		};
+	});
+
+	return (
+		<button
+			type="button"
+			onClick$={lazy$(() => {
+				const widget = ScopeRegistry.get(9001) as { pings: number } | undefined;
+				if (widget) {
+					widget.pings += 1;
+					pings.value = widget.pings;
+				}
+			})}>
+			Pings: {pings}
+		</button>
+	);
+};
+```
+
+<Callout variant="note" title="Disposal">
+Always remove entries from `ScopeRegistry` in the `onMountClient` cleanup function so repeated soft navigations do not retain stale client objects.
+</Callout>
+
+## Typed numeric brands
+
+JavaScript has a single `number` type, while Layer 2 SSR backends distinguish integer and float widths across the KBP and KVRQ wire boundary. `@kelva/core` exports three branded numeric types and constructors:
+
+- `i32` / `i32(value)` for 32-bit signed integers
+- `i64` / `i64(value)` for 64-bit signed integers (`bigint`)
+- `f64` / `f64(value)` for 64-bit floating-point numbers
+
+Use these types in route prop interfaces and server action signatures when matching backend schemas. See [Compiler rules and diagnostics](/docs/compiler) and [`@kelva/core` reference](/docs/reference/core) for details.

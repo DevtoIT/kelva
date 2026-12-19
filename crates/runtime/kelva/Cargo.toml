@@ -1,0 +1,46 @@
+[package]
+name = "kelva"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core runtime, SSR context, sealed handles, vault, and HTTP primitives for Kelva applications."
+
+[features]
+default = ["http", "compression"]
+http = [
+    "dep:http",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:bytes",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tokio",
+    "kelva-kbp/bytes",
+]
+compression = [
+    "http",
+    "dep:brotli",
+    "dep:flate2",
+    "dep:zstd",
+]
+dev-json = []
+
+[dependencies]
+brotli = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+getrandom.workspace = true
+http = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+kelva-kbp = { workspace = true, default-features = false, features = ["handles"] }
+kelva-macros.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"], optional = true }
+zstd = { workspace = true, optional = true }
+
+[lints]
+workspace = true

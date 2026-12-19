@@ -1,0 +1,208 @@
+---
+title: Getting started
+description: Install prerequisites, scaffold a Kelva project with create-kelva or kelvac new, and run the dev and production build loops.
+canonical: https://kelva.dev/docs/getting-started
+---
+
+import { Callout } from '~/components/docs/Callout';
+import { CodeTab, CodeTabs } from '~/components/docs/CodeTabs';
+
+# Getting started
+
+Scaffold a new Kelva project with `create-kelva` (which invokes `kelvac new`) or run `kelvac new` directly.
+
+## Prerequisites
+
+- **Node.js 22+** and a package manager (`pnpm` recommended; `npm`, `yarn`, and `bun` are supported).
+- **Rust toolchain 1.100.1+** (edition 2024) for Layer 2 projects targeting the built-in Rust + Hyper backend. Layer 0 and Layer 1 projects do not require Rust.
+
+In Layer 2 projects, invoke `kelvac` through `mise run` tasks (when `mise.toml` is generated), via `pnpm exec kelvac` (using the prebuilt `@kelva/kelvac-*` package), or by installing `kelvac` on `PATH`.
+
+## Scaffold a project
+
+<CodeTabs labels={['pnpm', 'npm', 'yarn', 'bun']}>
+<CodeTab>
+
+```bash
+pnpm create kelva my-app
+cd my-app
+```
+
+</CodeTab>
+<CodeTab>
+
+```bash
+npm create kelva@latest my-app
+cd my-app
+```
+
+</CodeTab>
+<CodeTab>
+
+```bash
+yarn create kelva my-app
+cd my-app
+```
+
+</CodeTab>
+<CodeTab>
+
+```bash
+bun create kelva my-app
+cd my-app
+```
+
+</CodeTab>
+</CodeTabs>
+
+`create-kelva` uses a prebuilt platform binary (`@kelva/kelvac-*`), or falls back to `kelvac` on `PATH` or `KELVAC_BIN`.
+
+Without flags in a terminal, `kelvac new` launches an interactive wizard. Pass flags to run non-interactively:
+
+```bash
+kelvac new my-app \
+  --layer layer2 \
+  --backend rust-hyper \
+  --assets self-hosted \
+  --styling tailwind \
+  --pm pnpm \
+  --linter biome \
+  --mise yes
+```
+
+### Scaffolding flags
+
+| Flag | Values | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--layer` | `layer0`, `layer1`, `layer2` (aliases `mpa`/`0`, `spa`/`1`, `ssr`/`2`) | `layer0` | Target Kelva layer |
+| `--pm` | `pnpm`, `npm`, `yarn`, `bun` | Auto-detected or `pnpm` | Package manager |
+| `--styling` | `css`, `tailwind` (`tw`) | `css` | Plain CSS or Tailwind CSS v4 |
+| `--linter` | `biome`, `none` | `biome` | Optional Biome config |
+| `--mise` | `yes` (`y`, `true`, `1`), `no` (`n`, `false`, `0`) | `yes` | Optional `mise.toml` task runner |
+| `--backend` | `rust-hyper`, `custom` | `rust-hyper` | Layer 2 only |
+| `--assets` | `self-hosted`, `embedded` (`embed`, `single-binary`), `cdn` | `self-hosted` | Layer 2 only |
+| `-y`, `--yes` | Flag | Off | Accept defaults without prompts |
+| `--force` | Flag | Off | Overwrite a non-empty target directory |
+
+## Generated project layouts
+
+Every layer scaffolds a starter with Home and About pages plus shared components under `components/<Name>/index.tsx` imported via `~/components/<Name>`.
+
+### Layer 0 (MPA) and Layer 1 (SPA)
+
+```bash
+my-app/
+  package.json
+  tsconfig.json
+  vite.config.ts
+  src/
+    index.html
+    style.css
+    components/
+      Navbar/index.tsx
+      CounterCard/index.tsx
+    pages/          # Layer 0 (mode: 'mpa')
+    routes/         # Layer 1 (mode: 'spa')
+```
+
+Layer 0 and Layer 1 configure `vite.config.ts` with `root: 'src'` and `kelva({ mode: 'mpa' })` or `kelva({ mode: 'spa' })`. When Tailwind CSS v4 is enabled, place `tailwindcss()` from `@tailwindcss/vite` before `kelva(...)`.
+
+```ts
+import { kelva } from '@kelva/vite';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+	root: 'src',
+	resolve: { tsconfigPaths: true },
+	plugins: [kelva({ mode: 'mpa' })], // Use mode: 'spa' for Layer 1
+	build: {
+		outDir: '../dist',
+		emptyOutDir: true,
+	},
+});
+```
+
+### Layer 2 (native SSR)
+
+```bash
+my-app/
+  kelva.toml        # Compiler, view, transport, and dev server config
+  web/
+    package.json
+    tsconfig.json
+    vite.config.ts
+    src/
+      components/
+      routes/
+  server/
+    Cargo.toml
+    src/main.rs
+  gen/              # Generated views, transport router, and manifest
+```
+
+`web/vite.config.ts` uses `mode: 'ssr'`, reads `kelva.toml` via `config: '../kelva.toml'`, and reads `chunk_base` and `stylesheet` from `gen/kelva-manifest.json`:
+
+```ts
+import { kelva } from '@kelva/vite';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+	resolve: { tsconfigPaths: true },
+	plugins: [kelva({ mode: 'ssr', config: '../kelva.toml' })],
+});
+```
+
+`server/src/main.rs` wires the generated code into `kelva_hyper::Server` with `kelva::app!(App)`:
+
+```rust
+use kelva_hyper::prelude::*;
+
+kelva::app!(App);
+
+#[derive(Debug, Default)]
+struct App;
+
+impl Routes for App {}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    Server::new(App)
+        .static_assets(static_assets!("../web/dist"))
+        .serve()
+        .await
+}
+```
+
+## Development loop
+
+For Layer 0 and Layer 1, start Vite directly:
+
+```bash
+pnpm dev
+```
+
+For Layer 2, run `kelvac dev` from the application root:
+
+```bash
+kelvac dev
+```
+
+`kelvac dev` starts the dev proxy, runs Vite in watch mode, and manages the native backend. Markup-only edits hot-reload through the in-memory `SSR-IR` interpreter without recompiling Rust. CSS edits push live updates without a full reload. Route, prop, or action schema changes regenerate `gen/` and restart the backend.
+
+<Callout variant="note" title="Type checking routes">
+Run `kelvac check` to validate routes, prop schemas, and pure expressions without writing files to `gen/`.
+</Callout>
+
+## Production build
+
+For Layer 0 and Layer 1, run `pnpm build` to emit static assets into `dist/`.
+
+For Layer 2, run the three-step build from the application root:
+
+```bash
+kelvac build
+pnpm --dir web exec vite build
+cargo build --release --locked --manifest-path server/Cargo.toml
+```
+
+See [Production and deployment](/docs/deployment) for required release environment variables (`KELVA_SECRET_KEY`), health checks, and container builds.

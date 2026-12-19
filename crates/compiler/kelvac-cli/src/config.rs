@@ -1,0 +1,469 @@
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use kelvac_frontend::{CompileOptions, MdxHighlightConfig};
+use kelvac_ir::wire::DEFAULT_CHUNK_BASE as WIRE_DEFAULT_CHUNK_BASE;
+use kelvac_ir::{DiscoverOutput, PluginOptions};
+use serde::Deserialize;
+
+pub const DEFAULT_OUT_DIR: &str = "gen";
+pub const DEFAULT_CHUNK_BASE: &str = WIRE_DEFAULT_CHUNK_BASE;
+pub const DEFAULT_DEV_HOST: &str = "127.0.0.1";
+pub const DEFAULT_DEV_PORT: u16 = 4173;
+pub const DEFAULT_BACKEND_PORT: u16 = 4174;
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    Invalid(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "failed to read config {}: {source}", path.display())
+            }
+            Self::Parse { path, source } => {
+                write!(f, "failed to parse config {}: {source}", path.display())
+            }
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl Error for ConfigError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Parse { source, .. } => Some(source),
+            Self::Invalid(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKelvaConfig {
+    build: RawBuildSection,
+    #[serde(default)]
+    view: Option<RawViewSection>,
+    #[serde(default)]
+    transport: Option<RawPluginSection>,
+    #[serde(default)]
+    dev: Option<RawDevSection>,
+    #[serde(default)]
+    mdx: Option<RawMdxSection>,
+    #[serde(default)]
+    sitemap: Option<RawSitemapSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMdxSection {
+    #[serde(default)]
+    highlight: Option<MdxHighlightConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSitemapSection {
+    base_url: String,
+    #[serde(default)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDevSection {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    backend_port: Option<u16>,
+    #[serde(default)]
+    backend_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    backend_watch: Vec<PathBuf>,
+    #[serde(default)]
+    frontend_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    css_watch: Vec<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBuildSection {
+    entry: PathBuf,
+    #[serde(default)]
+    out_dir: Option<PathBuf>,
+    #[serde(default)]
+    tsconfig: Option<PathBuf>,
+    #[serde(default)]
+    chunk_base: Option<String>,
+    #[serde(default)]
+    manifest_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawViewSection {
+    #[serde(default)]
+    plugin: Option<String>,
+    #[serde(default)]
+    cmd: Option<Vec<String>>,
+    #[serde(default)]
+    actions: Vec<PathBuf>,
+    #[serde(default)]
+    actions_client_out: Option<PathBuf>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPluginSection {
+    #[serde(default)]
+    plugin: Option<String>,
+    #[serde(default)]
+    cmd: Option<Vec<String>>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DevConfig {
+    pub configured: bool,
+    pub host: String,
+    pub port: u16,
+    pub backend_port: u16,
+    pub backend_cmd: Option<Vec<String>>,
+    pub backend_watch: Vec<PathBuf>,
+    pub frontend_cmd: Option<Vec<String>>,
+    pub css_watch: Vec<PathBuf>,
+}
+
+impl Default for DevConfig {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            host: DEFAULT_DEV_HOST.to_owned(),
+            port: DEFAULT_DEV_PORT,
+            backend_port: DEFAULT_BACKEND_PORT,
+            backend_cmd: None,
+            backend_watch: Vec::new(),
+            frontend_cmd: None,
+            css_watch: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SitemapConfig {
+    pub base_url: String,
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct KelvaConfig {
+    pub config_dir: PathBuf,
+    pub entry: PathBuf,
+    pub out_dir: PathBuf,
+    pub tsconfig: Option<PathBuf>,
+    pub chunk_base: String,
+    pub manifest_out: PathBuf,
+    pub actions: Vec<PathBuf>,
+    pub actions_client_out: Option<PathBuf>,
+    pub view: Option<PluginConfig>,
+    pub transport: Option<PluginConfig>,
+    pub dev: DevConfig,
+    pub mdx_highlight: MdxHighlightConfig,
+    pub sitemap: Option<SitemapConfig>,
+}
+
+impl KelvaConfig {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let raw_text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let raw: RawKelvaConfig =
+            toml::from_str(&raw_text).map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        let base_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        let entry = resolve_path(base_dir, &raw.build.entry);
+        let out_dir = resolve_path(
+            base_dir,
+            raw.build
+                .out_dir
+                .as_deref()
+                .unwrap_or_else(|| Path::new(DEFAULT_OUT_DIR)),
+        );
+        let tsconfig = raw
+            .build
+            .tsconfig
+            .as_deref()
+            .map(|p| resolve_path(base_dir, p));
+        let chunk_base = raw
+            .build
+            .chunk_base
+            .unwrap_or_else(|| DEFAULT_CHUNK_BASE.to_owned());
+        validate_chunk_base(&chunk_base)?;
+        let manifest_out = raw.build.manifest_out.as_deref().map_or_else(
+            || out_dir.join("kelva-manifest.json"),
+            |p| resolve_path(base_dir, p),
+        );
+
+        let (view, actions, actions_client_out) = if let Some(raw_view) = raw.view {
+            let mut sources = Vec::with_capacity(raw_view.actions.len());
+            for action_path in &raw_view.actions {
+                let resolved = resolve_path(base_dir, action_path);
+                if !sources.contains(&resolved) {
+                    sources.push(resolved);
+                }
+            }
+            let client_out = raw_view
+                .actions_client_out
+                .as_deref()
+                .map(|p| resolve_path(base_dir, p));
+            let plugin_cfg = parse_plugin_section(
+                "view",
+                RawPluginSection {
+                    plugin: raw_view.plugin,
+                    cmd: raw_view.cmd,
+                    extra: raw_view.extra,
+                },
+            )?;
+            (Some(plugin_cfg), sources, client_out)
+        } else {
+            (None, Vec::new(), None)
+        };
+
+        let transport = raw
+            .transport
+            .map(|s| parse_plugin_section("transport", s))
+            .transpose()?;
+
+        let dev = parse_dev_section(base_dir, raw.dev)?;
+        let mdx_highlight = raw.mdx.and_then(|m| m.highlight).unwrap_or_default();
+        let sitemap = raw
+            .sitemap
+            .as_ref()
+            .map(|s| parse_sitemap_section(base_dir, &out_dir, s))
+            .transpose()?;
+
+        Ok(Self {
+            config_dir: base_dir.to_path_buf(),
+            entry,
+            out_dir,
+            tsconfig,
+            chunk_base,
+            manifest_out,
+            actions,
+            actions_client_out,
+            view,
+            transport,
+            dev,
+            mdx_highlight,
+            sitemap,
+        })
+    }
+
+    pub fn compile_options(&self, discovered: Option<&DiscoverOutput>) -> CompileOptions {
+        let base = CompileOptions {
+            entry: self.entry.clone(),
+            tsconfig: self.tsconfig.clone(),
+            chunk_base: self.chunk_base.clone(),
+            mdx_highlight: self.mdx_highlight.clone(),
+            ..CompileOptions::default()
+        };
+        if let Some(disc) = discovered {
+            base.with_discovered(disc)
+        } else {
+            base
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginConfig {
+    pub plugin: Option<String>,
+    pub cmd: Option<Vec<String>>,
+    pub options: PluginOptions,
+}
+
+fn parse_dev_section(
+    base_dir: &Path,
+    raw: Option<RawDevSection>,
+) -> Result<DevConfig, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(DevConfig::default());
+    };
+    if let Some(cmd) = &raw.backend_cmd
+        && cmd.is_empty()
+    {
+        return Err(ConfigError::Invalid(
+            "[dev].backend_cmd must contain at least one executable".to_owned(),
+        ));
+    }
+    if let Some(cmd) = &raw.frontend_cmd
+        && cmd.is_empty()
+    {
+        return Err(ConfigError::Invalid(
+            "[dev].frontend_cmd must contain at least one executable".to_owned(),
+        ));
+    }
+    let host = raw
+        .host
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| DEFAULT_DEV_HOST.to_owned());
+    let port = raw.port.unwrap_or(DEFAULT_DEV_PORT);
+    let backend_port = raw.backend_port.unwrap_or(DEFAULT_BACKEND_PORT);
+    if port == 0 || backend_port == 0 {
+        return Err(ConfigError::Invalid(
+            "[dev].port and [dev].backend_port must be non-zero".to_owned(),
+        ));
+    }
+    if port == backend_port {
+        return Err(ConfigError::Invalid(format!(
+            "[dev].port and [dev].backend_port must differ (both are {port})"
+        )));
+    }
+    let backend_watch = raw
+        .backend_watch
+        .iter()
+        .map(|p| resolve_path(base_dir, p))
+        .collect();
+    let css_watch = raw
+        .css_watch
+        .iter()
+        .map(|p| resolve_path(base_dir, p))
+        .collect();
+    Ok(DevConfig {
+        configured: true,
+        host,
+        port,
+        backend_port,
+        backend_cmd: raw.backend_cmd,
+        backend_watch,
+        frontend_cmd: raw.frontend_cmd,
+        css_watch,
+    })
+}
+
+fn validate_chunk_base(chunk_base: &str) -> Result<(), ConfigError> {
+    if chunk_base.is_empty() {
+        return Err(ConfigError::Invalid(
+            "[build].chunk_base must not be empty".to_owned(),
+        ));
+    }
+    if chunk_base.chars().any(char::is_whitespace) || chunk_base.contains("..") {
+        return Err(ConfigError::Invalid(format!(
+            "[build].chunk_base {chunk_base:?} must not contain whitespace or `..`"
+        )));
+    }
+    let valid_prefix = chunk_base.starts_with('/')
+        || chunk_base.starts_with("https://")
+        || chunk_base.starts_with("http://");
+    if !valid_prefix || !chunk_base.ends_with('/') {
+        return Err(ConfigError::Invalid(format!(
+            "[build].chunk_base {chunk_base:?} must start with `/`, `http://`, or `https://` and end with `/`"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_plugin_section(section: &str, raw: RawPluginSection) -> Result<PluginConfig, ConfigError> {
+    if let Some(cmd) = &raw.cmd
+        && cmd.is_empty()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "[{section}].cmd must contain at least one executable path"
+        )));
+    }
+    if raw.plugin.is_some() && raw.cmd.is_some() {
+        return Err(ConfigError::Invalid(format!(
+            "[{section}] cannot specify both `plugin` and `cmd`"
+        )));
+    }
+    if raw.plugin.is_none() && raw.cmd.is_none() {
+        return Err(ConfigError::Invalid(format!(
+            "[{section}] must specify either `plugin` or `cmd`"
+        )));
+    }
+
+    let mut options = PluginOptions::new();
+    for (k, v) in raw.extra {
+        options.insert(k, toml_to_json(v));
+    }
+
+    Ok(PluginConfig {
+        plugin: raw.plugin,
+        cmd: raw.cmd,
+        options,
+    })
+}
+
+fn parse_sitemap_section(
+    base_dir: &Path,
+    out_dir: &Path,
+    raw: &RawSitemapSection,
+) -> Result<SitemapConfig, ConfigError> {
+    let base_url = raw.base_url.trim().trim_end_matches('/').to_owned();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return Err(ConfigError::Invalid(
+            "[sitemap].base_url must start with http:// or https://".to_owned(),
+        ));
+    }
+    let out = raw.out.as_deref().map_or_else(
+        || out_dir.join("sitemap.xml"),
+        |p| resolve_path(base_dir, p),
+    );
+    Ok(SitemapConfig { base_url, out })
+}
+
+fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    }
+}
+
+fn toml_to_json(value: toml::Value) -> serde_json::Value {
+    match value {
+        toml::Value::String(s) => serde_json::Value::String(s),
+        toml::Value::Integer(i) => serde_json::Value::Number(i.into()),
+        toml::Value::Float(f) => serde_json::Number::from_f64(f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        toml::Value::Boolean(b) => serde_json::Value::Bool(b),
+        toml::Value::Datetime(dt) => serde_json::Value::String(dt.to_string()),
+        toml::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(toml_to_json).collect())
+        }
+        toml::Value::Table(table) => {
+            let mut map = serde_json::Map::with_capacity(table.len());
+            for (k, v) in table {
+                map.insert(k, toml_to_json(v));
+            }
+            serde_json::Value::Object(map)
+        }
+    }
+}

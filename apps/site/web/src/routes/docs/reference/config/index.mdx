@@ -1,0 +1,140 @@
+---
+title: kelva.toml
+description: Complete schema, defaults, and validation rules for kelva.toml across build, view, transport, dev, mdx, and sitemap sections.
+canonical: https://kelva.dev/docs/reference/config
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# `kelva.toml`
+
+`kelva.toml` configures `kelvac` for Layer 2 builds and dev workflows. Relative paths in every section resolve from the directory that contains `kelva.toml`.
+
+All top-level sections use strict field validation (`deny_unknown_fields`) except `[view]` and `[transport]`, which forward extra keys to the configured plugin as JSON `options`.
+
+## Full example
+
+```toml
+[build]
+entry = "web/src/routes"
+out_dir = "gen"
+tsconfig = "web/tsconfig.json"
+chunk_base = "/_kv/"
+
+[view]
+plugin = "rs"
+actions = ["server/src/main.rs"]
+actions_client_out = "web/src/rpc.gen.ts"
+
+[transport]
+plugin = "rs-hyper"
+secure_cookie = false
+
+[dev]
+host = "127.0.0.1"
+port = 4173
+backend_port = 4174
+backend_cmd = ["cargo", "run", "--manifest-path", "server/Cargo.toml"]
+backend_watch = ["server/src"]
+frontend_cmd = ["pnpm", "--dir", "web", "exec", "vite", "build", "--watch"]
+css_watch = ["web/src/style.css"]
+
+[mdx.highlight]
+enabled = true
+
+[sitemap]
+base_url = "https://example.com"
+out = "web/public/sitemap.xml"
+```
+
+## `[build]` (required)
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `entry` | path | required | Routes directory (enables file-system routing) or single entry file. |
+| `out_dir` | path | `"gen"` | Output directory for generated plugin files, manifest, and `.kelva-generated.json`. |
+| `tsconfig` | path | none | TypeScript config file for path alias resolution. |
+| `chunk_base` | string | `"/_kv/"` | URL prefix for client chunks and runtime assets. |
+| `manifest_out` | path | `<out_dir>/kelva-manifest.json` | Destination path for `ClientSplitManifest`. |
+
+### `chunk_base` validation rules
+
+`chunk_base` must:
+
+- Be non-empty
+- Start with `/`, `http://`, or `https://`
+- End with `/`
+- Contain no whitespace and no `..`
+
+## `[view]` (optional)
+
+Configures the view codegen and action discovery plugin.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `plugin` | string | none | Named view plugin (`"rs"` built in, or `kelvac-view-<name>` on `PATH`). |
+| `cmd` | string[] | none | Explicit executable and arguments to run over stdio JSON. |
+| `actions` | path[] | `[]` | Backend source files scanned during the `discover` phase (deduplicated). |
+| `actions_client_out` | path | `<out_dir>/rpc.gen.ts` | Output path for the generated TypeScript RPC client when RPCs are discovered. |
+| `<extra keys>` | TOML values | `{}` | Converted to JSON and passed to the plugin in `options`. |
+
+`plugin` and `cmd` are mutually exclusive: you must set exactly one, and `cmd` must contain at least one element.
+
+For built-in `plugin = "rs"` options (`file_name`, `module_name`), see [`kelva-hyper` server](/docs/backends/rust/server).
+
+## `[transport]` (optional)
+
+Configures the HTTP transport and RPC dispatch codegen plugin.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `plugin` | string | none | Named transport plugin (`"rs-hyper"` built in, or `kelvac-transport-<name>` on `PATH`). |
+| `cmd` | string[] | none | Explicit executable and arguments to run over stdio JSON. |
+| `<extra keys>` | TOML values | `{}` | Converted to JSON and passed to the plugin in `options`. |
+
+Like `[view]`, you must specify exactly one of `plugin` or `cmd`.
+
+For built-in `plugin = "rs-hyper"` options (`file_name`, `views_module`, `asset_base`, `chunk_base`, `loader_src`, `stylesheet_href`, `nav_src`, `prefetch`, `prefetch_src`, `secure_cookie`), see [`kelva-hyper` server](/docs/backends/rust/server).
+
+## `[dev]` (optional)
+
+Configures `kelvac dev` proxy ports, child processes, and file watch sets.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `host` | string | `"127.0.0.1"` | Listen address for the dev reverse proxy. |
+| `port` | integer | `4173` | Listen port for the dev reverse proxy (must be non-zero). |
+| `backend_port` | integer | `4174` | Local port passed as `PORT` to `backend_cmd` (must be non-zero and differ from `port`). |
+| `backend_cmd` | string[] | none | Command to start the backend server (must be non-empty if set). |
+| `backend_watch` | path[] | `[]` | Files or directories whose edits trigger a backend restart. |
+| `frontend_cmd` | string[] | none | Command to run the frontend bundler in watch mode (must be non-empty if set). Updates to `asset-manifest.json` emitted by `frontend_cmd` automatically trigger `css-update` (stylesheet-only changes) or `full-reload` (JS entry or chunk changes). |
+| `css_watch` | path[] | `[]` | Files or directories whose edits trigger a `css-update` SSE reload. |
+
+## `[mdx.highlight]` (optional)
+
+Configures build-time syntax highlighting for fenced code blocks in `.mdx` files.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | boolean | `false` | Enable compile-time token highlighting for supported languages (`rust`/`rs`, `ts`/`tsx`, `js`/`jsx`, `toml`, `bash`/`sh`). |
+| `classes.keyword` | string | `"sy-kw"` | CSS class for keywords. |
+| `classes.function` | string | `"sy-fn"` | CSS class for function names. |
+| `classes.type` | string | `"sy-ty"` | CSS class for types. |
+| `classes.string` | string | `"sy-str"` | CSS class for string literals. |
+| `classes.number` | string | `"sy-num"` | CSS class for numeric literals. |
+| `classes.tag` | string | `"sy-tag"` | CSS class for JSX/HTML tags. |
+| `classes.attribute` | string | `"sy-attr"` | CSS class for attributes. |
+| `classes.comment` | string | `"sy-cm"` | CSS class for comments. |
+
+## `[sitemap]` (optional)
+
+Generates an XML sitemap during `kelvac build`.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `base_url` | string | required | Public site origin. Must start with `http://` or `https://` (trailing `/` is trimmed). |
+| `out` | path | `<out_dir>/sitemap.xml` | Destination path for the generated sitemap XML. |
+
+<Callout variant="note" title="Static routes only">
+  `[sitemap]` includes only static routes. `404` routes and routes with dynamic (`[param]`) or catch-all (`[...slug]`) segments are excluded automatically.
+</Callout>

@@ -1,0 +1,188 @@
+---
+title: Layer 1 SPA
+description: Build a client-routed single-page application with @kelva/router, virtual:kelva/routes, route loaders, and Speculation Rules.
+canonical: https://kelva.dev/docs/guides/layer-1-spa
+---
+
+# Layer 1 SPA
+
+Layer 1 adds client-side file-based routing, nested layouts, route loaders, and document head management on top of `@kelva/core`. The output is still a static bundle with no backend required.
+
+## Scaffold the project
+
+```bash
+npx create-kelva my-spa --layer layer1 --pm pnpm --styling css --yes
+cd my-spa
+pnpm install
+```
+
+Generated layout:
+
+```
+my-spa/
+  package.json
+  tsconfig.json
+  vite.config.ts
+  src/
+    index.html
+    main.tsx
+    style.css
+    routes/
+      layout.tsx
+      index.tsx
+      about/
+        index.tsx
+      404.tsx
+```
+
+## Configure Vite
+
+Set `mode: 'spa'` in `vite.config.ts`:
+
+```ts
+import { kelva } from '@kelva/vite';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+	root: 'src',
+	plugins: [kelva({ mode: 'spa' })],
+	resolve: { tsconfigPaths: true },
+	build: { outDir: '../dist', emptyOutDir: true },
+});
+```
+
+`kelvaRoutes()` scans `src/routes` and exposes the route table through `virtual:kelva/routes`.
+
+## Mount `<Router>`
+
+In `src/main.tsx`, import `routes` from `virtual:kelva/routes` and mount `<Router>`:
+
+```tsx
+import { routes } from 'virtual:kelva/routes';
+import { mount } from '@kelva/core';
+import { Router } from '@kelva/router';
+
+import './style.css';
+
+mount(() => <Router routes={routes} speculationRules="prefetch" />, '#app');
+```
+
+Setting `speculationRules="prefetch"` (or `true` / `'prerender'`) enables browser Speculation Rules when supported by the client.
+
+## Create a shared layout and pages
+
+### Layout (`src/routes/layout.tsx`)
+
+Layouts render `<Slot />` for child routes and can compose child `head` values:
+
+```tsx
+import type { Component } from '@kelva/core';
+import type { DocumentHead } from '@kelva/router';
+
+import { Link, Slot } from '@kelva/router';
+
+export const AppLayout: Component = () => (
+	<div>
+		<header>
+			<nav>
+				<Link to="/" activeClass="active" exact>
+					Home
+				</Link>
+				<Link to="/about" activeClass="active" prefetch="hover">
+					About
+				</Link>
+			</nav>
+		</header>
+		<main>
+			<Slot />
+		</main>
+	</div>
+);
+
+export const head: DocumentHead = {
+	title: 'My SPA - %title%',
+};
+
+export default AppLayout;
+```
+
+DOM state inside `AppLayout` persists across child route navigations. A static layout `head` with `%title%` inserts the active child route title into the template. You can also export a function `head` when you need custom logic with route params or location.
+
+### Route with a loader and `staleTime`
+
+Export `loader` and `staleTime` (milliseconds) from any route file. Read the resolved value with `useLoaderData()`:
+
+```tsx
+import type { Component } from '@kelva/core';
+import type { DocumentHead, RouteLoader } from '@kelva/router';
+
+import { useLoaderData } from '@kelva/router';
+
+interface ItemData {
+	id: string;
+	title: string;
+}
+
+export const staleTime = 60_000;
+
+export const loader: RouteLoader<ItemData, { id: string }> = async ({ params, searchParams, signal }) => {
+	const tab = searchParams.get('tab') ?? 'overview';
+	const res = await fetch(`/api/items/${params.id}?tab=${tab}`, { signal });
+	if (!res.ok) {
+		throw new Error(`Failed to load item ${params.id}`);
+	}
+	return res.json();
+};
+
+export const head: DocumentHead = { title: 'Item details' };
+
+export const ItemPage: Component = () => {
+	const data = useLoaderData<ItemData>();
+	return (
+		<section>
+			<h1>{() => data.value.title}</h1>
+			<p>ID: {() => data.value.id}</p>
+		</section>
+	);
+};
+
+export default ItemPage;
+```
+
+Pass `fallback` on `<Router>` or `<Slot>` to show loading UI while lazy route chunks or loaders resolve.
+
+### Not-found page (`src/routes/404.tsx`)
+
+```tsx
+import type { Component } from '@kelva/core';
+import type { DocumentHead } from '@kelva/router';
+
+import { Link, useLocation } from '@kelva/router';
+
+export const NotFoundPage: Component = () => {
+	const location = useLocation();
+
+	return (
+		<section>
+			<h1>404 Not Found</h1>
+			<p>Missing path: {() => location.value.pathname}</p>
+			<Link to="/">Back Home</Link>
+		</section>
+	);
+};
+
+export const head: DocumentHead = { title: 'Not Found' };
+
+export default NotFoundPage;
+```
+
+## Develop, build, and host
+
+```bash
+pnpm exec vite
+pnpm exec vite build
+```
+
+Host `dist/` on any static server configured with an SPA fallback rule that rewrites unknown paths to `/index.html`.
+
+Next: add compiled server rendering, streaming, and binary RPC in [Layer 2 full-stack SSR](/docs/guides/layer-2-ssr).

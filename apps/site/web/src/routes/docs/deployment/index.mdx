@@ -1,0 +1,72 @@
+---
+title: Production and deployment
+description: Configure environment variables, health checks, graceful shutdown, connection limits, reverse-proxy TLS, Docker distroless builds, and static hosting.
+canonical: https://kelva.dev/docs/deployment
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Production and deployment
+
+Layer 0 and Layer 1 applications deploy as static files. Layer 2 applications compile to a native server binary with optional embedded assets.
+
+## Environment variables (Layer 2)
+
+| Variable | Required | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `KELVA_SECRET_KEY` | Yes (release builds) | None | 64-character hex master key (32 bytes), or any non-empty UTF-8 string derived into a 32-byte key with `BLAKE3` (`kelva v1 env-master-key`) |
+| `KELVA_NODE_ID` | No | `1` (`u32`) | Stable node identifier embedded in `Vault<T>` handles for sticky-session routing and diagnostics |
+| `KELVA_ASSET_BASE` | No | `[build].chunk_base` | Runtime override for asset URL prefix (for example, `https://cdn.example.com/_kv/`) |
+| `KELVA_SERVE_STATIC` | No | Enabled for local `chunk_base` | Set to `0` or `false` to disable backend static file serving when using an external CDN |
+| `HOST` | No | `127.0.0.1` | Bind IP address (set to `0.0.0.0` in containers) |
+| `PORT` | No | `4173` | Listen port (set to `8080` for Cloud Run or container platforms) |
+
+<Callout variant="warning" title="Release startup check">
+Release builds refuse to start if `KELVA_SECRET_KEY` is unset, unless you configure a `Keyring` or `HandleCodec` explicitly on `Server`. Never commit production secrets to source control.
+</Callout>
+
+## Health checks, shutdown, and limits
+
+The built-in `kelva-hyper` server provides production lifecycle defaults out of the box:
+
+- **Health check**: `GET /healthz` returns `200 OK` for container readiness and liveness probes (customizable via `Server::healthz_path`).
+- **Graceful shutdown**: Handles `SIGTERM` and `SIGINT` by stopping new accepts and draining in-flight connections up to a 30-second grace window before exiting.
+- **Connection limits and timeouts**: Enforces a default cap of `4096` concurrent connections (`Server::max_connections`), a 10-second header read timeout, and a 60-second keep-alive timeout.
+- **Reverse-proxy TLS**: Terminate TLS at your edge proxy or load balancer (Cloud Run, Envoy, Caddy, or Nginx) and forward HTTP/1.1 or HTTP/2 traffic to the server port. Keep `[transport].secure_cookie = true` in `kelva.toml`.
+
+For Rust server tuning (`Keyring` rotation, `StaticResponseCache`, and `SecurityHeaders`), see [`kelva-hyper` server](/docs/backends/rust/server).
+
+## Multi-stage Docker build (Layer 2)
+
+Package a Layer 2 Rust application into a minimal `gcr.io/distroless/cc-debian12:nonroot` image using `static_assets!("../web/dist")` so release builds embed all frontend chunks into the binary:
+
+```bash
+# Multi-stage Dockerfile pattern
+FROM debian:bookworm-slim AS builder
+WORKDIR /app
+# Install Node, pnpm, and Rust, then:
+RUN kelvac build \
+  && pnpm --dir web exec vite build \
+  && cargo build --release --locked --manifest-path server/Cargo.toml
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+COPY --from=builder /app/server/target/release/my-app /my-app
+ENV HOST=0.0.0.0
+ENV PORT=8080
+EXPOSE 8080
+ENTRYPOINT ["/my-app"]
+```
+
+Pass `KELVA_SECRET_KEY` as a runtime secret when starting the container:
+
+```bash
+docker run -p 8080:8080 -e KELVA_SECRET_KEY="$(openssl rand -hex 32)" my-app
+```
+
+## Static deployment (Layers 0 and 1)
+
+Run `pnpm build` to emit static HTML, JS, CSS, and precompressed `.br`/`.gz`/`.zst` files into `dist/`.
+
+- **Layer 0 (MPA)**: Upload `dist/` to any static host or CDN (Cloudflare Pages, Netlify, S3 + CloudFront, Nginx). Each route has its own directory `index.html` (for example, `dist/about/index.html`).
+- **Layer 1 (SPA)**: Upload `dist/` to any static host and configure a fallback rewrite so unmatched non-asset paths serve `/index.html` with status `200` (while `404.tsx` handles unknown routes in the client router).
+- Configure immutable caching (`Cache-Control: public, max-age=31536000, immutable`) on hashed files under `assets/` and `Cache-Control: public, max-age=0, must-revalidate` on `.html` entry files.

@@ -1,0 +1,97 @@
+["js:build"]
+hide = true
+depends = ["core:build", "router:build", "vite:build", "create-kelva:build"]
+
+["rust:build"]
+hide = true
+run = "cargo build --workspace"
+
+["site:gen"]
+hide = true
+depends = ["rust:build"]
+dir = "apps/site"
+run = "../../target/debug/kelvac build"
+
+["e2e:testbed:gen"]
+hide = true
+depends = ["rust:build"]
+dir = "e2e/testbed"
+run = "../../target/debug/kelvac build"
+
+["root:typecheck"]
+hide = true
+run = "pnpm exec tsc --noEmit -p tsconfig.json"
+
+["core:build"]
+hide = true
+dir = "packages/core"
+run = "pnpm run build"
+
+["core:typecheck"]
+hide = true
+dir = "packages/core"
+run = "pnpm exec tsc --noEmit"
+
+["router:build"]
+hide = true
+depends = ["core:build"]
+dir = "packages/router"
+run = "pnpm exec tsdown"
+
+["router:typecheck"]
+hide = true
+depends = ["core:build"]
+dir = "packages/router"
+run = "pnpm exec tsc --noEmit"
+
+["vite:build"]
+hide = true
+depends = ["core:build"]
+dir = "packages/vite"
+run = "pnpm exec tsdown"
+
+["vite:typecheck"]
+hide = true
+depends = ["core:build"]
+dir = "packages/vite"
+run = "pnpm exec tsc --noEmit"
+
+["create-kelva:build"]
+hide = true
+dir = "packages/create-kelva"
+run = "pnpm exec tsdown"
+
+["create-kelva:typecheck"]
+hide = true
+dir = "packages/create-kelva"
+run = "pnpm exec tsc --noEmit"
+
+["site:web:typecheck"]
+hide = true
+depends = ["core:build", "router:build", "vite:build", "site:gen"]
+dir = "apps/site/web"
+run = "pnpm exec tsc --noEmit"
+
+["e2e:typecheck"]
+hide = true
+depends = ["core:build", "router:build", "vite:build"]
+dir = "e2e"
+run = "pnpm exec tsc --noEmit"
+
+["e2e:testbed:web:typecheck"]
+hide = true
+depends = ["core:build", "router:build", "vite:build", "e2e:testbed:gen"]
+dir = "e2e/testbed/web"
+run = "pnpm exec tsc --noEmit"
+
+["e2e:testbed:mpa:typecheck"]
+hide = true
+depends = ["core:build", "vite:build"]
+dir = "e2e/testbed/mpa"
+run = "pnpm exec tsc --noEmit"
+
+["e2e:testbed:spa:typecheck"]
+hide = true
+depends = ["core:build", "router:build", "vite:build"]
+dir = "e2e/testbed/spa"
+run = "pnpm exec tsc --noEmit"

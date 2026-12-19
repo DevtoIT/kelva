@@ -1,0 +1,72 @@
+---
+title: Choosing a layer
+description: Compare Kelva Layer 0 (MPA), Layer 1 (SPA), and Layer 2 (SSR), decide which layer fits your app, and upgrade cleanly between layers.
+canonical: https://kelva.dev/docs/layers
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Choosing a layer
+
+Kelva separates client reactivity, client routing, and native server rendering into three layers. Start at the lowest layer that meets your requirements and move up only when you need the next capability.
+
+## Layer comparison
+
+| Capability | Layer 0 (MPA) | Layer 1 (SPA) | Layer 2 (SSR) |
+| :--- | :--- | :--- | :--- |
+| Packages | `@kelva/core`, `@kelva/vite` | `@kelva/core`, `@kelva/router`, `@kelva/vite` | `kelvac`, `@kelva/core`, `@kelva/router`, `@kelva/vite`, host SDK |
+| `@kelva/vite` mode | `mode: 'mpa'` | `mode: 'spa'` | `mode: 'ssr'` |
+| Page discovery | `src/pages/**/index.{tsx,mdx}` | `src/routes/**/index.{tsx,mdx}` | `web/src/routes/**/index.{tsx,mdx}` |
+| Navigation | Full document navigation | Client-side `<Slot />` swaps | Layout-preserving streaming soft navigation (`x-kelva-stream: 1`) |
+| State model | In-memory `ScopeRegistry` | `ScopeRegistry` + route loader cache | Binary `KBP` state frames + `ScopeRegistry` |
+| Data fetching | Standard `fetch` in client hooks | Typed route loaders + `staleTime` | Server route loaders, `<AsyncBoundary>`, `KVRQ` binary RPC |
+| Security boundary | Browser only | Browser only | Opaque `ServerHandle<T>` tokens (AEAD or `Vault<T>`) |
+| Hosting | Any static host or CDN | Any static host or CDN + HTTP API | Single native binary (e.g. Rust + Hyper) + optional CDN |
+
+## When to pick each layer
+
+### Layer 0: Static MPA
+
+Pick Layer 0 when you want static HTML pages with minimal interactive islands and zero client-side router overhead.
+
+- Good fit for marketing sites, landing pages, documentation without dynamic server data, or embedding Kelva islands inside an existing non-Kelva server.
+- Every page compiles to its own HTML entry from a single `src/index.html` shell.
+- Follow the [Layer 0 static MPA guide](/docs/guides/layer-0-mpa).
+
+### Layer 1: Client-routed SPA
+
+Pick Layer 1 when you are building an app-like interface backed by an existing REST or GraphQL API and want instant client transitions without operating a Kelva SSR server.
+
+- Adds file-system routing, route groups, nested layouts (`<Slot />`), `<Link>` prefetching, route loaders with `staleTime`, and Speculation Rules.
+- Deploys as static files with SPA fallback routing to `index.html`.
+- Follow the [Layer 1 SPA guide](/docs/guides/layer-1-spa).
+
+### Layer 2: Full-stack native SSR
+
+Pick Layer 2 when you need fast first paint with streamed HTML, SEO for dynamic routes, zero client hydration, or a typed server boundary with binary RPC and opaque handles.
+
+- `kelvac` compiles TSX and MDX views ahead of time into `SSR-IR`, then `ViewPlugin` and `TransportPlugin` generate native server code (Rust + Hyper out of the box, or custom plugins for other languages).
+- Components run on the server and resume in the browser from `KBP` binary frames without re-executing component trees.
+- Follow the [Layer 2 full-stack SSR guide](/docs/guides/layer-2-ssr).
+
+## Moving up a layer
+
+Because components, signals, `lazy$()` handlers, and MDX syntax are shared across layers, upgrading keeps your component code intact.
+
+### Layer 0 to Layer 1
+
+1. Install `@kelva/router`.
+2. Move pages from `src/pages/` to `src/routes/` and add a root `src/routes/layout.tsx` rendering `<Slot />`.
+3. Change `kelva({ mode: 'mpa' })` to `kelva({ mode: 'spa' })` in `vite.config.ts`.
+4. Replace plain `<a href>` navigation links with `<Link to>` from `@kelva/router`.
+
+### Layer 1 to Layer 2
+
+1. Move frontend files into `web/` and add `kelva.toml` at the repository root pointing `entry = "web/src/routes"`.
+2. Switch `web/vite.config.ts` to `kelva({ mode: 'ssr', config: '../kelva.toml' })` and remove `root: 'src'` and `build.outDir`.
+3. Create the `server/` crate (or target backend) and wire `kelva::app!(App)` and `Server::new(App)`.
+4. Move client route loaders into `impl Routes for App` methods returning typed props, and move mutations into `#[kelva::action]` methods.
+
+<Callout variant="tip" title="Shared component convention">
+Keep reusable UI components in `src/components/<Name>/index.tsx` and avoid browser-only APIs in the top-level render body. Put DOM or browser setup inside `onMountClient`, `effectClient`, or `lazy$()` so components stay portable across all three layers.
+</Callout>

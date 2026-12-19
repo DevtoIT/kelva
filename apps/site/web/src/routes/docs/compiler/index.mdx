@@ -1,0 +1,149 @@
+---
+title: Compiler rules and diagnostics
+description: Pure functions, view expression constraints, boundary schema types, IR optimizations, build hashes, and kelvac error codes.
+canonical: https://kelva.dev/docs/compiler
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Compiler rules and diagnostics
+
+In Layer 2, `kelvac-frontend` compiles TypeScript and TSX into target-neutral `SSR-IR`. Because server views execute in a native backend (such as Rust) without a JavaScript engine, the compiler enforces a closed boundary type system and a deterministic view expression subset.
+
+## Pure functions (`@pure`)
+
+You can write shared helper functions in TypeScript and call them inside server-rendered views by marking the declaration with a leading `// @pure` or `/* @pure */` comment:
+
+```ts
+// @pure
+export function formatCount(count: i32): string {
+  if (count === 0) {
+    return 'empty';
+  }
+  return `${count} items`;
+}
+```
+
+The comment must appear immediately before the declaration (with only whitespace between the comment and `export` or `function`).
+
+### Allowed statements and expressions
+
+`@pure` functions lower into `IrFunction` and compile to native code in the target view plugin. They support:
+
+- `let` / `const` declarations, local reassignments, `if` / `else`, `while`, `for...of`, `switch`, `break`, `continue`, and `return`
+- Arithmetic, bitwise, logical, and comparison operators (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `>>>`, `**`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, `~`, unary `-`)
+- Built-in pure operations:
+  - String: `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `includes`, `startsWith`, `endsWith`, `slice`, `replace`, `split`, `encodeURIComponent`
+  - Array: `join`, `includes`, `slice`, `at`
+  - Math: `Math.floor`, `Math.ceil`, `Math.round`, `Math.abs`, `Math.min`, `Math.max`
+  - Conversions: `Number(...)`, `String(...)`, `Boolean(...)`
+
+### Disallowed constructs in `@pure`
+
+The verifier rejects the following inside `@pure` functions with `E0303`:
+
+- `await`, `new`, `yield`
+- Browser globals: `window`, `document`, `globalThis`, `navigator`, `localStorage`, `fetch`
+- Unsupported statements such as `try`/`catch`, `throw`, `for...in`, or class declarations
+
+## View and boundary constraints
+
+`kelvac-frontend` recognizes Kelva intrinsics (`signal`, `store`, `computed`, `ref`, `onMountClient`, `effectClient`, `lazy$`, `AsyncBoundary`, `Slot`, `Link`, `ServerHandle`, `TrustedHtml`, `i32`, `i64`, `f64`) automatically or via `@kelva/core` imports.
+
+Keep these rules in mind when writing Layer 2 components:
+
+- **No live signals into `<AsyncBoundary>` (`E0202`)**: Do not pass a `Signal` or `store` prop into `<AsyncBoundary>`. Pass a resolved plain schema value or a `ServerHandle`.
+- **No cyclic `computed()` dependencies (`E0305`)**: Computed signal graphs inside a component must be acyclic.
+- **Explicit types on TS RPC exports (`E0304`)**: Every exported `async` RPC function in TypeScript must annotate all parameter types and its return type, and cannot use rest parameters (`E0303`).
+- **Static client-only code lives in hooks or `lazy$()`**: Browser APIs (`window`, `document`, `localStorage`) belong inside `onMountClient`, `effectClient`, or `lazy$()`, never in the server render body.
+
+## Boundary schema types (`IrType`)
+
+Props, signals, and RPC parameters or return values that cross the server-client boundary must resolve to a closed `IrType`.
+
+| TypeScript type | `IrType` | Notes |
+| :--- | :--- | :--- |
+| `boolean` | `Bool` | Also boolean literals |
+| `number` | `F64` | Also numeric literals |
+| `bigint` | `I64` | Also bigint literals |
+| `i32`, `i64`, `f64` | `I32`, `I64`, `F64` | Branded numeric types from `@kelva/core` |
+| `string` | `Utf8Str` | Also string and template literals |
+| `Date` | `Timestamp` | Unix timestamp |
+| `Uint8Array` | `Bytes` | Raw byte slice |
+| `TrustedHtml` | `TrustedHtml` | Pre-sanitized HTML body string |
+| `T[]`, `Array<T>`, `ReadonlyArray<T>` | `List(T)` | Ordered list |
+| `Set<T>`, `ReadonlySet<T>` | `Set(T)` | Unique set |
+| `Map<K, V>`, `ReadonlyMap<K, V>`, `Record<K, V>` | `Map(K, V)` | Key-value map |
+| `[A, B, C?]` | `Tuple` | Optional elements supported; rest elements rejected |
+| `T \| null \| undefined` | `Option(T)` | Nullable or optional field |
+| `interface`, inline `{ ... }` | `Struct` | Nominal or inline struct |
+| Discriminated union, TS `enum` | `TaggedEnum` | Tagged union with discriminant field |
+| General union `A \| B` | `Union` | General closed union |
+| `ServerHandle<"Tag", mode?>` | `ServerHandle` | Mode is `"stateless"` (default), `"stateful"`, or `"vault"` |
+
+### Supported TypeScript utility types
+
+`kelvac-frontend` evaluates these utility types at compile time:
+
+- `Readonly<T>`
+- `Partial<T>` and `Required<T>` (on object or interface types; cyclic references rejected)
+- `Pick<T, K>` and `Omit<T, K>`
+- `NonNullable<T>`, `Exclude<T, U>`, `Extract<T, U>`
+
+### Rejected boundary types (`E0201`)
+
+The compiler rejects open or non-serializable types at boundaries:
+
+- `any`, `unknown`, `symbol`, untyped `object`
+- Function types and constructor types (except recognized event handler props on components)
+- Tuple rest elements (`[string, ...number[]]`)
+- `this` types
+- More than 65,534 boundary schemas in a single build (`u16::MAX - 1`)
+
+<Callout variant="note" title="Rust action type rules">
+  When discovering server actions from Rust via `[view].actions`, additional Rust-specific rules apply (for example, `BTreeMap` and `BTreeSet` are supported while `HashMap`, `HashSet`, `Box`, `Cow`, and `()` unit returns are rejected). See [Actions, handles, and Vault](/docs/backends/rust/actions-handles).
+</Callout>
+
+## IR optimizations and `build_hash`
+
+Before invoking plugins, `kelvac-ir` runs optimization passes on `SsrIrModule`:
+
+1. `coalesce_static_bytes`: merges static HTML fragments and constant expressions into contiguous byte writes.
+2. `eliminate_dead_scopes_and_nodes`: removes unused scope allocations and DOM node slots.
+3. `elide_escapes`: skips runtime HTML escaping on expressions proven safe.
+4. `merge_adjacent_static_bytes`: fuses adjacent static byte instructions after earlier passes.
+5. `prune_dead_components` and `prune_dead_structs`: drops unreachable components, async tasks, and structs from the final module.
+
+After optimization, `SsrIrModule::compute_build_hash` computes a 32-bit BLAKE3 digest (`KLVA-BUILD-V1`) over:
+
+- `module_id`, `type_pool`, `structs`, `enums`, `tuples`, `unions`
+- Component metadata (`name`, `schema_id`, `props_type`, slots, signal props, handler props)
+- `routes`, `rpcs`, `async_tasks`
+- The serialized `ClientSplitManifest` JSON
+
+This `build_hash` drives two mechanisms:
+
+- **Skew detection**: Requests send `build_hash` in the `KVRQ` binary header. A mismatch returns `409 Conflict` with `x-kelva-skew: 1`, which triggers an automatic reload (or `KelvaSkewError` when `onSkew: 'throw'` is set).
+- **Dev hot reload**: `kelvac dev` compares schemas between compiles to decide between `markup-only` (in-memory IR swap, no backend restart) and `schema-changed` (plugin regeneration + backend restart).
+
+## Diagnostic error codes
+
+| Code | Stage | Meaning |
+| :--- | :--- | :--- |
+| `E0001` | Parse / MDX | TypeScript, TSX, or MDX syntax error (including invalid or nested YAML frontmatter). |
+| `E0002` | Semantic | JavaScript or TypeScript semantic error reported by `oxc_semantic`. |
+| `E0101` | Route discovery | Missing routes directory, symlink cycle, duplicate route or 404 path, catch-all not in final segment, duplicate route param, ambiguous `layout.tsx` + `layout!.tsx`, or missing `@<name>` layout. |
+| `E0102` | Module graph | Unresolved import specifier or unreadable source file. |
+| `E0201` | Schema | Unsupported boundary type (`any`, `unknown`, `object`, tuple rest, etc.), invalid `ServerHandle` syntax, cyclic utility type, or schema limit exceeded. |
+| `E0202` | Boundary verification | Live `Signal` or `store` passed into `<AsyncBoundary>` or invalid reactive boundary crossing. |
+| `E0303` | Lowering / `@pure` | Unsupported statement or expression in a view, `@pure` function, or RPC (such as `await`, `new`, browser globals in `@pure`, or RPC rest params). |
+| `E0304` | Lowering | Missing explicit type annotation on an RPC parameter or return value, or invalid component/JSX lowering input. |
+| `E0305` | Reactivity | Cyclic `computed()` dependency graph inside a component. |
+
+## Common errors and troubleshooting
+
+- **Top-level `onMountClient` or `effectClient`**: Call `onMountClient` and `effectClient` inside a component function body, not at module top level. Calling them at module scope disconnects them from the component scope and breaks disposal on soft navigation.
+- **Missing `KELVA_SECRET_KEY` in release builds**: Release builds of `kelva-hyper` refuse to start when `KELVA_SECRET_KEY` is unset, unless you configure a `Keyring` or `HandleCodec` explicitly on `Server`. Set `KELVA_SECRET_KEY` to a 64-character hex string (32 bytes) or any non-empty UTF-8 secret.
+- **`409 Conflict` build skew on RPC**: Occurs when a browser tab from an older deployment calls `/_kv/rpc` against a newer server (`x-kelva-skew: 1`). By default, `callRpc` reloads the page (`onSkew: 'reload'`). Override `onSkew: 'throw'` only if you want to catch `KelvaSkewError` and prompt the user manually.
+- **`<AsyncBoundary>` child prop type errors**: TypeScript expects required props on an async child component (for example, `<MetricsPanel />`) because the server loader supplies those props at request time. Add `{/* @ts-expect-error Server-loaded props are supplied by Routes::<name> */}` directly above the child element inside `<AsyncBoundary>`.
+- **Action not found or missing from `rpc.gen.ts`**: List every Rust source file containing `#[kelva::action]` under `[view].actions` in `kelva.toml`, then run `kelvac build` to regenerate `web/src/rpc.gen.ts` and `gen/transport.gen.rs`.

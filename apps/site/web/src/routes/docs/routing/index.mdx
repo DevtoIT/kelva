@@ -1,0 +1,200 @@
+---
+title: Routing and layouts
+description: File-system route conventions, nested and named layouts, Link prefetching, DocumentHead merging, and SPA router hooks.
+canonical: https://kelva.dev/docs/routing
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Routing and layouts
+
+Kelva uses the same file-system routing conventions across `@kelva/vite` (Layer 1 SPA) and `kelvac` (Layer 2 SSR). Layer 0 MPA uses a simpler `src/pages/` discovery model covered in [Layer 0 static MPA](/docs/guides/layer-0-mpa).
+
+## File conventions
+
+Routes live under `src/routes` by default (or the `entry` directory in `kelva.toml`).
+
+| File | URL path | Purpose |
+| :--- | :--- | :--- |
+| `index.tsx` or `index.mdx` | Directory URL | Page component for that directory |
+| `404.tsx` or `404.mdx` | Unmatched paths | Not-found fallback for the current scope |
+| `layout.tsx` | Wraps sibling and child routes | Shared shell rendering `<Slot />` |
+| `layout!.tsx` | Resets parent layouts | Starts a fresh layout chain at this directory |
+| `layout-<name>.tsx` | Named layout | Layout selected explicitly by `index@<name>.tsx` or `index@<name>.mdx` |
+| `(group)/` | Omitted from URL | Organizes routes and attaches scoped layouts |
+| `[param]/index.tsx` | `/:param` | Dynamic single-segment parameter |
+| `[...slug]/index.tsx` | `/*slug` | Catch-all parameter (must be the final segment) |
+
+A directory cannot contain both `index.tsx` and `index.mdx` for the same route. Route discovery rejects collisions at build time.
+
+### Route groups
+
+Parenthesized directories such as `(app)` attach a shared layout without adding a URL segment.
+
+```
+web/src/routes/
+  (app)/
+    layout.tsx          # Shared app chrome
+    index.tsx           # Serves "/"
+    workspace/
+      layout.tsx        # Nested workspace layout
+      a/index.tsx       # Serves "/workspace/a"
+      b/index.tsx       # Serves "/workspace/b"
+  standalone/
+    layout.tsx          # Separate root layout
+    index.tsx           # Serves "/standalone"
+```
+
+### Named layouts and layout resets
+
+- Place `layout-narrow.tsx` alongside `index@narrow.tsx` to wrap that page in the `narrow` layout instead of the default `layout.tsx`.
+- Place `layout!.tsx` in a subdirectory to discard ancestor layouts and start a new chain from that directory.
+
+## Layouts and `<Slot />`
+
+Layouts render child content through `<Slot />` from `@kelva/router`.
+
+```tsx
+import type { Component } from '@kelva/core';
+
+import { Link, Slot } from '@kelva/router';
+
+export const AppLayout: Component = () => (
+	<div class="app-shell">
+		<header>
+			<nav>
+				<Link to="/" activeClass="active" exact>
+					Home
+				</Link>
+				<Link to="/workspace/a" activeClass="active" prefetch="hover">
+					Workspace
+				</Link>
+			</nav>
+		</header>
+		<main>
+			<Slot />
+		</main>
+	</div>
+);
+
+export default AppLayout;
+```
+
+In Layer 2 SSR, Kelva wraps the active view inside a neutral container with `data-kv-view="1"` and `style="display:contents"`. Wrapping `<Slot />` inside `<main>` does not create nested `<main>` elements.
+
+## `<Link>` navigation, prefetching, and view transitions
+
+`<Link>` renders an anchor element that participates in client routing (Layer 1) and streaming soft navigation (Layer 2).
+
+Key props on `<Link>`:
+
+- `to` or `href`: target route path or URL.
+- `params`, `search`, `hash`: typed parameter interpolation and query/hash helpers.
+- `activeClass` and `exact`: toggles CSS classes and sets `aria-current="page"` when active.
+- `replace` and `state`: controls `history.replaceState` and history state.
+- `prefetch`: `'hover'` (default), `'visible'`, or `'none'`.
+
+### Soft navigation and layout preservation
+
+During Layer 2 soft navigation, `@kelva/router/stream` requests the target URL with `x-kelva-stream: 1` and the current `x-kelva-layouts` chain:
+
+- When routes share a layout prefix (such as `/workspace/a` to `/workspace/b`), only the differing inner slot swaps. Persistent state inside ancestor layouts stays intact.
+- When navigating across incompatible root layouts (such as `/workspace/a` to `/standalone`) or when a build-hash skew is detected, the router falls back to a full document navigation.
+
+Enable View Transitions by passing `viewTransition: true` to `<Router>` / `createRouter` (Layer 1) or `installStreamNavigation` (Layer 2).
+
+## Document head management
+
+Routes and layouts export `head` to control `<title>`, `<meta>`, and `<link>` tags.
+
+### Static head and MDX frontmatter
+
+```tsx
+export const head = {
+	title: 'Workspace A',
+	description: 'Workspace route with route-scoped CSS.',
+};
+```
+
+In `.mdx` files, flat YAML frontmatter (`title`, `description`, `canonical`) sets the same metadata.
+
+### Layout head and `%title%` composition
+
+Layouts (`layout.tsx`) can export a static `head` object in both Layer 1 SPA and Layer 2 SSR. Kelva merges head metadata bottom-up from the active page through each enclosing layout:
+
+- `title` with `%title%`: if the child title is non-empty, Kelva replaces `%title%` in the parent layout title with the child title. If the child title is empty, Kelva skips the template title so raw `%title%` is not emitted.
+- `title` without `%title%`: the child title wins if non-empty. Otherwise, the parent title is used as a fallback.
+- `description` and `canonical`: the child value wins if set. Otherwise, the parent value is inherited.
+- `meta` and `metaProperties`: child entries override parent entries with the same `name` or `property` key. Non-conflicting parent entries are inherited.
+
+Nested layouts compose `%title%` templates at every level:
+
+```tsx
+// src/routes/layout.tsx
+export const head = { title: 'Kelva - %title%' };
+
+// src/routes/docs/layout.tsx
+export const head = { title: 'Docs - %title%' };
+```
+
+With a page at `src/routes/docs/index.mdx` that sets `title: Overview`, the resolved `<title>` is `Kelva - Docs - Overview`.
+
+In Layer 2 SSR, layouts only support static `export const head = { ... }` objects. Exporting `head = 'dynamic'` on a layout fails at compile time.
+
+### Composed head functions (Layer 1 SPA)
+
+In Layer 1 SPA, `head` can also be a function when you need custom logic using the resolved child head, params, URL, or location:
+
+```tsx
+import type { DocumentHead } from '@kelva/router';
+
+export const head: DocumentHead = ({ head: childHead }) => ({
+	title: childHead.title ? `${childHead.title} - My App` : 'My App',
+});
+```
+
+### Dynamic head in Layer 2 SSR
+
+In Layer 2 SSR, export `export const head = 'dynamic';` on a page route when the server computes `<title>` or `<meta>` tags at request time via `RouteOutput::with_head(...)`. The dynamic `DocumentHead` merges on top of enclosing static layout heads and server `default_head`, including `%title%` composition. See [Data loading and responses](/docs/data-loading).
+
+## SPA router hooks and loaders
+
+In Layer 1 SPA apps mounted with `<Router>`, components read reactive router state through hooks from `@kelva/router`:
+
+| Hook | Return type | Purpose |
+| :--- | :--- | :--- |
+| `useRouter()` | `RouterInstance` | Programmatic navigation (`navigate`, `back`, `forward`, `prefetch`) |
+| `useLocation()` | `ReadonlySignal<RouterLocation>` | Current `pathname`, `search`, `hash`, `href` |
+| `useParams<P>()` | `ReadonlySignal<P>` | Matched route parameters |
+| `useSearchParams()` | `[ReadonlySignal<URLSearchParams>, setSearchParams]` | Read and update query parameters |
+| `useMatch<P>()` | `ReadonlySignal<RouteMatch<P> \| null>` | Current slot match object |
+| `useLoaderData<T>()` | `ReadonlySignal<T>` | Data returned by the route's `loader` |
+| `useDocumentHead()` | `ReadonlySignal<ResolvedDocumentHead>` | Resolved head metadata |
+
+### Route loaders and `staleTime`
+
+Layer 1 routes can export a `loader` function and an optional `staleTime` (in milliseconds) to cache loader results across navigations:
+
+```tsx
+import type { RouteLoader } from '@kelva/router';
+
+import { useLoaderData } from '@kelva/router';
+
+export const staleTime = 30_000;
+
+export const loader: RouteLoader<{ title: string }, { id: string }> = async ({ params, signal }) => {
+	const res = await fetch(`/api/posts/${params.id}`, { signal });
+	return res.json();
+};
+
+export default function PostPage() {
+	const post = useLoaderData<{ title: string }>();
+	return <h1>{() => post.value.title}</h1>;
+}
+```
+
+<Callout variant="note" title="No route guards">
+`@kelva/router` does not have `beforeEnter` or `beforeLeave` guard hooks. Handle access checks and redirects inside route loaders (Layer 1) or server route handlers (Layer 2).
+</Callout>
+
+See [`@kelva/router` reference](/docs/reference/router) for the complete API and [Layer 1 SPA guide](/docs/guides/layer-1-spa) for a full walkthrough.

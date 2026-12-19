@@ -1,0 +1,16 @@
+{
+	"name": "@kelva/testbed-spa",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "vite build"
+	},
+	"dependencies": {
+		"@kelva/core": "workspace:*",
+		"@kelva/router": "workspace:*"
+	},
+	"devDependencies": {
+		"@kelva/vite": "workspace:*",
+		"vite": "8.4.4"
+	}
+}

@@ -1,0 +1,109 @@
+---
+title: "@kelva/vite"
+description: API reference for @kelva/vite unified kelva() plugin modes (mpa, spa, ssr) and standalone Vite plugins.
+canonical: https://kelva.dev/docs/reference/vite
+---
+
+# `@kelva/vite`
+
+`@kelva/vite` integrates Kelva JSX transforms, MDX compilation, MPA/SPA file discovery, chunk splitting, and Layer 2 SSR asset bundling with Vite 8 and Rolldown.
+
+## Unified `kelva(options)` plugin
+
+`kelva(options?: KelvaPluginOptions): Plugin[]` selects a plugin pipeline based on `mode` (default `'mpa'`).
+
+### `mode: 'mpa'` (Layer 0)
+
+```ts
+kelva({
+	mode: 'mpa',
+	mdx: true, // KelvaMdxOptions | boolean
+	jsx: true, // KelvaJsxOptions | boolean
+	pages: {
+		pagesDir: 'src/pages', // falls back to 'pages'
+		mountSelector: '#app',
+		template: 'index.html',
+	},
+	split: false, // KelvaSplitOptions | false
+});
+```
+
+Discovers `index.tsx` and `index.mdx` under `pagesDir`, extracts static `head` or MDX frontmatter, serves HTML routes in Vite dev (`configureServer`), and emits per-page HTML files and precompressed `.br`/`.gz`/`.zst` assets on build. Pass `pages: false` to manage HTML entries manually.
+
+### `mode: 'spa'` (Layer 1)
+
+```ts
+kelva({
+	mode: 'spa',
+	mdx: true, // KelvaMdxOptions | boolean
+	jsx: true, // KelvaJsxOptions | boolean
+	routes: {
+		routesDir: 'src/routes', // falls back to 'routes'
+		dts: undefined, // string | false
+		virtualId: 'virtual:kelva/routes',
+	},
+	split: false, // KelvaSplitOptions | false
+});
+```
+
+Scans `routesDir` and generates `virtual:kelva/routes` with lazy route imports, nested/named layouts, `404` fallbacks, and Vite dev file watching. Pass `routes: false` to provide a manual route table.
+
+### `mode: 'ssr'` (Layer 2)
+
+```ts
+kelva({
+	mode: 'ssr',
+	config: '../kelva.toml',
+	manifestPath: '../gen/kelva-manifest.json',
+	outDir: undefined,
+	stylesheet: undefined, // string | false
+	inlineCssThreshold: 18_000,
+	inlineLoader: true,
+	nav: true,
+	prefetch: true,
+	root: undefined,
+	chunkPrefix: undefined,
+	manifestVirtualId: undefined,
+});
+```
+
+#### `KelvaSsrOptions`
+
+| Option | Type | Description |
+| :--- | :--- | :--- |
+| `config` | `string` | Path to `kelva.toml`. Used to locate `entry`, `out_dir`, `chunk_base`, and `manifest_out`. |
+| `manifestPath` | `string` | Path to `kelva-manifest.json` emitted by `kelvac build`. |
+| `outDir` | `string` | Overrides the output directory. |
+| `stylesheet` | `string \| false` | Explicit global stylesheet path, or `false` to disable stylesheet entries. |
+| `inlineCssThreshold` | `number` | Maximum CSS file size in bytes to include inline in `asset-manifest.json` (`inlineCss`). |
+| `inlineLoader` | `boolean` | Captures minified loader code in `asset-manifest.json` (`inlineLoader`) for zero-external-JS first paint. |
+| `nav` | `boolean` | Bundles `@kelva/router/stream` soft navigation (`true` when `manifest.has_nav !== false`). |
+| `prefetch` | `boolean` | Emits `prefetch-worker` and `prefetch-sw` (plus standalone `prefetch` if `nav` is disabled). |
+| `root` | `string` | Base directory for resolving relative config and manifest paths. |
+| `chunkPrefix` | `string` | Virtual module prefix for split chunks. |
+| `manifestVirtualId` | `string` | Virtual module ID for the split manifest (default `virtual:kelva/manifest`). |
+
+#### SSR build output (`asset-manifest.json`)
+
+`kelvaSsr()` reads `kelva-manifest.json`, splits handlers and client mounts into virtual chunks, bundles global and route-scoped CSS (`routeStylesheets`), writes `asset-manifest.json` (`KelvaSsrAssetManifest`), and emits precompressed `.br`/`.gz`/`.zst` files for compressible outputs. In watch mode (`vite build --watch`), `kelvaSsr()` skips `.br`/`.gz`/`.zst` precompression and defaults `build.minify` to `false` when unset for faster incremental rebuilds.
+
+SSR mode does not run a Vite dev server proxy. Use `kelvac dev`, which supervises the backend server alongside `vite build --watch` and `css_watch`.
+
+## Standalone plugins and helpers
+
+`@kelva/vite` exports each sub-plugin and helper individually:
+
+| Export | Purpose |
+| :--- | :--- |
+| `kelvaJsx(options?)` | Wraps reactive JSX expressions in thunks for fine-grained updates. Options: `include`, `exclude`, `allowVirtualPrefixes`. |
+| `kelvaMdx(options?)` | Compiles `.mdx` files to Kelva TSX and parses flat YAML frontmatter into `export const meta`. Options: `include`, `exclude`, `jsxImportSource`, `remarkPlugins`, `rehypePlugins`. |
+| `kelvaMpa(options?)` | Standalone Layer 0 MPA page discovery plugin. |
+| `kelvaRoutes(options?)` | Standalone Layer 1 SPA file-based route generator (`virtual:kelva/routes`). |
+| `kelvaSplit(options)` | Splits client chunks from a `kelva-manifest.json` file or inline `ClientSplitManifest`. |
+| `kelvaSsr(options?)` | Full Layer 2 SSR plugin array (`[ssrPlugin, splitPlugin, jsxPlugin]`). |
+| `transformKelvaJsx` | Programmatic JSX expression transform helper. |
+| `compileKelvaMdx` | Programmatic MDX compilation helper. |
+| `parseMdxFrontmatter` | Extracts flat YAML frontmatter and body from an MDX string. |
+| `loadSplitManifest` | Loads and validates a `kelva-manifest.json` file. |
+| `getSplitEntryMap` | Returns the Rolldown entry map for all split chunks in a manifest. |
+| `MANIFEST_PROTOCOL_VERSION` | Expected protocol version for `kelva-manifest.json`. |

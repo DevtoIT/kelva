@@ -1,0 +1,260 @@
+---
+title: Layer 2 full-stack SSR
+description: Build a compiled, resumable full-stack app with nested layouts, AsyncBoundary streaming, KVRQ server actions, sealed handles, and kelvac dev.
+canonical: https://kelva.dev/docs/guides/layer-2-ssr
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# Layer 2 full-stack SSR
+
+Layer 2 compiles your TSX and MDX routes into native backend views via `kelvac`, bundles split client chunks via `@kelva/vite`, and serves resumable HTML, streaming slots, and binary RPC from a compiled server.
+
+## Scaffold and configure
+
+Create a Layer 2 app with `create-kelva`:
+
+```bash
+npx create-kelva my-app --layer layer2 --assets self-hosted --pm pnpm --styling css --yes
+cd my-app
+pnpm --dir web install
+```
+
+`kelva.toml` connects the route tree, action discovery, generated RPC client, and dev commands:
+
+```toml
+[build]
+entry = "web/src/routes"
+tsconfig = "web/tsconfig.json"
+
+[view]
+plugin = "rs"
+actions = ["server/src/main.rs"]
+actions_client_out = "web/src/rpc.gen.ts"
+
+[transport]
+plugin = "rs-hyper"
+
+[dev]
+backend_cmd = ["cargo", "run", "--manifest-path", "server/Cargo.toml"]
+frontend_cmd = ["pnpm", "--dir", "web", "exec", "vite", "build", "--watch"]
+css_watch = ["web/src"]
+```
+
+`web/vite.config.ts` uses `kelva({ mode: 'ssr' })` pointed at `kelva.toml`:
+
+```ts
+import { kelva } from '@kelva/vite';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+	plugins: [
+		kelva({
+			mode: 'ssr',
+			config: '../kelva.toml',
+			inlineLoader: true,
+			inlineCssThreshold: 18_000,
+			prefetch: true,
+			nav: true,
+		}),
+	],
+	resolve: {
+		tsconfigPaths: true,
+	},
+});
+```
+
+## Nested layouts and soft navigation
+
+Use route groups and nested `layout.tsx` files to keep shared chrome and client state alive across navigations:
+
+```tsx
+// web/src/routes/(app)/workspace/layout.tsx
+import type { Component } from '@kelva/core';
+
+import { lazy$, signal } from '@kelva/core';
+import { Link, Slot } from '@kelva/router';
+
+export const head = { title: 'Workspace - %title%' };
+
+export const WorkspaceLayout: Component = () => {
+	const layoutCount = signal(0);
+
+	return (
+		<div class="workspace-shell">
+			<nav>
+				<Link to="/workspace/a" activeClass="active" prefetch="hover">
+					Tab A
+				</Link>
+				<Link to="/workspace/b" activeClass="active" prefetch="hover">
+					Tab B
+				</Link>
+			</nav>
+			<button
+				type="button"
+				onClick$={lazy$(() => {
+					layoutCount.value += 1;
+				})}>
+				Layout count: {layoutCount}
+			</button>
+			<section>
+				<Slot />
+			</section>
+		</div>
+	);
+};
+
+export default WorkspaceLayout;
+```
+
+Importing a CSS file inside `workspace/a/index.tsx` scopes that stylesheet to `/workspace/a` via `routeStylesheets`. Moving between `/workspace/a` and `/workspace/b` streams only the inner slot over `x-kelva-stream` while preserving `layoutCount`. Exporting a static `head` object with `%title%` on a layout composes child route titles into the layout template at compile time.
+
+## Progressive streaming with `<AsyncBoundary>`
+
+Wrap slow server-loaded components in `<AsyncBoundary fallback={...}>`. Boundaries can run in parallel or be nested inside another boundary.
+
+```tsx
+// web/src/routes/(app)/stream/index.tsx
+import type { Component, i32 } from '@kelva/core';
+
+import { AsyncBoundary, lazy$, signal } from '@kelva/core';
+
+export interface StreamShellProps {
+	requestId: string;
+}
+
+export interface SlotAProps {
+	label: string;
+	initialClicks: i32;
+}
+
+export const SlotA: Component<SlotAProps> = (props) => {
+	const clicks = signal<number>(props.initialClicks);
+
+	return (
+		<div>
+			<h2>{props.label}</h2>
+			<button
+				type="button"
+				onClick$={lazy$(() => {
+					clicks.value += 1;
+				})}>
+				Clicks: {clicks}
+			</button>
+		</div>
+	);
+};
+
+export const StreamPage: Component<StreamShellProps> = (props) => (
+	<div>
+		<h1>Request {props.requestId}</h1>
+		<AsyncBoundary fallback={<p>Loading slot...</p>}>
+			{/* @ts-expect-error Server-loaded props are supplied by Routes::slot_a */}
+			<SlotA />
+		</AsyncBoundary>
+	</div>
+);
+
+export default StreamPage;
+```
+
+The server flushes the shell immediately so First Contentful Paint fires before `Routes::slot_a` resolves. When `slot_a` completes, Kelva streams an out-of-order HTML swap plus its KBP frame and activates the slot's handlers without touching the shell.
+
+## Server actions and sealed handles
+
+Annotate backend methods with `#[kelva::action]` in `server/src/main.rs`:
+
+```rust
+use kelva_hyper::prelude::*;
+
+impl App {
+    #[kelva::action]
+    fn submit_note(name: String, message: String) -> String {
+        format!("saved:{name}:{message}")
+    }
+
+    #[kelva::action]
+    fn verify_session(
+        &self,
+        req: &RequestContext,
+        token: ServerHandle<SessionToken>,
+    ) -> Result<String> {
+        let session = req.open(&token)?;
+        Ok(format!("user:{}:{}", session.user_id, session.role))
+    }
+}
+```
+
+Running `kelvac build` generates typed client wrappers in `web/src/rpc.gen.ts`:
+
+```ts
+// web/src/rpc.gen.ts (generated)
+import type { ServerHandle } from '@kelva/core';
+
+import { callRpc } from '@kelva/core/rpc';
+
+export async function submitNote(name: string, message: string): Promise<string> {
+	return callRpc<string>(RPC_SUBMIT_NOTE, [name, message]);
+}
+
+export async function verifySession(token: ServerHandle<'SessionToken'>): Promise<string> {
+	return callRpc<string>(RPC_VERIFY_SESSION, [token]);
+}
+```
+
+Call generated actions from `lazy$()` handlers on the route:
+
+```tsx
+import type { Component, ServerHandle } from '@kelva/core';
+
+import { lazy$, signal } from '@kelva/core';
+
+import { submitNote, verifySession } from '~/rpc.gen';
+
+export interface ActionsProps {
+	session: ServerHandle<'SessionToken'>;
+}
+
+export const ActionsPage: Component<ActionsProps> = (props) => {
+	const session = signal<ServerHandle<'SessionToken'>>(props.session);
+	const status = signal('idle');
+
+	return (
+		<div>
+			<button
+				type="button"
+				onClick$={lazy$(async () => {
+					status.value = await submitNote('Ada', 'Hello KVRQ');
+				})}>
+				Submit note
+			</button>
+			<button
+				type="button"
+				onClick$={lazy$(async () => {
+					status.value = await verifySession(session.value);
+				})}>
+				Verify session
+			</button>
+			<p>{status}</p>
+		</div>
+	);
+};
+
+export default ActionsPage;
+```
+
+## Run live development and production builds
+
+Start the live development supervisor:
+
+```bash
+kelvac dev
+```
+
+`kelvac dev` watches TSX, MDX, CSS, and Rust files. Markup and CSS edits update in the browser without restarting the server process.
+
+<Callout variant="tip" title="Production build order">
+Run `kelvac build`, then `pnpm --dir web exec vite build`, then `cargo build --release --manifest-path server/Cargo.toml`. Vite reads `gen/kelva-manifest.json` emitted by `kelvac`, and the Rust server loads or embeds `web/dist/asset-manifest.json`.
+</Callout>
+
+See [Data loading and responses](/docs/data-loading), [Server actions and RPC](/docs/actions), [Sealed handles and Vault](/docs/server-handles), and [Production and deployment](/docs/deployment) for deeper coverage.

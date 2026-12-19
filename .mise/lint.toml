@@ -1,0 +1,31 @@
+["js:lint"]
+hide = true
+run = ["biome check ."]
+
+["js:lint:fix"]
+hide = true
+run = ["biome check --write --unsafe ."]
+
+["rust:lint"]
+hide = true
+depends = ["site:gen", "e2e:testbed:gen"]
+run = [
+  "cargo fmt --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo fmt --manifest-path apps/site/server/Cargo.toml --check",
+  "cargo clippy --manifest-path apps/site/server/Cargo.toml --all-targets -- -D warnings",
+  "cargo fmt --manifest-path e2e/testbed/server/Cargo.toml --check",
+  "cargo clippy --manifest-path e2e/testbed/server/Cargo.toml --all-targets -- -D warnings",
+]
+
+["rust:lint:fix"]
+hide = true
+depends = ["site:gen", "e2e:testbed:gen"]
+run = [
+  "cargo clippy --workspace --all-targets --fix --allow-dirty -- -D warnings",
+  "cargo fmt",
+  "cargo clippy --manifest-path apps/site/server/Cargo.toml --all-targets --fix --allow-dirty -- -D warnings",
+  "cargo fmt --manifest-path apps/site/server/Cargo.toml",
+  "cargo clippy --manifest-path e2e/testbed/server/Cargo.toml --all-targets --fix --allow-dirty -- -D warnings",
+  "cargo fmt --manifest-path e2e/testbed/server/Cargo.toml",
+]

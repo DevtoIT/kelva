@@ -1,0 +1,16 @@
+[package]
+name = "kelvac-rs-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared Rust codegen utilities and view-to-transport ABI types for Kelva compiler plugins."
+
+[dependencies]
+kelvac-ir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

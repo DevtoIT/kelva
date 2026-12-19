@@ -1,0 +1,124 @@
+---
+title: Sealed handles and Vault
+description: Opaque ServerHandle tokens for passing authenticated server state across the SSR and RPC boundary using stateless AEAD encryption or node-local Vault storage.
+canonical: https://kelva.dev/docs/server-handles
+---
+
+import { Callout } from '~/components/docs/Callout';
+import { CodeTab, CodeTabs } from '~/components/docs/CodeTabs';
+
+# Sealed handles and Vault
+
+`ServerHandle<T>` lets a server pass sensitive values or live server-side state through the browser during SSR and accept them back in a [server action](/docs/actions) without exposing plaintext or allowing tampering.
+
+In the browser, a handle is an opaque byte buffer stored in the `KBP` handle table and referenced by a `TaggedSlot`. Client code can pass a handle to an RPC action, but cannot read, forge, or alter its contents.
+
+## Two handle modes
+
+Kelva provides two cryptographic handle modes that share the same client-side `ServerHandle<'Tag'>` surface:
+
+| Property | Stateless handle (`HandleMode::Stateless`) | Vault handle (`HandleMode::Vault`) |
+| --- | --- | --- |
+| Storage | Payload carried inside the token | Value stays in server memory (`Vault<T>`) |
+| Cryptography | `XChaCha20-Poly1305` AEAD (56-byte overhead) | 64-byte token with `BLAKE3` keyed MAC |
+| Multi-node scaling | Works on any node sharing the same `Keyring` | Node-local; requires sticky sessions |
+| Mutation | Immutable once sealed | Mutable in place (`with_vault_mut`) and removable (`remove_vault`) |
+| Best for | Session claims, signed cursors, small authorization tokens | Non-serializable state, mutable drafts, short-lived server resources |
+
+### Stateless AEAD handles
+
+A stateless handle encrypts the serialized payload with `XChaCha20-Poly1305` using a 24-byte random nonce and a subkey derived from your master key. The authenticated associated data (AAD) binds:
+
+- Domain tag `"KLVA-H1"`
+- `key_id` (16-bit key version)
+- `schema_id` (16-bit type tag hash)
+- `flags` (including user-binding bit)
+- `expires_unix` (64-bit Unix timestamp)
+- 32-byte `actor_hash`
+
+Any change to the ciphertext, header, schema, expiration, or caller identity causes decryption to fail with `401 Unauthorized`.
+
+### Stateful Vault handles
+
+A Vault handle stores the Rust value in a sharded, bounded in-memory `Vault<T>` on the server and sends only a 64-byte signed reference to the browser: `key_id`, `schema_id`, `origin_node_id`, `expires_unix`, a 16-byte random UUID, and a 32-byte `BLAKE3` keyed MAC over `"KLVA-H2"` and the `actor_hash`.
+
+<Callout variant="warning" title="Sticky sessions for Vault handles">
+Each `Vault<T>` checks the token's `origin_node_id` (from `KELVA_NODE_ID`, default `1`). If a request reaches a different node, verification returns `409 Conflict`. Use stateless handles for horizontally scaled services without sticky routing.
+</Callout>
+
+## Client-bound vs user-bound handles
+
+Every handle is cryptographically bound to a 32-byte `actor_hash`:
+
+- **Client-bound (default)**: Derived from the signed `HttpOnly` client ID cookie (`__Host-kv_cid` in secure mode, `kv_cid` in dev) using `BLAKE3("cid:" || cid)`. If a route uses handles and the browser does not have a valid cookie yet, the server mints and sets one automatically.
+- **User-bound**: Derived from an application-supplied user identifier using `BLAKE3("uid:" || user_id)`. Stateless user-bound handles set `HANDLE_FLAG_BIND_USER_ID` (`0x0001`).
+
+A handle sealed for a user must be opened with the user-bound API and matching `user_id`; mixing client-bound and user-bound calls fails with `401 Unauthorized`.
+
+## TTLs and key rotation
+
+- **Expiration**: Both modes enforce `expires_unix` (default `3600` seconds). Expired handles return `401 Unauthorized`, and expired Vault entries are evicted lazily on access and periodically per shard.
+- **Keyring rotation**: `Keyring` holds an active `key_id` plus any number of historical keys. Each master key derives three domain-separated `BLAKE3` subkeys (stateless AEAD, Vault MAC, and client-cookie MAC). Calling `rotate(new_id, new_key)` signs all new tokens and cookies with `new_id` while continuing to verify tokens issued under older keys until you call `remove_key(old_id)`.
+
+## End-to-end example
+
+Declare the prop with `ServerHandle<'SessionToken'>` in TSX and pass it to an action inside `lazy$()`:
+
+<CodeTabs labels={['TSX', 'Rust']}>
+<CodeTab>
+
+```tsx
+import type { Component, ServerHandle } from '@kelva/core';
+
+import { lazy$, signal } from '@kelva/core';
+
+import { currentUser } from '~/rpc.gen';
+
+export interface HomeProps {
+	session: ServerHandle<'SessionToken'>;
+}
+
+export const HomePage: Component<HomeProps> = (props) => {
+	const userId = signal<string>('unknown');
+
+	return (
+		<button
+			type="button"
+			onClick$={lazy$(async () => {
+				const id = await currentUser(props.session);
+				userId.value = String(id);
+			})}>
+			User: {userId}
+		</button>
+	);
+};
+
+export default HomePage;
+```
+
+</CodeTab>
+<CodeTab>
+
+```rust
+impl Routes for App {
+    async fn index(&self, ctx: &mut PageContext<'_>) -> Result<HomeProps> {
+        let session = ctx.seal(&SessionToken { user_id: 42 })?;
+        Ok(HomeProps {
+            session: session.cast(),
+        })
+    }
+}
+
+impl App {
+    #[kelva::action]
+    fn current_user(&self, req: &RequestContext, token: ServerHandle<SessionToken>) -> Result<i64> {
+        let session = req.open(&token)?;
+        Ok(session.user_id as i64)
+    }
+}
+```
+
+</CodeTab>
+</CodeTabs>
+
+For `HandlePayload`, `VaultPayload`, `Vault<T>`, `.cast()`, and `Keyring` setup in Rust, see [Rust actions, handles, and Vault](/docs/backends/rust/actions-handles).

@@ -1,0 +1,165 @@
+---
+title: Layer 0 static MPA
+description: Build a multi-page static site with @kelva/core, @kelva/vite in MPA mode, MDX pages, and standard HTML navigation.
+canonical: https://kelva.dev/docs/guides/layer-0-mpa
+---
+
+# Layer 0 static MPA
+
+Layer 0 produces static multi-page HTML bundles using `@kelva/core` and `@kelva/vite`. It requires no router and no backend server.
+
+## Scaffold the project
+
+Create a Layer 0 project with `create-kelva`:
+
+```bash
+npx create-kelva my-mpa --layer layer0 --pm pnpm --styling css --yes
+cd my-mpa
+pnpm install
+```
+
+Generated layout:
+
+```
+my-mpa/
+  package.json
+  tsconfig.json
+  vite.config.ts
+  src/
+    index.html
+    style.css
+    pages/
+      index.tsx
+      about/
+        index.mdx
+```
+
+## Configure Vite and TypeScript
+
+`vite.config.ts` enables `kelva({ mode: 'mpa' })` with `root: 'src'`:
+
+```ts
+import { kelva } from '@kelva/vite';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+	root: 'src',
+	plugins: [kelva({ mode: 'mpa' })],
+	resolve: { tsconfigPaths: true },
+	build: { outDir: '../dist', emptyOutDir: true },
+});
+```
+
+`tsconfig.json` points JSX at `@kelva/core`:
+
+```js
+{
+	"compilerOptions": {
+		"jsx": "react-jsx",
+		"jsxImportSource": "@kelva/core"
+	}
+}
+```
+
+## Add TSX and MDX pages
+
+`kelvaMpa()` scans `src/pages/**/index.tsx` and `src/pages/**/index.mdx`. Each directory becomes a standalone HTML entry synthesized from `src/index.html`.
+
+### Interactive TSX page (`src/pages/index.tsx`)
+
+Export a static `head` object and a default component:
+
+```tsx
+import type { Component } from '@kelva/core';
+
+import { computed, signal } from '@kelva/core';
+
+export const head = {
+	title: 'Layer 0 MPA Home',
+	description: 'Static MPA page with fine-grained signals.',
+};
+
+export const HomePage: Component = () => {
+	const count = signal(0);
+	const doubled = computed(() => count.value * 2);
+
+	return (
+		<main>
+			<h1>Layer 0 MPA</h1>
+			<p>
+				Count: <strong>{count}</strong> | Doubled: <strong>{doubled}</strong>
+			</p>
+			<button
+				type="button"
+				onClick$={() => {
+					count.value += 1;
+				}}>
+				Increment
+			</button>
+			<nav>
+				<a href="/about/">About</a>
+			</nav>
+		</main>
+	);
+};
+
+export default HomePage;
+```
+
+### Static MDX page (`src/pages/about/index.mdx`)
+
+YAML frontmatter sets `<title>` and `<meta name="description">` for the generated HTML page:
+
+```
+---
+title: About
+description: Static MDX page compiled by @kelva/vite.
+---
+
+# About
+
+This page compiles from MDX in Layer 0 MPA mode.
+
+<a href="/">Back home</a>
+```
+
+## How `kelvaMpa()` builds HTML
+
+You keep a single `src/index.html` shell containing a mount element (`#app` by default). For every discovered page:
+
+- `kelvaMpa()` injects the page's `title` and `description` into `<head>`.
+- It generates a virtual entry that calls `mount(Page, '#app')`.
+- On production build, it emits `dist/index.html`, `dist/about/index.html`, hashed JS/CSS assets, and precompressed `.br`/`.gz`/`.zst` copies.
+
+To customize discovery or manage HTML files manually, pass options to `pages`:
+
+```ts
+kelva({
+	mode: 'mpa',
+	pages: {
+		pagesDir: 'src/pages',
+		mountSelector: '#app',
+		template: 'index.html',
+	},
+});
+```
+
+Pass `pages: false` to disable automatic page discovery.
+
+## Develop, build, and deploy
+
+Run the Vite dev server during development:
+
+```bash
+pnpm exec vite
+```
+
+Build static output into `dist/`:
+
+```bash
+pnpm exec vite build
+```
+
+Deploy `dist/` to any static file host or CDN. Every directory has its own `index.html`, so no SPA catch-all rewrite rule is required.
+
+Next: upgrade to client-side navigation in [Layer 1 SPA](/docs/guides/layer-1-spa) or check the [`@kelva/vite` reference](/docs/reference/vite).

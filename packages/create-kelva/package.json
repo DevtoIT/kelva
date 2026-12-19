@@ -1,0 +1,46 @@
+{
+	"name": "create-kelva",
+	"version": "0.1.0",
+	"description": "Scaffold a new Kelva application.",
+	"license": "ISC",
+	"homepage": "https://github.com/devtoit/kelva",
+	"bugs": {
+		"url": "https://github.com/devtoit/kelva/issues"
+	},
+	"keywords": [
+		"kelva",
+		"create-kelva",
+		"scaffold",
+		"cli",
+		"ssr"
+	],
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/devtoit/kelva.git",
+		"directory": "packages/create-kelva"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"engines": {
+		"node": ">=22"
+	},
+	"type": "module",
+	"bin": {
+		"create-kelva": "./dist/index.js"
+	},
+	"files": [
+		"dist",
+		"LICENSE"
+	],
+	"optionalDependencies": {
+		"@kelva/kelvac-darwin-arm64": "0.1.0",
+		"@kelva/kelvac-darwin-x64": "0.1.0",
+		"@kelva/kelvac-linux-arm64-gnu": "0.1.0",
+		"@kelva/kelvac-linux-arm64-musl": "0.1.0",
+		"@kelva/kelvac-linux-x64-gnu": "0.1.0",
+		"@kelva/kelvac-linux-x64-musl": "0.1.0",
+		"@kelva/kelvac-win32-arm64-msvc": "0.1.0",
+		"@kelva/kelvac-win32-x64-msvc": "0.1.0"
+	}
+}

@@ -1,0 +1,21 @@
+[build]
+entry = "web/src/routes"
+tsconfig = "web/tsconfig.json"
+
+[mdx.highlight]
+enabled = true
+
+[sitemap]
+base_url = "https://kelva.dev"
+out = "web/public/sitemap.xml"
+
+[view]
+plugin = "rs"
+
+[transport]
+plugin = "rs-hyper"
+
+[dev]
+backend_cmd = ["cargo", "run", "--manifest-path", "server/Cargo.toml"]
+frontend_cmd = ["pnpm", "--dir", "web", "exec", "vite", "build", "--watch"]
+css_watch = ["web/src"]

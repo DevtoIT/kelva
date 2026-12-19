@@ -1,0 +1,108 @@
+{
+	"name": "@kelva/core",
+	"version": "0.1.0",
+	"description": "Core reactive signals, JSX runtime, and resumable SSR loader for Kelva.",
+	"license": "ISC",
+	"homepage": "https://github.com/devtoit/kelva",
+	"bugs": {
+		"url": "https://github.com/devtoit/kelva/issues"
+	},
+	"keywords": [
+		"kelva",
+		"signals",
+		"reactivity",
+		"jsx",
+		"ssr",
+		"resumability"
+	],
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/devtoit/kelva.git",
+		"directory": "packages/core"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"engines": {
+		"node": ">=22"
+	},
+	"type": "module",
+	"scripts": {
+		"build": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\" && tsdown"
+	},
+	"sideEffects": [
+		"./dist/loader.js",
+		"./dist/prefetch-worker.js",
+		"./dist/prefetch-sw.js"
+	],
+	"files": [
+		"dist",
+		"LICENSE"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./internal": {
+			"types": "./dist/internal.d.ts",
+			"import": "./dist/internal.js"
+		},
+		"./loader": {
+			"types": "./dist/loader.d.ts",
+			"import": "./dist/loader.js"
+		},
+		"./ext": {
+			"types": "./dist/ext.d.ts",
+			"import": "./dist/ext.js"
+		},
+		"./lifecycle": {
+			"types": "./dist/lifecycle.d.ts",
+			"import": "./dist/lifecycle.js"
+		},
+		"./kbp": {
+			"types": "./dist/kbp.d.ts",
+			"import": "./dist/kbp.js"
+		},
+		"./rpc": {
+			"types": "./dist/rpc.d.ts",
+			"import": "./dist/rpc.js"
+		},
+		"./structural": {
+			"types": "./dist/structural.d.ts",
+			"import": "./dist/structural.js"
+		},
+		"./stream": {
+			"types": "./dist/stream.d.ts",
+			"import": "./dist/stream.js"
+		},
+		"./chunk-helpers": {
+			"types": "./dist/chunk-helpers.d.ts",
+			"import": "./dist/chunk-helpers.js"
+		},
+		"./dom-helpers": {
+			"types": "./dist/dom-helpers.d.ts",
+			"import": "./dist/dom-helpers.js"
+		},
+		"./prefetch": {
+			"types": "./dist/prefetch.d.ts",
+			"import": "./dist/prefetch.js"
+		},
+		"./prefetch-worker": {
+			"types": "./dist/prefetch-worker.d.ts",
+			"import": "./dist/prefetch-worker.js"
+		},
+		"./prefetch-sw": {
+			"types": "./dist/prefetch-sw.d.ts",
+			"import": "./dist/prefetch-sw.js"
+		},
+		"./jsx-runtime": {
+			"types": "./dist/jsx-runtime.d.ts",
+			"import": "./dist/jsx-runtime.js"
+		},
+		"./jsx-dev-runtime": {
+			"types": "./dist/jsx-runtime.d.ts",
+			"import": "./dist/jsx-runtime.js"
+		}
+	}
+}

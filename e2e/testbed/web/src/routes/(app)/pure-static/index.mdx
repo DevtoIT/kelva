@@ -1,0 +1,18 @@
+---
+title: Pure Static MDX
+description: Static SSR and MDX route with zero client bindings.
+---
+
+# Pure Static MDX
+
+This route renders static HTML from MDX with zero client bindings, strict CSP headers, and precompressed static assets.
+
+- Zero `lazy$()` handlers
+- Zero `onMountClient` hooks
+- Zero client state frames required for rendering
+
+| Property | Value |
+| :--- | :--- |
+| Mode | Layer 2 SSR |
+| Format | MDX |
+| Client Bindings | 0 |

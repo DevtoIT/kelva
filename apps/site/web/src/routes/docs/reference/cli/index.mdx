@@ -1,0 +1,186 @@
+---
+title: kelvac CLI
+description: Command reference for kelvac and create-kelva, including global flags, JSON reports, and kelvac dev reload tiers.
+canonical: https://kelva.dev/docs/reference/cli
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# `kelvac` CLI
+
+`kelvac` is the Kelva compiler, dev server, profiler, and project scaffolder. `create-kelva` is a thin Node 22+ wrapper that resolves `kelvac` (via `KELVAC_BIN`, `@kelva/kelvac-<platform>`, or `PATH`) and forwards all arguments to `kelvac new`.
+
+## Global flags
+
+Global flags apply to every `kelvac` subcommand and can appear before or after the subcommand name.
+
+| Flag | Short | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--config <PATH>` | `-c` | `kelva.toml` | Path to `kelva.toml`. |
+| `--json` | | `false` | Emit machine-readable JSON output for `build`, `check`, `inspect`, and `inspect diff`. |
+| `--quiet` | `-q` | `false` | Suppress informational output. |
+| `--verbose` | `-v` | `false` | Print compilation timing and generated file paths on `build`. |
+| `--version` | `-V` | | Print `kelvac` version and exit. |
+| `--help` | `-h` | | Print help text and exit. |
+
+## `kelvac new`
+
+Scaffolds a Layer 0, Layer 1, or Layer 2 project. Equivalent to `pnpm create kelva [project_name] [flags]`.
+
+```bash
+kelvac new my-app --layer layer2 --assets self-hosted --yes
+```
+
+| Flag | Values / Aliases | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `[project_name]` | directory path | `my-kelva-app` | Target directory for the new project. |
+| `--layer <LAYER>` | `layer0` (`mpa`, `0`), `layer1` (`spa`, `1`), `layer2` (`ssr`, `2`) | `layer0` | Target Kelva layer. |
+| `--pm <PM>` | `pnpm`, `npm`, `yarn`, `bun` | Detected or `pnpm` | Package manager (auto-detected from `npm_config_user_agent`). |
+| `--mise <YES_NO>` | `yes` (`y`, `true`, `1`), `no` (`n`, `false`, `0`) | `yes` | Generate `mise.toml` task runner. |
+| `--backend <BACKEND>` | `rust-hyper`, `custom` | `rust-hyper` | Layer 2 backend template. |
+| `--assets <MODE>` | `self-hosted`, `embedded` (`embed`, `single-binary`), `cdn` | `self-hosted` | Layer 2 static asset delivery strategy. |
+| `--linter <LINTER>` | `biome`, `none` | `biome` | Linter and formatter setup. |
+| `--styling <STYLING>` | `css`, `tailwind` (`tw`) | `css` | Styling setup. |
+| `--git` / `--no-git` | flag | `false` | Initialize a Git repository in the new project (`--no-git` disables it explicitly). |
+| `--force` | flag | `false` | Allow scaffolding into a non-empty directory. |
+| `--yes` (`-y`) | flag | `false` | Skip interactive prompts and use defaults. |
+
+Interactive prompts run automatically when attached to a TTY unless `--yes` is set or both `project_name` and at least one explicit option flag are provided.
+
+Passing `--backend` or `--assets` without `--layer layer2` (for example, omitting `--layer` or passing `layer0` or `layer1`) returns an error.
+
+## `kelvac check`
+
+Runs `[view]` action discovery (without writing files) and compiles and verifies all TypeScript, TSX, and MDX sources. Exits `0` on success or `1` on config, plugin, or frontend errors.
+
+```bash
+kelvac check
+kelvac --json check
+```
+
+### `CheckReport` (`--json`)
+
+```json
+{
+  "ok": true,
+  "build_hash": 291847102,
+  "components": 14,
+  "routes": 6,
+  "rpcs": 2,
+  "diagnostics": []
+}
+```
+
+When an error occurs outside frontend diagnostics (such as invalid `kelva.toml` or plugin failure), `"error": "<message>"` is included.
+
+## `kelvac build`
+
+Runs the full Layer 2 build pipeline:
+
+1. `[view]` action discovery and TypeScript RPC client generation (`rpc.gen.ts`)
+2. Frontend compilation and IR optimization
+3. Manifest emission (`kelva-manifest.json`) and optional sitemap (`sitemap.xml`)
+4. `[view]` and `[transport]` plugin code generation
+5. Stale file cleanup inside `[build].out_dir` using `.kelva-generated.json`
+
+Files are written only when their bytes change so downstream tools (such as `cargo` and `vite`) keep incremental caches warm.
+
+```bash
+kelvac build
+kelvac --json build
+```
+
+### `BuildReport` (`--json`)
+
+```json
+{
+  "ok": true,
+  "build_hash": 291847102,
+  "components": 14,
+  "routes": 6,
+  "rpcs": 2,
+  "written": 2,
+  "unchanged": 2,
+  "generated_files": [
+    "gen/kelva-manifest.json",
+    "gen/views.gen.rs",
+    "gen/transport.gen.rs"
+  ],
+  "diagnostics": []
+}
+```
+
+## `kelvac dev`
+
+Watches project files, manages the frontend and backend processes, runs the built-in reverse proxy and SSE reload server, and hot-reloads SSR-IR in memory.
+
+```bash
+kelvac dev
+kelvac dev --port 4173 --backend-port 4174
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--once` | `false` | Run the initial dev build and exit. |
+| `--poll-ms <MS>` | none | Opt-in file watch polling interval in milliseconds (non-zero). By default, `kelvac dev` uses native OS file events (`notify`) with an automatic 150 ms polling fallback if native watching fails. |
+| `--host <HOST>` | `[dev].host` (`127.0.0.1`) | Dev proxy listen host. |
+| `--port <PORT>` | `[dev].port` (`4173`) | Dev proxy listen port (non-zero, must differ from backend port). |
+| `--backend-port <PORT>` | `[dev].backend_port` (`4174`) | Backend target port (non-zero). |
+| `--no-proxy` | `false` | Disable the reverse proxy and SSE server; watch and compile only. |
+
+<Callout variant="note" title="Proxy activation rule">
+  If `kelva.toml` has no `[dev]` section and none of `--host`, `--port`, or `--backend-port` is passed, `kelvac dev` prints a warning and watches compiler outputs without starting the proxy.
+</Callout>
+
+### Backend environment variables
+
+When `kelvac dev` spawns `[dev].backend_cmd`, it injects:
+
+- `PORT=<backend_port>`
+- `KELVA_DEV_PROXY=1`
+- `KELVA_DEV_STDIN_SHUTDOWN=1`
+
+`kelvac dev` waits up to 60 seconds for the backend TCP port to accept connections, and injects `<script type="module" src="/_kv/dev-client.js"></script>` before `</body>` on proxied HTML responses.
+
+### Change-classification tiers
+
+`kelvac dev` watches `kelva.toml`, `tsconfig`, `entry`, `actions`, `backend_watch`, `css_watch`, manifest source files, and `asset-manifest.json` using native OS file events (or polling when `--poll-ms` is set), and classifies each change into one of five reload paths:
+
+| Tier | Trigger | Action | Browser SSE event |
+| :--- | :--- | :--- | :--- |
+| `css-update` | Only `css_watch` files changed | Broadcasts `css-update` directly unless `frontend_cmd` is running and `asset-manifest.json` tracks stylesheets (in which case `asset-manifest` drives the update) | `css-update` |
+| `asset-manifest` | `web/dist/asset-manifest.json` (or `dist/asset-manifest.json`) changed | Diffs script and stylesheet hashes from the previous manifest | `full-reload` (script changes) or `css-update` (stylesheet-only changes) |
+| `backend-restart` | Only `backend_watch` files changed | Restarts `backend_cmd` | `full-reload` |
+| `markup-only` | TSX/MDX changed with identical boundary schemas and routes | Hot-reloads in-memory SSR-IR interpreter and broadcasts immediately without waiting for Vite; resulting CSS or JS bundle changes are handled independently when `asset-manifest.json` updates | `soft-refresh` |
+| `schema-changed` | Schemas, routes, actions, or config changed | Re-runs plugins, updates interpreter and `build_hash`, restarts `backend_cmd` | `full-reload` |
+
+Compile and backend errors broadcast a `diagnostic` SSE event to display an overlay in the browser, cleared by `clear-diagnostics` on the next clean build.
+
+Tabs on the 503 waiting page or connected across a `kelvac dev` restart reload automatically once the backend is ready. On `css-update`, the dev client swaps stylesheets on `onload` to avoid FOUC.
+
+## `kelvac inspect` and `kelvac inspect diff`
+
+Launches Chrome/Chromium via CDP behind a local network-shaping proxy to measure Web Vitals, streaming chunks, resource attribution, console errors, and memory.
+
+```bash
+kelvac inspect http://127.0.0.1:4173/ --network fast-4g --cpu 4
+kelvac --json inspect http://127.0.0.1:4173/ > before.json
+kelvac inspect diff before.json after.json
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `<URL>` | required | Target URL to inspect (omitted when using `inspect diff`). |
+| `--network <PROFILE>` | `fast` | Shaping profile: `fast`, `fast-4g`, `slow-3g`, `high-rtt`. |
+| `--rtt-ms <MS>` | profile default | Override round-trip latency in milliseconds. |
+| `--down-kbps <KBPS>` | profile default | Override download bandwidth (`0` = unthrottled). |
+| `--up-kbps <KBPS>` | profile default | Override upload bandwidth (`0` = unthrottled). |
+| `--cpu <FACTOR>` | `1.0` | CPU throttling slowdown factor (e.g. `4` = 4x slower). |
+| `--viewport <WxH>` | `1280x800` | Browser viewport dimensions. |
+| `--chrome <PATH>` | auto-detect | Explicit path to Chrome, Chromium, Edge, or Brave binary. |
+| `--headed` | `false` | Show the browser window instead of running headless. |
+| `--do <STEP>` | none | Repeatable interaction step (see [Performance inspection](/docs/inspect)). |
+| `--trace <PATH>` | none | Write Perfetto-compatible Chrome trace JSON. |
+| `--filmstrip <DIR>` | none | Capture PNG filmstrip screenshots into directory. |
+
+See [Performance inspection](/docs/inspect) for the full `--do` step DSL and `FlightRecord` v1 JSON schema.

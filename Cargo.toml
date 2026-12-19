@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/runtime/*",
+    "crates/compiler/*",
+    "crates/plugins/rs/*",
+]
+exclude = [
+    "apps/site/server",
+    "e2e/testbed/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "ISC"
+repository = "https://github.com/devtoit/kelva"
+
+[workspace.dependencies]
+blake3 = "1.8"
+brotli = { version = "9", default-features = false, features = ["std"] }
+bytes = "1"
+chacha20poly1305 = "0.11"
+clap = { version = "4", features = ["derive"] }
+cliclack = "0.5"
+flate2 = "1"
+getrandom = "0.4"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+kelva = { version = "0.1.0", path = "crates/runtime/kelva" }
+kelva-kbp = { version = "0.1.0", path = "crates/runtime/kelva-kbp" }
+kelva-macros = { version = "0.1.0", path = "crates/runtime/kelva-macros" }
+kelvac-frontend = { version = "0.1.0", path = "crates/compiler/kelvac-frontend" }
+kelvac-ir = { version = "0.1.0", path = "crates/compiler/kelvac-ir" }
+kelvac-rs-common = { version = "0.1.0", path = "crates/plugins/rs/kelvac-rs-common" }
+kelvac-transport-rs-hyper = { version = "0.1.0", path = "crates/plugins/rs/kelvac-transport-rs-hyper" }
+kelvac-view-rs = { version = "0.1.0", path = "crates/plugins/rs/kelvac-view-rs" }
+notify = "9"
+oxc_allocator = "0.163.0"
+oxc_ast = "0.163.0"
+oxc_parser = "0.163.0"
+oxc_resolver = "11.25.0"
+oxc_semantic = "0.163.0"
+oxc_span = "0.163.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+syn = { version = "3", features = ["full"] }
+tokio = { version = "1", default-features = false, features = ["sync", "rt"] }
+toml = "1"
+zstd = "0.14"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

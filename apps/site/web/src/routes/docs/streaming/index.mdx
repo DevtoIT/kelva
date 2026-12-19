@@ -1,0 +1,107 @@
+---
+title: Streaming and prefetch
+description: Out-of-order HTML and KBP streaming with AsyncBoundary, flush policies, boundary error isolation, layout-preserving soft navigation, and prefetching.
+canonical: https://kelva.dev/docs/streaming
+---
+
+import { Callout } from '~/components/docs/Callout';
+import { CodeTab, CodeTabs } from '~/components/docs/CodeTabs';
+
+# Streaming and prefetch
+
+Kelva streams slow server data out of order without delaying the initial HTML shell, preserves shared layouts during soft navigation, and prefetches upcoming routes before the user clicks.
+
+## Parallel and nested `<AsyncBoundary>`
+
+Wrap an async child component in `<AsyncBoundary fallback={...}>` to render the fallback immediately in the initial shell while the server resolves the child loader concurrently:
+
+<CodeTabs labels={['TSX', 'Rust']}>
+<CodeTab>
+
+```tsx
+import type { Component } from '@kelva/core';
+
+import { AsyncBoundary } from '@kelva/core';
+
+export interface MetricsProps {
+	activeUsers: number;
+}
+
+export const MetricsPanel: Component<MetricsProps> = (props) => (
+	<p>Active users: {props.activeUsers}</p>
+);
+
+export const Dashboard: Component = () => (
+	<section>
+		<h1>Dashboard</h1>
+		<AsyncBoundary fallback={<p>Loading metrics...</p>}>
+			{/* @ts-expect-error Server-loaded props are supplied by Routes::metrics_panel */}
+			<MetricsPanel />
+		</AsyncBoundary>
+	</section>
+);
+
+export default Dashboard;
+```
+
+</CodeTab>
+<CodeTab>
+
+```rust
+impl Routes for App {
+    async fn metrics_panel(&self, _ctx: &mut PageContext<'_>) -> Result<MetricsProps> {
+        Ok(MetricsProps {
+            active_users: 128.0,
+        })
+    }
+}
+```
+
+</CodeTab>
+</CodeTabs>
+
+- **Out-of-order completion**: Multiple sibling `<AsyncBoundary>` blocks run in parallel tasks. Each boundary gets its own `frame_id` namespace so tasks flush `<template data-kv-replace="...">` + `<script type="application/x-kelva-b85" data-kv-delta="...">` chunks (or binary `AsyncHtmlSwap` + `KbpFrame` chunks on soft navigation) as soon as each task finishes, without lock contention.
+- **Nested boundaries**: An `<AsyncBoundary>` child can render another `<AsyncBoundary>`. The inner task starts when the outer boundary resolves and swaps into its nested slot.
+- **Error isolation**: If a boundary loader returns `Err(...)`, only that boundary is affected. The server emits an error marker (or `BoundaryError` stream chunk) for that slot instead of aborting the whole HTTP response.
+
+## Flush policies: `after_guard` vs `immediate_head`
+
+A route's flush policy controls when the HTTP status line, headers, and `<head>` are committed to the wire:
+
+| Policy | When headers commit | Supports redirects, custom status, dynamic head | Best for |
+| --- | --- | --- | --- |
+| `after_guard` (default) | After the route loader finishes | Yes (`RouteOutput::Redirect`, status, cookies, `DocumentHead`) | Most routes, authenticated pages, dynamic SEO pages |
+| `immediate_head` | Immediately before the loader runs | No (status is fixed to `200`/`404` and static `head` is flushed first) | Fastest TTFB on public streaming shells with static metadata |
+
+Export `flushPolicy` from a route file to opt into `immediate_head`:
+
+```tsx
+export const head = {
+	title: 'Public dashboard',
+};
+
+export const flushPolicy = 'immediate_head';
+```
+
+<Callout variant="note" title="Streaming responses and the response cache">
+Routes with streaming bodies bypass the server's in-memory `StaticResponseCache`, while compression (`br`, `zstd`, `gzip`) still operates incrementally on streamed chunks.
+</Callout>
+
+## Layout-preserving soft navigation
+
+When `@kelva/router` intercepts a `<Link>` click in Layer 2:
+
+1. The client sends `GET <path>` with `x-kelva-stream: 1` and `x-kelva-layouts: root_layout,section_layout`.
+2. The server computes `swap_depth` (the longest common prefix between the client's active layouts and the target route's layouts).
+3. The server skips rendering shared parent layouts and responds with `Content-Type: application/x-kelva-stream` plus `x-kelva-swap-depth`, `x-kelva-layout`, `x-kelva-head`, `x-kelva-title`, and `x-kelva-events`.
+4. The stream carries binary chunks (`HtmlShell`, `KbpFrame`, optional `AsyncHtmlSwap`/`BoundaryError`, and `StreamEnd`). The client swaps only the subtree at `swap_depth`, merges the delta `KBP` frames, and updates `<head>` metadata.
+
+## Prefetching and Speculation Rules
+
+Kelva supports three complementary prefetch layers:
+
+- **`<Link prefetch="hover" | "visible" | "none">`**: Controls navigation prefetching in `@kelva/router` when the user hovers a link, scrolls a link into view, or disables prefetching with `"none"`.
+- **`prefetch-worker` and `prefetch-sw`**: Optional client workers built by `@kelva/vite` that warm stream responses and chunks off the main thread. When serving `prefetch-sw*.js`, `kelva` automatically attaches the `Service-Worker-Allowed: /` response header so the service worker can control the full site scope even when served from `/_kv/`.
+- **Speculation Rules**: In Layer 0 and Layer 1 (or for document navigations), `@kelva/vite` and `@kelva/router` can emit Speculation Rules for browser-native prerender and prefetch.
+
+See [@kelva/router reference](/docs/reference/router) and [@kelva/vite reference](/docs/reference/vite) for client prefetch options.

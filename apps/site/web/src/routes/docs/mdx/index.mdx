@@ -1,0 +1,145 @@
+---
+title: MDX content
+description: Built-in MDX compilation, YAML frontmatter, JSX islands, syntax highlighting, and SSR heading IDs.
+canonical: https://kelva.dev/docs/mdx
+---
+
+import { Callout } from '~/components/docs/Callout';
+
+# MDX content
+
+Kelva compiles `.mdx` files in every layer, using two layer-specific pipelines:
+
+- **Layer 2 (SSR)**: `kelvac` compiles `.mdx` files with its built-in Rust MDX parser (`kelvac-frontend`). It supports flat YAML frontmatter, build-time syntax highlighting (`[mdx.highlight]`), and deterministic SSR heading IDs without an external remark or rehype pipeline.
+- **Layers 0 and 1 (MPA and SPA)**: `@kelva/vite` compiles `.mdx` files with `kelvaMdx()`, which wraps `@mdx-js/mdx` and accepts custom `remarkPlugins` and `rehypePlugins`. See [`@kelva/vite` reference](/docs/reference/vite).
+
+Any route file named `index.mdx`, `404.mdx`, or `index@<layout>.mdx` is discovered by file-system routing alongside `.tsx` files.
+
+## YAML frontmatter
+
+Place flat YAML frontmatter at the top of an `.mdx` file between `---` fences (or closing `...`):
+
+```markdown
+---
+title: Getting started
+description: Create and run a Kelva application.
+canonical: https://kelva.dev/docs/getting-started
+tags:
+  - guide
+  - setup
+---
+
+# Getting started
+```
+
+`kelvac` parses frontmatter and emits `export const meta = { ... };` in the compiled module.
+
+### How `meta` merges with `head`
+
+- If the file has no `export const head`, `kelvac` builds a static route `IrHeadMode::Static` directly from `meta.title`, `meta.description`, and `meta.canonical`.
+- If the file also exports a static `export const head = { title: '...' }`, missing `description` and `canonical` fields fall back to `meta`.
+- If the file exports `export const head = 'dynamic'` (or the accepted alias `export const dynamicHead = true`), the backend controls head generation.
+
+### Frontmatter limits
+
+The built-in YAML parser supports flat key-value pairs only:
+
+- **Supported values**: strings (quoted or unquoted), integers, floats, booleans (`true`/`false`), inline arrays (`[a, b]`), and block arrays (`- item`).
+- **Not supported**: nested YAML mappings (indented `key: value` objects under a parent key). Indented mappings produce a compile error (`E0001`).
+
+## ESM imports and JSX islands
+
+MDX files support top-level `import` and `export` statements as well as inline and block JSX components. Imported components can use signals, `lazy$()`, and `onMountClient` just like in `.tsx` routes.
+
+```tsx
+---
+title: Interactive guide
+---
+
+import { Callout } from '~/components/docs/Callout';
+import { Counter } from '~/components/Counter';
+
+# Interactive guide
+
+<Callout variant="tip" title="Zero hydration">
+  Static Markdown paragraphs emit no client JavaScript. Only the imported
+  `Counter` island ships a lazy chunk.
+</Callout>
+
+<Counter initial={0} />
+```
+
+Markdown inside multi-line JSX blocks is also compiled as Markdown (paragraphs, lists, code fences, headings, and inline formatting).
+
+<Callout variant="warning" title="No export default with Markdown body">
+  An `.mdx` file cannot define `export default` alongside Markdown or JSX body content. Kelva generates the default exported page component automatically.
+</Callout>
+
+## Syntax highlighting
+
+Enable build-time syntax highlighting for fenced code blocks in `kelva.toml`:
+
+```toml
+[mdx.highlight]
+enabled = true
+```
+
+Highlighting runs at compile time and emits `<span class="sy-*">` tokens inside `<pre><code class="language-...">`. No client-side highlighter runs in the browser.
+
+### Supported languages
+
+| Language | Fence info tags |
+| :--- | :--- |
+| Rust | `rust`, `rs` |
+| TypeScript | `ts`, `tsx` |
+| JavaScript | `js`, `jsx` |
+| TOML | `toml` |
+| Shell | `bash`, `sh` |
+
+Fenced blocks with any other language tag (or no tag) render as plain escaped text inside `<pre><code>`.
+
+### Custom token classes
+
+Override the default CSS class names under `[mdx.highlight.classes]` in `kelva.toml`:
+
+```toml
+[mdx.highlight]
+enabled = true
+
+[mdx.highlight.classes]
+keyword = "sy-kw"
+function = "sy-fn"
+type = "sy-ty"
+string = "sy-str"
+number = "sy-num"
+tag = "sy-tag"
+attribute = "sy-attr"
+comment = "sy-cm"
+```
+
+All eight keys are optional and default to the `.sy-*` names shown above.
+
+## SSR heading IDs
+
+`kelvac-frontend` emits deterministic `id` attributes on every ATX Markdown heading (`h1` through `h6`) during compilation. Deep links and table-of-contents anchors work without client DOM mutation.
+
+The slug algorithm runs on the raw heading text (after stripping leading `#` markers, surrounding whitespace, and optional trailing `#` markers):
+
+1. Lowercase ASCII characters and keep only `a-z` and `0-9`.
+2. Replace each run of non-ASCII-alphanumeric characters with a single `-`.
+3. Trim leading and trailing `-`. If the result is empty, omit the `id` attribute.
+4. Deduplicate repeated slugs within the same document by appending `-2`, `-3`, and so on across the document body, blockquotes, lists, and JSX blocks.
+
+For example, ``## `kelva.toml` reference`` compiles to `<h2 id="kelva-toml-reference">...</h2>`. A second heading with the same slug receives `id="kelva-toml-reference-2"`.
+
+## Supported Markdown features
+
+The built-in MDX compiler supports:
+
+- ATX headings (`#` through `######`) with automatic `id` slugs
+- Paragraphs, hard line breaks (trailing `\` or two spaces), thematic breaks (`---`, `***`, `___`)
+- Blockquotes (`>`), nested lists (ordered with `start` offset, unordered, and GFM task lists `[ ]` / `[x]`)
+- GFM pipe tables with column alignment (`:---`, `:---:`, `---:`), emitted as bare `<table>` elements with `<thead>`, `<tbody>`, and inline `text-align` styles on aligned cells
+- Fenced code blocks (` ``` ` and `~~~`) with optional build-time highlighting
+- Inline code spans, emphasis (`*`, `_`), strong (`**`, `__`), strikethrough (`~~`), links, autolinks, and images
+- JSX expressions (`{expr}`) and JSX elements

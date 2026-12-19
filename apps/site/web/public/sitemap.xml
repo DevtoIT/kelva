@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://kelva.dev/</loc></url>
+  <url><loc>https://kelva.dev/changelog</loc></url>
+  <url><loc>https://kelva.dev/docs</loc></url>
+  <url><loc>https://kelva.dev/docs/actions</loc></url>
+  <url><loc>https://kelva.dev/docs/architecture</loc></url>
+  <url><loc>https://kelva.dev/docs/assets-security</loc></url>
+  <url><loc>https://kelva.dev/docs/backends/rust</loc></url>
+  <url><loc>https://kelva.dev/docs/backends/rust/actions-handles</loc></url>
+  <url><loc>https://kelva.dev/docs/backends/rust/api</loc></url>
+  <url><loc>https://kelva.dev/docs/backends/rust/server</loc></url>
+  <url><loc>https://kelva.dev/docs/compiler</loc></url>
+  <url><loc>https://kelva.dev/docs/data-loading</loc></url>
+  <url><loc>https://kelva.dev/docs/deployment</loc></url>
+  <url><loc>https://kelva.dev/docs/getting-started</loc></url>
+  <url><loc>https://kelva.dev/docs/guides/layer-0-mpa</loc></url>
+  <url><loc>https://kelva.dev/docs/guides/layer-1-spa</loc></url>
+  <url><loc>https://kelva.dev/docs/guides/layer-2-ssr</loc></url>
+  <url><loc>https://kelva.dev/docs/guides/plugins</loc></url>
+  <url><loc>https://kelva.dev/docs/inspect</loc></url>
+  <url><loc>https://kelva.dev/docs/layers</loc></url>
+  <url><loc>https://kelva.dev/docs/mdx</loc></url>
+  <url><loc>https://kelva.dev/docs/reactivity</loc></url>
+  <url><loc>https://kelva.dev/docs/reference/cli</loc></url>
+  <url><loc>https://kelva.dev/docs/reference/config</loc></url>
+  <url><loc>https://kelva.dev/docs/reference/core</loc></url>
+  <url><loc>https://kelva.dev/docs/reference/protocols</loc></url>
+  <url><loc>https://kelva.dev/docs/reference/router</loc></url>
+  <url><loc>https://kelva.dev/docs/reference/vite</loc></url>
+  <url><loc>https://kelva.dev/docs/routing</loc></url>
+  <url><loc>https://kelva.dev/docs/server-handles</loc></url>
+  <url><loc>https://kelva.dev/docs/streaming</loc></url>
+</urlset>

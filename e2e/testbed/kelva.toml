@@ -1,0 +1,16 @@
+[build]
+entry = "web/src/routes"
+tsconfig = "web/tsconfig.json"
+
+[view]
+plugin = "rs"
+actions = ["server/src/main.rs"]
+actions_client_out = "web/src/rpc.gen.ts"
+
+[transport]
+plugin = "rs-hyper"
+
+[dev]
+backend_cmd = ["cargo", "run", "--manifest-path", "server/Cargo.toml"]
+frontend_cmd = ["pnpm", "--dir", "web", "exec", "vite", "build", "--watch"]
+css_watch = ["web/src"]
