@@ -32,15 +32,5 @@
 	"files": [
 		"dist",
 		"LICENSE"
-	],
-	"optionalDependencies": {
-		"@kelva/kelvac-darwin-arm64": "0.1.0",
-		"@kelva/kelvac-darwin-x64": "0.1.0",
-		"@kelva/kelvac-linux-arm64-gnu": "0.1.0",
-		"@kelva/kelvac-linux-arm64-musl": "0.1.0",
-		"@kelva/kelvac-linux-x64-gnu": "0.1.0",
-		"@kelva/kelvac-linux-x64-musl": "0.1.0",
-		"@kelva/kelvac-win32-arm64-msvc": "0.1.0",
-		"@kelva/kelvac-win32-x64-msvc": "0.1.0"
-	}
+	]
 }

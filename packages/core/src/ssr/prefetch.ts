@@ -500,7 +500,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 	}
 
 	function scheduleIdleSweep(container?: ParentNode): void {
-		if (disposed || options?.idlePrefetch === false) {
+		if (disposed || options?.idlePrefetch === false || isConstrainedNetwork()) {
 			return;
 		}
 		cancelIdleSweep();
@@ -588,7 +588,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		root.addEventListener('touchstart', onIntent, { passive: true });
 	}
 
-	const scheduleBackgroundStart = (): void => {
+	const queueBackgroundIdle = (): void => {
 		if (disposed || backgroundStarted) {
 			return;
 		}
@@ -599,6 +599,18 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 			},
 			{ timeout: 2000, fallbackDelay: 250 },
 		);
+	};
+
+	const scheduleBackgroundStart = (): void => {
+		if (disposed || backgroundStarted) {
+			return;
+		}
+		const fontsReady = typeof document !== 'undefined' ? document.fonts?.ready : undefined;
+		if (fontsReady !== undefined) {
+			void fontsReady.then(queueBackgroundIdle, queueBackgroundIdle);
+		} else {
+			queueBackgroundIdle();
+		}
 	};
 
 	if (typeof window !== 'undefined' && typeof document !== 'undefined' && document.readyState !== 'complete') {

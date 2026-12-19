@@ -371,6 +371,34 @@ pub(crate) fn build_head_assets(
         Some(resolve_url(spec))
     });
 
+    if let Some(ref url) = nav_url {
+        if preloaded_urls.insert(url.clone()) {
+            html.extend_from_slice(b"<link rel=\"modulepreload\" href=\"");
+            write_escaped(&mut html, url);
+            html.extend_from_slice(b"\"");
+            html.extend_from_slice(crossorigin.as_bytes());
+            html.extend_from_slice(b">");
+        }
+        if let Some(manifest) = snap
+            && let Some(nav_deps) = manifest.deps.get("nav")
+        {
+            for dep in nav_deps {
+                let trimmed = dep.trim_start_matches('/');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let href = assets.config.url_for(trimmed);
+                if preloaded_urls.insert(href.clone()) {
+                    html.extend_from_slice(b"<link rel=\"modulepreload\" href=\"");
+                    write_escaped(&mut html, &href);
+                    html.extend_from_slice(b"\"");
+                    html.extend_from_slice(crossorigin.as_bytes());
+                    html.extend_from_slice(b">");
+                }
+            }
+        }
+    }
+
     if let Some(code) = inline_loader {
         html.extend_from_slice(b"<script type=\"module\" data-kv-base=\"");
         write_escaped(&mut html, assets.config.asset_base());

@@ -238,7 +238,6 @@ export const DocsSearch: Component = () => {
 			<button
 				type="button"
 				data-search-trigger
-				aria-label="Search documentation"
 				class="inline-flex h-11 cursor-pointer items-center gap-2 border border-rule bg-paper px-2.5 text-xs font-medium text-dim transition hover:border-ink hover:bg-th hover:text-ink sm:h-9"
 				onClick$={lazy$(() => {
 					openSearch(open, activeIndex);
@@ -247,7 +246,7 @@ export const DocsSearch: Component = () => {
 					<circle cx="9" cy="9" r="5.5" stroke-width="1.6" />
 					<path d="M13.2 13.2 17 17" stroke-width="1.6" stroke-linecap="round" />
 				</svg>
-				<span class="hidden sm:inline">Search</span>
+				<span class="sr-only sm:not-sr-only">Search</span>
 				<kbd data-search-kbd class="hidden border border-rule bg-th px-1.5 py-0.5 font-mono text-[0.6875rem] leading-none text-dim md:inline">
 					⌘K
 				</kbd>

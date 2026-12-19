@@ -218,7 +218,7 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 	}
 
 	if (enablePrefetch) {
-		const schedulePrefetchLoad = (): void => {
+		const queueIdlePrefetchLoad = (): void => {
 			if (disposed) {
 				return;
 			}
@@ -229,6 +229,17 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 				},
 				{ timeout: 2000, fallbackDelay: 250 },
 			);
+		};
+		const schedulePrefetchLoad = (): void => {
+			if (disposed) {
+				return;
+			}
+			const fontsReady = document.fonts?.ready;
+			if (fontsReady !== undefined) {
+				void fontsReady.then(queueIdlePrefetchLoad, queueIdlePrefetchLoad);
+			} else {
+				queueIdlePrefetchLoad();
+			}
 		};
 		if (document.readyState !== 'complete') {
 			prefetchLoadListener = () => {

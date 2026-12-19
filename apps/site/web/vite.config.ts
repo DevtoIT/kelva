@@ -11,10 +11,7 @@ export default defineConfig({
 	plugins: [
 		tailwindcss(),
 		FontaineTransform.vite({
-			fallbacks: {
-				'Geist Variable': ['BlinkMacSystemFont', 'Segoe UI', 'Helvetica Neue', 'Arial'],
-				'Geist Mono Variable': ['SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'Courier New', 'Liberation Mono'],
-			},
+			fallbacks: { 'Geist Variable': ['Helvetica Neue', 'Arial', 'Segoe UI'], 'Geist Mono Variable': ['Menlo', 'Monaco', 'Consolas', 'Courier New', 'Liberation Mono'] },
 			resolvePath: (id) => {
 				if (id.startsWith('@fontsource-variable/')) {
 					return pathToFileURL(require.resolve(id));

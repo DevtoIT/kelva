@@ -6,7 +6,7 @@ import { SectionHeading } from '~/components/SectionHeading';
 import { Sheet } from '~/components/Sheet';
 import { getMappingKey, getMappingText, RS_MAP, TAB_BTN_CLASS, updateConnector } from './data';
 
-const LINE_BASE = 'flex border-l-[3px] border-transparent pr-2.5 font-mono text-xs leading-[1.85] text-body data-[on=true]:border-accent data-[on=true]:bg-accent-tint';
+const LINE_BASE = 'flex border-l-[3px] border-transparent pr-2.5 font-mono text-xs leading-6 text-body data-[on=true]:border-accent data-[on=true]:bg-accent-tint';
 const LINE_CLICK = `${LINE_BASE} w-full cursor-pointer border-0 border-l-[3px] bg-transparent p-0 pr-2.5 text-left`;
 const LINE_NO = 'inline-block w-9 shrink-0 pr-2.5 text-right text-dim select-none';
 const LINE_CODE = 'min-w-0 flex-1 pl-[3ch] -indent-[3ch] whitespace-pre-wrap break-words';

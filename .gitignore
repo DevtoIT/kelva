@@ -1,4 +1,8 @@
 /target
+/.cargo/
+/.mise-data/
+/.pnpm-store/
+/.xwin-cache/
 **/*.rs.bk
 node_modules/
 dist/

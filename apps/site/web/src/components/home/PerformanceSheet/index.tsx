@@ -36,8 +36,8 @@ export const PerformanceSheet: Component = () => {
 			contentAuto>
 			<SectionHeading number="04">Performance: built for 100 / 100 / 100 / 100</SectionHeading>
 			<p class="mb-4 text-base leading-relaxed text-body">
-				Because zero component JavaScript runs on page load, the main thread stays clear during paint and interaction. Placeholder lab figures below under{' '}
-				<code class="bg-th px-1 text-[0.85em]">slow-3g</code> and <code class="bg-th px-1 text-[0.85em]">4x CPU</code>:
+				Because zero component JavaScript runs on page load, the main thread stays clear during paint and interaction. Measured on this site with Lighthouse 13.9 (Desktop and
+				Mobile <code class="bg-th px-1 text-[0.85em]">Slow 4G</code> + <code class="bg-th px-1 text-[0.85em]">4x CPU</code> both score 100 / 100 / 100 / 100):
 			</p>
 
 			<div class="mt-2 grid grid-cols-2 border-[1.5px] border-ink md:grid-cols-4">
@@ -72,8 +72,8 @@ export const PerformanceSheet: Component = () => {
 			</div>
 
 			<div class="mt-2 mb-4 flex flex-wrap justify-between gap-x-5 gap-y-2 text-[0.8125rem] text-dim">
-				<span>Marks at 0, 50, 90, 100 (pass band highlighted). Placeholder values.</span>
-				<a href="https://pagespeed.web.dev/" target="_blank" rel="noopener noreferrer" class="font-semibold text-ink underline hover:text-accent">
+				<span>Marks at 0, 50, 90, 100 (pass band highlighted). Measured on this site (Desktop and Mobile).</span>
+				<a href="https://pagespeed.web.dev/analysis?url=https://kelva.dev/" target="_blank" rel="noopener noreferrer" class="font-semibold text-ink underline hover:text-accent">
 					Run it yourself on PageSpeed Insights &rarr;
 				</a>
 			</div>
@@ -81,28 +81,28 @@ export const PerformanceSheet: Component = () => {
 			<div class="mb-7 grid grid-cols-2 border border-ink md:grid-cols-5">
 				<div class="border-r border-b border-rule px-3 py-2.5 md:border-b-0">
 					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">LCP</span>
-					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.61 s</strong>
-					<span class="text-xs text-dim">Largest paint</span>
+					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.4 s</strong>
+					<span class="text-xs text-dim">Desktop · 1.2 s mobile</span>
 				</div>
 				<div class="border-b border-rule px-3 py-2.5 md:border-r md:border-b-0">
 					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">FCP</span>
-					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.40 s</strong>
-					<span class="text-xs text-dim">First paint</span>
+					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.4 s</strong>
+					<span class="text-xs text-dim">Desktop · 1.2 s mobile</span>
 				</div>
 				<div class="border-r border-b border-rule px-3 py-2.5 md:border-b-0">
-					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">INP</span>
-					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">24 ms</strong>
-					<span class="text-xs text-dim">Click latency</span>
+					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">Speed Index</span>
+					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.7 s</strong>
+					<span class="text-xs text-dim">Desktop · 1.6 s mobile</span>
 				</div>
 				<div class="border-b border-rule px-3 py-2.5 md:border-r md:border-b-0">
 					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">CLS</span>
 					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.000</strong>
-					<span class="text-xs text-dim">Layout shift</span>
+					<span class="text-xs text-dim">Desktop &amp; mobile</span>
 				</div>
 				<div class="col-span-2 px-3 py-2.5 md:col-span-1">
 					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">TBT</span>
 					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0 ms</strong>
-					<span class="text-xs text-dim">Blocking time</span>
+					<span class="text-xs text-dim">Desktop &amp; mobile</span>
 				</div>
 			</div>
 
@@ -249,11 +249,11 @@ export const PerformanceSheet: Component = () => {
 				<div class="flex flex-wrap justify-between gap-3 border-b border-rule bg-th px-3.5 py-2 font-mono text-xs text-dim">
 					<strong class="font-medium text-ink">
 						{tab.value === 'report'
-							? 'kelvac inspect http://127.0.0.1:3000/store/shoes --network slow-3g --cpu 4'
+							? 'kelvac inspect https://kelva.dev/'
 							: tab.value === 'timeline'
-								? 'kelvac inspect http://127.0.0.1:3000/store/shoes --trace ./trace.json'
+								? 'kelvac inspect https://kelva.dev/ (timeline)'
 								: tab.value === 'ci'
-									? 'kelvac --json inspect https://staging.example.com/ --network fast-4g | jq -e ...'
+									? 'kelvac --json inspect https://kelva.dev/ | jq -e ...'
 									: 'kelvac inspect diff before.json after.json'}
 					</strong>
 					<span>FlightRecord v1</span>
@@ -261,52 +261,63 @@ export const PerformanceSheet: Component = () => {
 
 				<pre id="inspect-panel-report" role="tabpanel" hidden={tab.value !== 'report'} class="m-0 overflow-x-auto px-4 py-3.5 font-mono text-xs leading-relaxed text-body">
 					<span class="text-accent select-none">$</span>
-					{` kelvac inspect http://127.0.0.1:3000/store/shoes --network slow-3g --cpu 4 \\
-    --do "wait load" --do "hover button#add-to-bag" --do "click button#add-to-bag"
+					{` kelvac inspect https://kelva.dev/
 
 `}
-					<span class="font-semibold text-sy-fn">VITALS</span>
-					{'\n  TTFB 42 ms · FCP 404 ms · LCP 612 ms (h1.title) · CLS 0.000 · TBT '}
-					<span class="font-semibold text-ok">0 ms</span>
-					{' · INP 24 ms\n\n'}
+					<span class="font-semibold text-sy-fn">VITALS &amp; MAIN THREAD</span>
+					{'\n  TTFB          612.0 ms   (HTTP 200, br)\n  FP / FCP      1140.0 ms / 1140.0 ms\n  LCP           1140.0 ms   h1.m-0.max-w-[16em]\n  CLS              '}
+					<span class="font-semibold text-ok">0.000</span>
+					{'\n  TBT             '}
+					<span class="font-semibold text-ok">0.0 ms</span>
+					{'\n  Console/CSP   '}
+					<span class="font-semibold text-ok">0 errors, 0 warnings, 0 CSP reports</span>
+					{'\n\n'}
 					<span class="font-semibold text-sy-fn">PHASE TRAFFIC</span>
-					{'     origin   sw/cache      wire    ext JS   JS used\n  pre_fcp              1          0    6.4 KB         '}
+					{'\n  Phase                   Origin reqs  Cache/SW  Wire bytes  Ext JS  JS used\n  1. Navigation -> FCP              7         0     91.5 KB  13.0 KB   '}
+					<span class="font-semibold text-ok">100.0%</span>
+					{'\n  2. FCP -> window.load             '}
 					<span class="font-semibold text-ok">0</span>
-					{'         -\n  fcp_to_load          1          0    2.1 KB         0         -\n  post_load_idle       2          0    1.1 KB         2        0%   '}
-					<span class="text-dim">(worker prefetch)</span>
-					{'\n  step 2 hover         1          0    0.5 KB         1        0%   '}
-					<span class="text-dim">(intent prefetch)</span>
-					{'\n  step 3 click         '}
-					<span class="font-semibold text-ok">0</span>
-					{'          '}
-					<span class="font-semibold text-ok">1</span>
-					{'       '}
+					{'         0         '}
 					<span class="font-semibold text-ok">0 B</span>
-					{'         0       94%   '}
-					<span class="text-dim">(ran from SW cache)</span>
+					{
+						'      0 B        -\n  3. Post-load idle                 3         0         0 B      0 B        -\n  Total                            10         0     91.5 KB  13.0 KB   100.0%\n\n'
+					}
+					<span class="font-semibold text-sy-fn">RESOURCES &amp; DUPLICATES</span>
+					{'\n  Unique URLs: 10 | Duplicate origin fetches: '}
+					<span class="font-semibold text-ok">0</span>
+					{'\n  Memory at end: 798.1 KB JS heap | 1450 DOM nodes | 27 JS listeners'}
 				</pre>
 
 				<pre id="inspect-panel-timeline" role="tabpanel" hidden={tab.value !== 'timeline'} class="m-0 overflow-x-auto px-4 py-3.5 font-mono text-xs leading-relaxed text-body">
 					<span class="font-semibold text-sy-fn">TIMELINE</span>
-					{` (manifest attribution from kelva-manifest.json)
-   +42 ms  stream    chunk 1/2  3.8 KB   web/src/routes/store/[slug].tsx
-  +404 ms  paint     FCP                 0 external JS files before FCP
-  +612 ms  paint     LCP                 h1.title
-  +940 ms  prefetch  GET /_kv/ctr_h0.js  412 B · Worker · CounterCard/index.tsx:7
- +1800 ms  hover     GET /_kv/bag_h1.js  460 B · Worker · AddToBag/index.tsx:12
- +2410 ms  click     button#add-to-bag   `}
-					<span class="font-semibold text-ok">SW cache hit · 0 ms network · 1.8 ms exec</span>
+					{` (fast · 1280x800)
+  [    1.7 ms] GET / -> 200 (20335 B wire, br)
+  [  636.4 ms] GET /_kv/geist-latin-wght-normal.BgDaEnEv.woff2 -> 200 (29500 B)
+  [  636.5 ms] GET /_kv/style.CSR-pCLw.css -> 200 (7356 B wire, br)
+  [  636.5 ms] GET /_kv/nav.TjHBAg9e.js -> 200 (9640 B wire, br)  `}
+					<span class="text-dim">kelva: nav</span>
+					{
+						'\n  [  636.6 ms] GET /_kv/chunk-BZXvNvJm.js -> 200 (1936 B wire, br)\n  [ 1102.1 ms] GET /_kv/geist-mono-latin-wght-normal.XN7g48iV.woff2 -> 200 (23233 B)\n  [ 1124.7 ms] GET /_kv/cmp_docssear_5bc9b6dd.js -> 200 (1733 B wire, br)  '
+					}
+					<span class="text-dim">kelva: mount_hook (i)</span>
+					{'\n  [ 1140.0 ms] '}
+					<span class="font-semibold text-ok">PAINT FP, FCP, LCP (h1.m-0.max-w-[16em])</span>
+					{'\n  [ 1272.1 ms] EVENT window.load'}
 				</pre>
 
 				<pre id="inspect-panel-ci" role="tabpanel" hidden={tab.value !== 'ci'} class="m-0 overflow-x-auto px-4 py-3.5 font-mono text-xs leading-relaxed text-body">
 					<span class="text-dim">{'# Enforce your own performance budgets in CI using --json + jq\n'}</span>
 					<span class="text-accent select-none">$</span>
-					{` kelvac --json inspect https://staging.example.com/ --network fast-4g | \\
+					{` kelvac --json inspect https://kelva.dev/ | \\
     jq -e '`}
 					<span class="font-semibold text-ok">.vitals.cls &lt;= 0.05</span>
 					{'\n       and '}
-					<span class="font-semibold text-ok">.phases.pre_fcp.external_js_files == 0</span>
-					{`\n       and (.resources | all(.origin_hits <= 1))'\n\n`}
+					<span class="font-semibold text-ok">.vitals.tbt_ms == 0</span>
+					{'\n       and '}
+					<span class="font-semibold text-ok">.summary.duplicate_origin_fetches == 0</span>
+					{'\n       and '}
+					<span class="font-semibold text-ok">.vitals.console_errors == 0</span>
+					{`'\n\n`}
 					<span class="font-semibold text-ok">true</span>
 					{'  '}
 					<span class="text-dim">(exit 0)</span>
@@ -316,12 +327,17 @@ export const PerformanceSheet: Component = () => {
 					<span class="text-accent select-none">$</span>
 					{' kelvac inspect diff before.json after.json\n\n'}
 					<span class="font-semibold text-sy-fn">DIFF</span>
-					{'  before.json  ->  after.json   (slow-3g · cpu 4x)\n  LCP                  640 ms   ->   612 ms   '}
-					<span class="font-semibold text-ok">-28 ms</span>
-					{'\n  TBT                    0 ms   ->     0 ms      0 ms\n  pre_fcp ext JS            0   ->        0      0\n  step 3 click wire    460 B    ->      0 B   '}
-					<span class="font-semibold text-ok">-460 B</span>
+					{'  before.json  ->  after.json   (fast · 1280x800)\n  TTFB              716.8 ms  ->  612.0 ms   '}
+					<span class="font-semibold text-ok">-104.8 ms</span>
+					{'\n  nav.js start     1120.6 ms  ->  636.5 ms   '}
+					<span class="font-semibold text-ok">-484.1 ms</span>
 					{'  '}
-					<span class="text-dim">(now prefetched on hover)</span>
+					<span class="text-dim">(modulepreload)</span>
+					{'\n  FCP -> load reqs         1  ->         0          '}
+					<span class="font-semibold text-ok">-1</span>
+					{'\n  window.load      1395.3 ms  -> 1272.1 ms   '}
+					<span class="font-semibold text-ok">-123.2 ms</span>
+					{'\n  CLS                  0.000  ->     0.000       0.000\n  TBT                 0.0 ms  ->    0.0 ms      0.0 ms'}
 				</pre>
 			</div>
 		</Sheet>
