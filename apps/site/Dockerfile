@@ -29,16 +29,21 @@ RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
 COPY Cargo.toml Cargo.lock tsconfig.base.json tsconfig.json ./
 COPY crates crates
 COPY packages packages
+COPY apps/site/server/Cargo.toml apps/site/server/Cargo.lock apps/site/server/
+
+RUN mise run js:build \
+	&& cargo build --locked --manifest-path Cargo.toml --bin kelvac \
+	&& mkdir -p apps/site/server/src \
+	&& echo "fn main() {}" > apps/site/server/src/main.rs \
+	&& cargo build --release --locked --manifest-path apps/site/server/Cargo.toml \
+	&& rm -rf apps/site/server/src
+
 COPY apps/site apps/site
 
-RUN --mount=type=cache,id=cargo-registry,target=/root/.cargo/registry \
-	--mount=type=cache,id=cargo-git,target=/root/.cargo/git \
-	--mount=type=cache,id=cargo-target-root,target=/app/target \
-	--mount=type=cache,id=cargo-target-site,target=/app/apps/site/server/target \
-	mise run js:build \
-	&& node apps/site/scripts/gen-docs-index.ts \
-	&& (cd apps/site && cargo run --locked --manifest-path ../../Cargo.toml --bin kelvac -- build) \
+RUN node apps/site/scripts/gen-docs-index.ts \
+	&& (cd apps/site && ../../target/debug/kelvac build) \
 	&& pnpm --dir apps/site/web exec vite build \
+	&& touch apps/site/server/src/main.rs \
 	&& cargo build --release --locked --manifest-path apps/site/server/Cargo.toml \
 	&& mkdir -p /out \
 	&& cp apps/site/server/target/release/kelva-site /out/kelva-site
