@@ -1,20 +1,26 @@
-.changelog-prose h2::before {
+.datasheet-prose.changelog-prose h2::before {
 	content: none;
 }
 
-.changelog-prose h2 {
+.datasheet-prose.changelog-prose h2 {
 	justify-content: space-between;
 	border-bottom: 2px solid var(--ink);
 	font-variant-numeric: tabular-nums;
 }
 
-.changelog-prose h3 {
+.datasheet-prose.changelog-prose h1 + h2 {
+	margin-top: 1.25rem;
+}
+
+.datasheet-prose.changelog-prose h3 {
+	--pill-color: var(--ink);
+	--pill-bg: var(--th);
 	display: inline-block;
 	margin: 1.25rem 0 0.5rem;
 	padding: 0.2rem 0.5rem;
-	border: 1px solid var(--ink);
-	background-color: var(--th);
-	color: var(--ink);
+	border: 1px solid var(--pill-color);
+	background-color: var(--pill-bg);
+	color: var(--pill-color);
 	font-family: var(--font-mono);
 	font-size: 0.72rem;
 	font-weight: 600;
@@ -23,25 +29,43 @@
 	text-transform: uppercase;
 }
 
-.changelog-prose ul {
-	list-style: none;
-	padding-left: 0;
+.datasheet-prose.changelog-prose ul {
 	margin-top: 0.4rem;
+	max-width: none;
 }
 
-.changelog-prose li {
-	position: relative;
-	padding-left: 1rem;
+.datasheet-prose.changelog-prose li {
 	margin-bottom: 0.5rem;
-	max-width: 74ch;
+	font-size: 0.9rem;
+	line-height: 1.6;
 }
 
-.changelog-prose li::before {
-	content: "";
-	position: absolute;
-	left: 0;
-	top: 0.65em;
-	width: 0.375rem;
-	height: 1.5px;
-	background-color: var(--accent);
+.datasheet-prose.changelog-prose h3[data-change-type="breaking"] {
+	--pill-color: var(--accent);
+	--pill-bg: var(--accent-tint);
+}
+
+.datasheet-prose.changelog-prose h3[data-change-type="added"] {
+	--pill-color: var(--ok);
+	--pill-bg: var(--ok-bg);
+}
+
+.datasheet-prose.changelog-prose h3[data-change-type="changed"] {
+	--pill-color: var(--info);
+	--pill-bg: var(--info-bg);
+}
+
+.datasheet-prose.changelog-prose h3[data-change-type="fixed"] {
+	--pill-color: var(--sy-ty);
+	--pill-bg: color-mix(in srgb, var(--sy-ty) 10%, transparent);
+}
+
+.datasheet-prose.changelog-prose h3[data-change-type="deprecated"] {
+	--pill-color: var(--sy-str);
+	--pill-bg: color-mix(in srgb, var(--sy-str) 10%, transparent);
+}
+
+.datasheet-prose.changelog-prose h3[data-change-type="removed"] {
+	--pill-color: var(--sy-attr);
+	--pill-bg: color-mix(in srgb, var(--sy-attr) 10%, transparent);
 }

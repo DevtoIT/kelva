@@ -20,6 +20,16 @@ const MOBILE_INACTIVE = `${MOBILE_BASE} border-rule bg-paper text-dim hover:bord
 export const ChangelogLayout: Component = () => {
 	onMountClient(
 		() => {
+			const article = document.querySelector<HTMLElement>('[data-changelog-article]');
+			if (article) {
+				for (const heading of article.querySelectorAll<HTMLHeadingElement>('h3')) {
+					const type = heading.textContent?.trim().toLowerCase();
+					if (type) {
+						heading.dataset.changeType = type;
+					}
+				}
+			}
+
 			const desktopList = document.querySelector<HTMLUListElement>('[data-changelog-nav]');
 			const mobileList = document.querySelector<HTMLUListElement>('[data-changelog-mobile-nav]');
 

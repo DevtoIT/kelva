@@ -484,4 +484,5 @@ export const DOCS_PAGER_PATHS: readonly string[] = [
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+	{ id: 'v0-1-0-2026-12-20', label: 'v0.1.0', date: '2026-12-20' },
 ];
