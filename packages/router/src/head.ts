@@ -371,15 +371,18 @@ export function applyStreamHead(headMeta: StreamHeadMeta | null, fallbackTitle: 
 			}
 			const selector = `link[rel="${escapeAttrSelectorValue(rel)}"][href="${escapeAttrSelectorValue(href)}"]`;
 			let el = docHead.querySelector(selector);
+			const isNew = el === null;
 			if (el === null) {
 				el = document.createElement('link');
 				el.setAttribute(STREAM_HEAD_ATTR, '1');
-				docHead.appendChild(el);
 			}
 			for (const [attr, value] of Object.entries(entry)) {
 				if (typeof value === 'string' && attr !== 'key' && el.getAttribute(attr) !== value) {
 					el.setAttribute(attr, value);
 				}
+			}
+			if (isNew) {
+				docHead.appendChild(el);
 			}
 			activeElements.add(el);
 		}

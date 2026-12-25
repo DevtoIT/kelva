@@ -21,7 +21,7 @@ impl Routes for App {
 }
 
 const THEME_INIT_SCRIPT: &str = "try{var t=localStorage.getItem('kelva-theme');if(t!=='light'&&t!=='dark')t=matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';document.documentElement.dataset.theme=t;var m=document.querySelector('meta[name=\"theme-color\"]');if(m)m.setAttribute('content',t==='dark'?'#131519':'#ffffff')}catch{}";
-const SITE_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'";
+const SITE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; require-trusted-types-for 'script'; trusted-types kelva";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -36,8 +36,9 @@ async fn main() -> Result<()> {
         .with_inline_script(THEME_INIT_SCRIPT);
 
     let security = SecurityHeaders::default()
-        .with_default_hsts()
-        .with_csp(SITE_CSP);
+        .with_hsts("max-age=63072000; includeSubDomains; preload")
+        .with_csp(SITE_CSP)
+        .with_csp_script_hashes();
 
     Server::new(App)
         .static_assets(static_assets!("../web/dist"))

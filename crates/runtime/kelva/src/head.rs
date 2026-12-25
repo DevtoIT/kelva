@@ -83,11 +83,36 @@ impl HeadLink {
         self
     }
 
-    fn is_early_hint(&self) -> bool {
+    pub(crate) fn is_early_hint(&self) -> bool {
         self.rel.eq_ignore_ascii_case("preload")
             || self.rel.eq_ignore_ascii_case("preconnect")
             || self.rel.eq_ignore_ascii_case("dns-prefetch")
             || self.rel.eq_ignore_ascii_case("modulepreload")
+    }
+
+    pub(crate) fn write_http_link(&self, href: &str, out: &mut String) {
+        out.push('<');
+        out.push_str(href);
+        out.push_str(">; rel=");
+        out.push_str(&self.rel);
+        if let Some(as_val) = &self.r#as {
+            out.push_str("; as=");
+            out.push_str(as_val);
+        }
+        if let Some(ty) = &self.r#type {
+            out.push_str("; type=\"");
+            out.push_str(ty);
+            out.push('"');
+        }
+        if let Some(co) = &self.crossorigin {
+            if co.is_empty() {
+                out.push_str("; crossorigin=anonymous");
+            } else {
+                out.push_str("; crossorigin=\"");
+                out.push_str(co);
+                out.push('"');
+            }
+        }
     }
 
     fn write_html(&self, href: &str, out: &mut Vec<u8>) {
@@ -398,6 +423,40 @@ impl DocumentHead {
         }
     }
 
+    pub(crate) fn write_early_hint_links_with_defaults(
+        &self,
+        defaults: Option<&Self>,
+        resolve_href: &dyn for<'a> Fn(&'a str) -> Option<Cow<'a, str>>,
+        seen: &mut std::collections::HashSet<String>,
+        out: &mut String,
+    ) {
+        let mut push_link = |link: &HeadLink| {
+            if !link.is_early_hint() {
+                return;
+            }
+            let Some(href) = resolve_href(&link.href) else {
+                return;
+            };
+            let key = format!("{}:{href}", link.rel);
+            if !seen.insert(key) {
+                return;
+            }
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            link.write_http_link(&href, out);
+        };
+
+        if let Some(def) = defaults {
+            for link in &def.links {
+                push_link(link);
+            }
+        }
+        for link in &self.links {
+            push_link(link);
+        }
+    }
+
     pub(crate) fn write_head_suffix_with_defaults(
         &self,
         defaults: Option<&Self>,
@@ -462,6 +521,12 @@ impl DocumentHead {
             .or_else(|| defaults.and_then(|d| d.canonical.as_deref()));
 
         if defaults.is_none() && extra_links.is_empty() {
+            let links: Vec<HeadLink> = self
+                .links
+                .iter()
+                .filter(|link| !link.is_early_hint())
+                .cloned()
+                .collect();
             return build_full_head_header_value(
                 &title,
                 description,
@@ -469,7 +534,7 @@ impl DocumentHead {
                 canonical,
                 &self.meta,
                 &self.meta_properties,
-                &self.links,
+                &links,
             );
         }
 
@@ -495,9 +560,19 @@ impl DocumentHead {
 
         let mut links = Vec::new();
         if let Some(def) = defaults {
-            links.extend(def.links.iter().cloned());
+            links.extend(
+                def.links
+                    .iter()
+                    .filter(|link| !link.is_early_hint())
+                    .cloned(),
+            );
         }
-        links.extend(self.links.iter().cloned());
+        links.extend(
+            self.links
+                .iter()
+                .filter(|link| !link.is_early_hint())
+                .cloned(),
+        );
         for link in extra_links {
             if !links
                 .iter()

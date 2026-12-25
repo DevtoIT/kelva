@@ -1,5 +1,5 @@
 export const TAB_BTN_CLASS =
-	'cursor-pointer -mb-[1.5px] border-[1.5px] border-b-0 border-transparent px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] text-dim transition hover:text-ink aria-[selected=true]:border-ink aria-[selected=true]:bg-paper aria-[selected=true]:text-ink aria-[selected=true]:shadow-[inset_0_3px_0_var(--accent)]';
+	'cursor-pointer -mb-[1.5px] border-[1.5px] border-b-0 border-transparent px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] text-dim hover:text-ink aria-[selected=true]:border-ink aria-[selected=true]:bg-paper aria-[selected=true]:text-ink aria-[selected=true]:shadow-[inset_0_3px_0_var(--accent)]';
 
 export interface LineMapping {
 	r: readonly number[];

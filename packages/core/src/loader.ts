@@ -89,6 +89,10 @@ export interface KelvaRuntime {
 	/** @internal */
 	_pi?: Element[];
 	/** @internal */
+	_tt?: (html: string) => string;
+	/** @internal */
+	_tu?: (url: string) => string;
+	/** @internal */
 	_tr?: Record<number, () => void>;
 	/** @internal */
 	_d?: Record<number, [Promise<void>, () => void]>;
@@ -216,11 +220,24 @@ if (ex?.pushFrame) {
 		return null;
 	};
 
+	const tp = (
+		g as unknown as {
+			trustedTypes?: {
+				createPolicy(
+					name: string,
+					rules: { createHTML(s: string): string; createScriptURL(s: string): string },
+				): { createHTML(s: string): string; createScriptURL(s: string): string };
+			};
+		}
+	).trustedTypes?.createPolicy('kelva', { createHTML: (s) => s, createScriptURL: (s) => s });
+	const tt = (s: string): string => (tp ? tp.createHTML(s) : s);
+	const tu = (s: string): string => (tp ? tp.createScriptURL(s) : s);
+
 	const sw = (id: number, c: HTMLTemplateElement | DocumentFragment | string): Element | null => {
 		const s = D.querySelector(`[data-kv-slot="${+id}"]`);
 		if (s) {
 			if (typeof c === 'string') {
-				s.innerHTML = c;
+				s.innerHTML = tt(c);
 			} else {
 				const t = (c as HTMLTemplateElement).content;
 				s.replaceChildren(t || c);
@@ -327,6 +344,8 @@ if (ex?.pushFrame) {
 		_d: mDef,
 		_tr: mTrig,
 		_y: syms,
+		_tt: tt,
+		_tu: tu,
 		registerEvents: regEv,
 		resolveSymbol: res,
 		pushFrame: pf,

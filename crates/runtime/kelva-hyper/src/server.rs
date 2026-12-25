@@ -562,8 +562,8 @@ impl<S: KelvaService> Server<S> {
             assets,
             handle_codec,
         });
-        let security_headers =
-            security_headers.map_or_default(|headers| headers.compiled_entries());
+        let security_headers = security_headers
+            .map_or_default(|headers| headers.compiled_entries_with_assets(&runtime.assets));
         Arc::new(HandlerState {
             app,
             runtime,

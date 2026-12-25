@@ -140,6 +140,47 @@ impl ParsedManifest {
         self.route_stylesheets.get(route_path).map(Vec::as_slice)
     }
 
+    pub(crate) fn inline_loader(&self) -> Option<&str> {
+        self.inline_loader.as_deref().filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn external_stylesheet_urls(
+        &self,
+        config: &AssetConfig,
+        route_path: Option<&str>,
+    ) -> Vec<String> {
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |spec: &str| {
+            let resolved_name = self
+                .resolve_entry(spec)
+                .unwrap_or(spec)
+                .trim_start_matches('/');
+            if self.inline_css.contains_key(resolved_name) || self.inline_css.contains_key(spec) {
+                return;
+            }
+            let href = resolve_asset_url_with_snapshot(config, Some(self), spec);
+            if seen.insert(href.clone()) {
+                urls.push(href);
+            }
+        };
+
+        if let Some(style) = self.style.as_deref() {
+            push(style);
+        }
+        for style in &self.stylesheets {
+            push(style);
+        }
+        if let Some(path) = route_path
+            && let Some(route_styles) = self.route_stylesheets.get(path)
+        {
+            for style in route_styles {
+                push(style);
+            }
+        }
+        urls
+    }
+
     fn is_loaded(&self) -> bool {
         self.protocol_version.is_some()
             || self.build_hash.is_some()
@@ -370,34 +411,6 @@ pub(crate) fn build_head_assets(
         }
         Some(resolve_url(spec))
     });
-
-    if let Some(ref url) = nav_url {
-        if preloaded_urls.insert(url.clone()) {
-            html.extend_from_slice(b"<link rel=\"modulepreload\" href=\"");
-            write_escaped(&mut html, url);
-            html.extend_from_slice(b"\"");
-            html.extend_from_slice(crossorigin.as_bytes());
-            html.extend_from_slice(b">");
-        }
-        if let Some(manifest) = snap
-            && let Some(nav_deps) = manifest.deps.get("nav")
-        {
-            for dep in nav_deps {
-                let trimmed = dep.trim_start_matches('/');
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let href = assets.config.url_for(trimmed);
-                if preloaded_urls.insert(href.clone()) {
-                    html.extend_from_slice(b"<link rel=\"modulepreload\" href=\"");
-                    write_escaped(&mut html, &href);
-                    html.extend_from_slice(b"\"");
-                    html.extend_from_slice(crossorigin.as_bytes());
-                    html.extend_from_slice(b">");
-                }
-            }
-        }
-    }
 
     if let Some(code) = inline_loader {
         html.extend_from_slice(b"<script type=\"module\" data-kv-base=\"");

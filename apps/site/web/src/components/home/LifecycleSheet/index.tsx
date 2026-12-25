@@ -265,10 +265,10 @@ const BADGE_CLASS =
 	'ml-auto min-w-[108px] border border-dashed border-rule px-1.5 py-0.5 text-center font-mono text-[0.6875rem] font-medium whitespace-nowrap text-dim data-[s=fetching]:border-solid data-[s=fetching]:border-info data-[s=fetching]:bg-info-bg data-[s=fetching]:text-info data-[s=cached]:border-solid data-[s=cached]:border-ok data-[s=cached]:bg-ok-bg data-[s=cached]:text-ok data-[s=executed]:border-solid data-[s=executed]:border-accent data-[s=executed]:bg-accent data-[s=executed]:text-accent-ink';
 
 const STEP_CLASS =
-	'border-b border-ink p-3.5 transition md:border-r md:border-b-0 md:last:border-r-0 data-[active=true]:bg-accent-tint data-[active=true]:shadow-[inset_0_3px_0_var(--accent)]';
+	'border-b border-ink p-3.5 md:border-r md:border-b-0 md:last:border-r-0 data-[active=true]:bg-accent-tint data-[active=true]:shadow-[inset_0_3px_0_var(--accent)]';
 
 const ACTION_BTN_CLASS =
-	'inline-flex cursor-pointer items-baseline gap-2 border-2 border-ink bg-paper px-3.5 py-2.5 text-sm font-semibold uppercase tracking-[0.05em] text-ink shadow-[3px_3px_0_var(--ink)] transition hover:bg-ink hover:text-paper active:translate-x-[3px] active:translate-y-[3px] active:shadow-none';
+	'inline-flex cursor-pointer items-baseline gap-2 border-2 border-ink bg-paper px-3.5 py-2.5 text-sm font-semibold uppercase tracking-[0.05em] text-ink shadow-[3px_3px_0_var(--ink)] transition-transform hover:bg-ink hover:text-paper active:translate-x-[3px] active:translate-y-[3px] active:shadow-none';
 
 export const LifecycleSheet: Component = () => {
 	const phase = signal(0);
@@ -408,7 +408,7 @@ export const LifecycleSheet: Component = () => {
 			<div class="mb-3 flex flex-wrap items-center gap-2.5">
 				<button
 					type="button"
-					class="inline-flex cursor-pointer items-center gap-2 border-[1.5px] border-ink bg-ink px-3.5 py-2 text-xs font-semibold uppercase tracking-[0.07em] text-paper transition hover:border-accent hover:bg-accent hover:text-accent-ink"
+					class="inline-flex cursor-pointer items-center gap-2 border-[1.5px] border-ink bg-ink px-3.5 py-2 text-xs font-semibold uppercase tracking-[0.07em] text-paper hover:border-accent hover:bg-accent hover:text-accent-ink"
 					onClick$={lazy$((event: MouseEvent) => {
 						const root = getRootFromEvent(event);
 						const s: LifecycleSignals = { phase, playX, ctrState, bagState, count, bagCount, kbpHex, elapsed, chunkLabel, chunkSize, narLead, narText };
@@ -456,7 +456,7 @@ export const LifecycleSheet: Component = () => {
 				</button>
 				<button
 					type="button"
-					class="cursor-pointer border-[1.5px] border-ink bg-paper px-3.5 py-2 text-xs font-semibold uppercase tracking-[0.07em] text-ink transition hover:bg-th"
+					class="cursor-pointer border-[1.5px] border-ink bg-paper px-3.5 py-2 text-xs font-semibold uppercase tracking-[0.07em] text-ink hover:bg-th"
 					onClick$={lazy$((event: MouseEvent) => {
 						const root = getRootFromEvent(event);
 						const s: LifecycleSignals = { phase, playX, ctrState, bagState, count, bagCount, kbpHex, elapsed, chunkLabel, chunkSize, narLead, narText };

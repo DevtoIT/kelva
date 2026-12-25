@@ -256,18 +256,36 @@ function flushMountQueue(queue: ComponentScope[], fallbackRootEl: Element): void
 	}
 }
 
+let fallbackTrustedHtml: ((html: string) => string) | null = null;
+
+function toTrustedHtml(html: string): string {
+	const g = globalThis as unknown as {
+		__KELVA__?: { _tt?: (s: string) => string };
+		trustedTypes?: { createPolicy(name: string, rules: { createHTML(s: string): string }): { createHTML(s: string): string } };
+	};
+	if (g.__KELVA__?._tt) {
+		return g.__KELVA__._tt(html);
+	}
+	if (fallbackTrustedHtml === null) {
+		const policy = g.trustedTypes?.createPolicy('kelva', { createHTML: (s) => s });
+		fallbackTrustedHtml = policy ? (s) => policy.createHTML(s) : (s) => s;
+	}
+	return fallbackTrustedHtml(html);
+}
+
 function renderTrustedHtml(html: string, target: Node, ns: string | null): void {
 	if (html.length === 0) {
 		return;
 	}
+	const trusted = toTrustedHtml(html);
 	if (ns === null) {
 		const tpl = document.createElement('template');
-		tpl.innerHTML = html;
+		tpl.innerHTML = trusted;
 		target.appendChild(tpl.content);
 		return;
 	}
 	const wrapper = document.createElementNS(ns, ns === SVG_NS ? 'svg' : 'math');
-	wrapper.innerHTML = html;
+	wrapper.innerHTML = trusted;
 	while (wrapper.firstChild !== null) {
 		target.appendChild(wrapper.firstChild);
 	}

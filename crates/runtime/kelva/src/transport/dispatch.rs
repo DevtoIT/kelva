@@ -145,6 +145,7 @@ struct RouteResponseParts<'a> {
     layout_header: Option<&'static str>,
     title: Option<&'a str>,
     head_header: Option<HeaderValue>,
+    link_header: Option<HeaderValue>,
     swap_depth: Option<usize>,
     events: &'a str,
     cache_control: Option<&'a str>,
@@ -171,6 +172,7 @@ pub fn finalize_route_response(
         layout_header,
         title,
         head_header: None,
+        link_header: None,
         swap_depth: None,
         events: "",
         cache_control: None,
@@ -197,6 +199,11 @@ fn finalize_route_response_parts(parts: RouteResponseParts<'_>) -> Response<SsrS
             HeaderName::from_static(LAYOUT_RESPONSE_HEADER),
             HeaderValue::from_static(layout),
         );
+    }
+    if !parts.is_stream
+        && let Some(link_val) = parts.link_header
+    {
+        resp.headers_mut().insert(header::LINK, link_val);
     }
     if parts.is_stream {
         if let Some(depth) = parts.swap_depth {
@@ -237,6 +244,56 @@ fn compute_head_header(meta: &RouteMeta<'_>, head: Option<&DocumentHead>) -> Opt
         meta.default_description,
         head,
     )
+}
+
+fn compute_link_header(meta: &RouteMeta<'_>, head: Option<&DocumentHead>) -> Option<HeaderValue> {
+    let assets = meta.assets?;
+    let default_head = assets.default_head();
+    let snap = assets
+        .manifest()
+        .map(super::manifest::AssetManifest::snapshot);
+    let resolve_link_href: &dyn for<'a> Fn(&'a str) -> Option<Cow<'a, str>> = &|href| {
+        if href.starts_with('/')
+            || href.starts_with("http://")
+            || href.starts_with("https://")
+            || href.starts_with("//")
+        {
+            return Some(Cow::Borrowed(href));
+        }
+        let resolved = snap.as_deref()?.resolve_entry(href)?;
+        Some(Cow::Owned(assets.url_for(resolved)))
+    };
+
+    let mut out = String::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(snap) = snap.as_deref() {
+        for href in snap.external_stylesheet_urls(assets, meta.route_path) {
+            if seen.insert(format!("preload:{href}")) {
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push('<');
+                out.push_str(&href);
+                out.push_str(">; rel=preload; as=style");
+            }
+        }
+    }
+
+    let empty = DocumentHead::default();
+    let effective = head.unwrap_or(&empty);
+    effective.write_early_hint_links_with_defaults(
+        default_head,
+        resolve_link_href,
+        &mut seen,
+        &mut out,
+    );
+
+    if out.is_empty() {
+        None
+    } else {
+        HeaderValue::from_str(&out).ok()
+    }
 }
 
 fn compute_head_header_parts(
@@ -340,6 +397,11 @@ where
             } else {
                 None
             };
+            let link_header = if is_stream {
+                None
+            } else {
+                compute_link_header(&meta, head.as_ref())
+            };
             let resolved_status = status.unwrap_or(if meta.not_found {
                 StatusCode::NOT_FOUND
             } else {
@@ -365,6 +427,7 @@ where
                 layout_header: meta.layout_header,
                 title: Some(resolved_title.as_ref()),
                 head_header,
+                link_header,
                 swap_depth: is_stream.then_some(swap_depth),
                 events: meta.events,
                 cache_control: meta.cache_control,
@@ -503,6 +566,11 @@ where
     } else {
         None
     };
+    let link_header = if is_stream {
+        None
+    } else {
+        compute_link_header(&meta, meta.static_head)
+    };
     finalize_route_response_parts(RouteResponseParts {
         is_stream,
         body,
@@ -512,6 +580,7 @@ where
         layout_header: meta.layout_header,
         title: Some(resolved_title.as_ref()),
         head_header,
+        link_header,
         swap_depth: is_stream.then_some(0),
         events: meta.events,
         cache_control: meta.cache_control,

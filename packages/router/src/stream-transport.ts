@@ -11,6 +11,23 @@ import { applyStreamHead, escapeAttrSelectorValue, preloadStreamStylesheets } fr
 import { runWithViewTransition } from './transition';
 import { joinBase, normalizeBase } from './url';
 
+let fallbackTrustedHtml: ((html: string) => string) | null = null;
+
+function toTrustedHtml(html: string): string {
+	const g = globalThis as unknown as {
+		__KELVA__?: { _tt?: (s: string) => string };
+		trustedTypes?: { createPolicy(name: string, rules: { createHTML(s: string): string }): { createHTML(s: string): string } };
+	};
+	if (g.__KELVA__?._tt) {
+		return g.__KELVA__._tt(html);
+	}
+	if (fallbackTrustedHtml === null) {
+		const policy = g.trustedTypes?.createPolicy('kelva', { createHTML: (s) => s });
+		fallbackTrustedHtml = policy ? (s) => policy.createHTML(s) : (s) => s;
+	}
+	return fallbackTrustedHtml(html);
+}
+
 export type { KelvaStreamAction, KelvaStreamChunk, KelvaStreamChunkKind, KelvaStreamHandlers, KelvaStreamResult, StreamHeadMeta };
 export { KELVA_STREAM_CHUNK, parseKelvaStream };
 
@@ -299,7 +316,7 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 						if (options?.onHtmlShell !== undefined) {
 							options.onHtmlShell(container, cached.html);
 						} else {
-							container.innerHTML = cached.html;
+							container.innerHTML = toTrustedHtml(cached.html);
 						}
 						syncContainerLayoutAttrs(container, cached.swapDepth, cached.layoutChain);
 						const resetDepth = cached.swapDepth ?? 0;
@@ -516,7 +533,7 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 								if (options?.onHtmlShell !== undefined) {
 									options.onHtmlShell(targetContainer, html);
 								} else {
-									targetContainer.innerHTML = html;
+									targetContainer.innerHTML = toTrustedHtml(html);
 								}
 								syncContainerLayoutAttrs(targetContainer, swapDepth, incomingLayout);
 							});
@@ -564,7 +581,7 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 							} else {
 								const slot = querySlotElement(frameId);
 								if (slot !== null) {
-									slot.innerHTML = html;
+									slot.innerHTML = toTrustedHtml(html);
 								}
 							}
 							markSlotResolved(frameId);

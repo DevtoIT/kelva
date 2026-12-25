@@ -6,7 +6,7 @@ import { Sheet } from '~/components/Sheet';
 import '~/diagrams.css';
 
 const FOLDER_LINK_CLASS =
-	'flex flex-col items-center justify-center gap-0.5 border-b border-r border-ink px-1.5 py-2.5 text-center text-xs font-semibold uppercase tracking-[0.07em] text-ink no-underline transition hover:bg-ink hover:text-paper md:border-b-0 md:last:border-r-0';
+	'flex flex-col items-center justify-center gap-0.5 border-b border-r border-ink px-1.5 py-2.5 text-center text-xs font-semibold uppercase tracking-[0.07em] text-ink no-underline hover:bg-ink hover:text-paper md:border-b-0 md:last:border-r-0';
 
 const BULLET_ITEM_CLASS = 'relative mb-1.5 pl-3.5 text-[0.9375rem] leading-snug text-body before:absolute before:left-0 before:top-[0.58em] before:size-[5px] before:bg-accent';
 

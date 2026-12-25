@@ -256,12 +256,17 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		}
 	}
 
+	function toTrustedScriptUrl(url: string): string {
+		const tu = getKelvaRuntime()?._tu;
+		return tu ? tu(url) : url;
+	}
+
 	function startWorker(workerUrl: string, initialManifest: PrefetchManifest): void {
 		if (!useWorker || worker !== null || workerFailed || disposed || typeof Worker !== 'function') {
 			return;
 		}
 		try {
-			const w = new Worker(workerUrl, { type: 'module' });
+			const w = new Worker(toTrustedScriptUrl(workerUrl), { type: 'module' });
 			w.addEventListener('message', (event: MessageEvent<WorkerOutMessage>) => {
 				if (disposed) {
 					return;
@@ -343,7 +348,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		const sep = baseSwUrl.includes('?') ? '&' : '?';
 		const swUrl = `${baseSwUrl}${sep}${params.toString()}`;
 		void navigator.serviceWorker
-			.register(swUrl, { scope: '/', type: 'module' })
+			.register(toTrustedScriptUrl(swUrl), { scope: '/', type: 'module' })
 			.then((reg) => {
 				if (disposed) {
 					return;

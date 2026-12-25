@@ -249,7 +249,7 @@ function installLifecycleHooks(rt: KelvaRuntime): void {
 		}
 		rt.disposeMountsIn(slot, false);
 		if (typeof content === 'string') {
-			slot.innerHTML = content;
+			slot.innerHTML = rt._tt ? rt._tt(content) : content;
 		} else if ('content' in content) {
 			rt.registerEvents(content.getAttribute('data-kv-ev'));
 			slot.replaceChildren(content.content);

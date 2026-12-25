@@ -6,8 +6,7 @@ import { DocsSearch } from '~/components/docs/DocsSearch';
 import { KelvaLogo } from '~/components/KelvaLogo';
 import { ThemeToggle } from '~/components/ThemeToggle';
 
-const NAV_LINK_CLASS =
-	'inline-flex min-h-11 items-center px-3 py-2 text-[0.8125rem] font-semibold uppercase tracking-[0.07em] text-ink transition hover:text-accent sm:min-h-14 sm:py-0';
+const NAV_LINK_CLASS = 'inline-flex min-h-11 items-center px-3 py-2 text-[0.8125rem] font-semibold uppercase tracking-[0.07em] text-ink hover:text-accent sm:min-h-14 sm:py-0';
 const NAV_LINK_ACTIVE_CLASS = 'shadow-[inset_0_-4px_0_var(--accent)]';
 
 export const SiteHeader: Component = () => (

@@ -6,7 +6,7 @@ import { SectionHeading } from '~/components/SectionHeading';
 import { Sheet } from '~/components/Sheet';
 
 const LAYER_BTN_CLASS =
-	'flex w-full cursor-pointer items-center justify-between gap-4 border-[1.5px] border-ink bg-paper px-4.5 py-4 text-left transition hover:bg-th data-[state=on]:border-2 data-[state=on]:border-accent data-[state=on]:bg-accent-tint data-[state=off]:opacity-45';
+	'flex w-full cursor-pointer items-center justify-between gap-4 border-[1.5px] border-ink bg-paper px-4.5 py-4 text-left transition-opacity hover:bg-th data-[state=on]:border-2 data-[state=on]:border-accent data-[state=on]:bg-accent-tint data-[state=off]:opacity-45';
 
 export const LayersSheet: Component = () => {
 	const selected = signal(2);
