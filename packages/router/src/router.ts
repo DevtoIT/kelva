@@ -20,7 +20,7 @@ import type {
 import { resolveDocumentHead } from './head';
 import { compileRoutes, formatSearch, matchCompiledRoutes, parseLocation, toURLSearchParams } from './matcher';
 import { buildLoaderCacheKey, RoutePrefetcher } from './prefetch';
-import { createScrollHistory, readHistoryScrollKey, scrollToHashOrTop } from './scroll';
+import { createScrollHistory, readHistoryScrollKey, scrollToHashOrTop, unwrapHistoryState } from './scroll';
 import { runWithViewTransition } from './transition';
 import { isLinkActive, joinBase, normalizeBase, normalizePathname } from './url';
 
@@ -42,6 +42,7 @@ export type SlotToken =
 
 const NOT_FOUND_TOKEN: SlotToken = { kind: 'not-found' };
 const LOADING_TOKEN: SlotToken = { kind: 'loading' };
+const failedDepthByError = new WeakMap<object, number>();
 
 const MAX_REDIRECTS = 10;
 
@@ -87,12 +88,13 @@ function currentWindowHref(): string {
 
 function readInitialLocation(base: string, initialUrl?: string): RouterLocation {
 	if (initialUrl !== undefined) {
-		return parseLocation(initialUrl, '/', base);
+		return { ...parseLocation(initialUrl, '/', base), state: null };
 	}
 	if (typeof window !== 'undefined' && window.location !== undefined) {
-		return parseLocation(currentWindowHref(), '/', base);
+		const initialState = window.history !== undefined ? unwrapHistoryState(window.history.state) : null;
+		return { ...parseLocation(currentWindowHref(), '/', base), state: initialState };
 	}
-	return { pathname: '/', search: '', hash: '', href: '/' };
+	return { pathname: '/', search: '', hash: '', href: '/', state: null };
 }
 
 function extractMergedParams(matches: readonly RouteMatch[]): Record<string, string> {
@@ -156,10 +158,19 @@ export function performFullDocumentFallback(url: string, replace: boolean): void
 	if (typeof window === 'undefined') {
 		return;
 	}
+	let resolved: URL;
+	try {
+		resolved = new URL(url, window.location.href);
+	} catch {
+		return;
+	}
+	if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+		return;
+	}
 	if (replace) {
-		window.location.replace(url);
+		window.location.replace(resolved.href);
 	} else {
-		window.location.assign(url);
+		window.location.assign(resolved.href);
 	}
 }
 
@@ -184,7 +195,7 @@ export function createRouter(options: RouterOptions): RouterInstance {
 		loaderData: new Map<AnyRouteDefinition, unknown>(),
 	});
 	const isNavigating = signal<boolean>(false);
-	const routeLoadError = signal<unknown>(null);
+	const routeLoadError = signal<{ readonly error: unknown; readonly depth: number } | null>(null);
 
 	const location = computed<RouterLocation>(() => routeState.value.location);
 	const params = computed<Record<string, string>>(() => routeState.value.params);
@@ -267,7 +278,8 @@ export function createRouter(options: RouterOptions): RouterInstance {
 		const targetHref = joinBase(nextLocation.href, base);
 		const currentHref = currentWindowHref();
 		if (replace) {
-			scrollHistory.replace(state ?? window.history.state, targetHref);
+			const nextState = state !== undefined ? state : unwrapHistoryState(window.history.state);
+			scrollHistory.replace(nextState, targetHref);
 		} else if (targetHref !== currentHref || state !== undefined) {
 			scrollHistory.push(state, targetHref);
 		}
@@ -287,53 +299,112 @@ export function createRouter(options: RouterOptions): RouterInstance {
 		scrollToHashOrTop(nextLocation.hash);
 	}
 
-	function loadMatches(targetMatches: readonly RouteMatch[], targetLocation: RouterLocation, signal: AbortSignal): Promise<Map<AnyRouteDefinition, unknown>> {
+	function computeErrorDepth(currentMatches: readonly RouteMatch[], targetMatches: readonly RouteMatch[], failedDepth: number): number {
+		if (currentMatches === targetMatches) {
+			return Math.max(0, failedDepth);
+		}
+		let sharedCount = 0;
+		const maxSharedParents = Math.max(0, currentMatches.length - 1);
+		while (sharedCount < maxSharedParents && sharedCount < targetMatches.length && currentMatches[sharedCount]?.route === targetMatches[sharedCount]?.route) {
+			sharedCount += 1;
+		}
+		return Math.max(0, Math.min(failedDepth, sharedCount));
+	}
+
+	function enqueueMatchLoadTasks(
+		tasks: Array<Promise<unknown>>,
+		match: RouteMatch,
+		search: string,
+		searchParamsObj: URLSearchParams,
+		abortSignal: AbortSignal,
+		isPrefetch: boolean,
+		onData?: (route: AnyRouteDefinition, data: unknown) => void,
+		onError?: (err: unknown) => unknown,
+	): void {
+		const route = match.route;
+		prefetcher.preloadChunks(route.chunks);
+		const cacheKey = buildLoaderCacheKey(match.params, search);
+		const loaderCtx = { params: match.params, searchParams: searchParamsObj, signal: abortSignal };
+		const runLoader = (loader: NonNullable<AnyRouteDefinition['loader']>): Promise<unknown> => {
+			let p: Promise<unknown> = prefetcher.loadRouteData(route, loader, cacheKey, loaderCtx, isPrefetch);
+			if (onData !== undefined) {
+				p = p.then((data) => {
+					onData(route, data);
+				});
+			}
+			return onError !== undefined ? p.catch(onError) : p;
+		};
+
+		const needsModule = route.component === undefined && route.load !== undefined && (isPrefetch || prefetcher.getResolvedComponent(route) === null);
+		const moduleTask = needsModule ? (onError !== undefined ? prefetcher.loadRoute(route).catch(onError) : prefetcher.loadRoute(route)) : null;
+
+		if (route.loader !== undefined) {
+			tasks.push(runLoader(route.loader));
+			if (moduleTask !== null) {
+				tasks.push(moduleTask);
+			}
+		} else if (moduleTask !== null) {
+			tasks.push(
+				moduleTask.then(() => {
+					const modLoader = prefetcher.getResolvedLoader(route);
+					return modLoader !== undefined ? runLoader(modLoader) : undefined;
+				}),
+			);
+		} else {
+			const existingLoader = prefetcher.getResolvedLoader(route);
+			if (existingLoader !== undefined) {
+				tasks.push(runLoader(existingLoader));
+			}
+		}
+	}
+
+	function loadMatches(targetMatches: readonly RouteMatch[], targetLocation: RouterLocation, abortSignal: AbortSignal): Promise<Map<AnyRouteDefinition, unknown>> {
 		const nextSearchParams = new URLSearchParams(targetLocation.search);
 		const dataMap = new Map<AnyRouteDefinition, unknown>();
 		const tasks: Array<Promise<unknown>> = [];
+		let firstFailedDepth: number | null = null;
 
-		for (const match of targetMatches) {
-			const route = match.route;
-			prefetcher.preloadChunks(route.chunks);
-
-			const needsModule = route.component === undefined && route.load !== undefined && prefetcher.getResolvedComponent(route) === null;
-			const moduleTask = needsModule ? prefetcher.loadRoute(route) : null;
-			const cacheKey = buildLoaderCacheKey(match.params, targetLocation.search);
-
-			if (route.loader !== undefined) {
-				tasks.push(
-					prefetcher.loadRouteData(route, route.loader, cacheKey, { params: match.params, searchParams: nextSearchParams, signal }).then((data) => {
-						dataMap.set(route, data);
-					}),
-				);
-				if (moduleTask !== null) {
-					tasks.push(moduleTask);
-				}
-			} else if (moduleTask !== null) {
-				tasks.push(
-					moduleTask.then(() => {
-						const modLoader = prefetcher.getResolvedLoader(route);
-						if (modLoader !== undefined) {
-							return prefetcher.loadRouteData(route, modLoader, cacheKey, { params: match.params, searchParams: nextSearchParams, signal }).then((data) => {
-								dataMap.set(route, data);
-							});
-						}
-						return undefined;
-					}),
-				);
-			} else {
-				const existingLoader = prefetcher.getResolvedLoader(route);
-				if (existingLoader !== undefined) {
-					tasks.push(
-						prefetcher.loadRouteData(route, existingLoader, cacheKey, { params: match.params, searchParams: nextSearchParams, signal }).then((data) => {
-							dataMap.set(route, data);
-						}),
-					);
-				}
+		for (let depth = 0; depth < targetMatches.length; depth += 1) {
+			const match = targetMatches[depth];
+			if (match === undefined) {
+				continue;
 			}
+			enqueueMatchLoadTasks(
+				tasks,
+				match,
+				targetLocation.search,
+				nextSearchParams,
+				abortSignal,
+				false,
+				(route, data) => dataMap.set(route, data),
+				(err: unknown): never => {
+					if (firstFailedDepth === null || depth < firstFailedDepth) {
+						firstFailedDepth = depth;
+					}
+					throw err;
+				},
+			);
 		}
 
-		return Promise.all(tasks).then(() => dataMap);
+		return Promise.all(tasks).then(
+			() => dataMap,
+			(err: unknown) => {
+				if (err !== null && typeof err === 'object' && firstFailedDepth !== null) {
+					failedDepthByError.set(err, firstFailedDepth);
+				}
+				throw err;
+			},
+		);
+	}
+
+	function extractFailedDepth(err: unknown, fallbackDepth: number): number {
+		if (err !== null && typeof err === 'object') {
+			const raw = failedDepthByError.get(err);
+			if (raw !== undefined && Number.isFinite(raw)) {
+				return raw;
+			}
+		}
+		return fallbackDepth;
 	}
 
 	function runNavigation(
@@ -344,7 +415,10 @@ export function createRouter(options: RouterOptions): RouterInstance {
 		restoreScrollKey: number | null = null,
 	): Promise<void> {
 		if (redirectDepth > MAX_REDIRECTS) {
-			return Promise.reject(new Error(`Exceeded maximum route redirect limit (${MAX_REDIRECTS})`));
+			const err = new Error(`Exceeded maximum route redirect limit (${MAX_REDIRECTS})`);
+			routeLoadError.value = { error: err, depth: 0 };
+			isNavigating.value = false;
+			return Promise.reject(err);
 		}
 
 		navSeq += 1;
@@ -355,9 +429,29 @@ export function createRouter(options: RouterOptions): RouterInstance {
 		activeController = controller;
 
 		const from = routeState.peek().location;
-		const to = parseLocation(target, from.pathname, base);
 		const replace = optionsArg?.replace ?? false;
-		const state = optionsArg?.state;
+		const hasExplicitState = optionsArg !== undefined && 'state' in optionsArg && optionsArg.state !== undefined;
+		const hasExplicitNullState = optionsArg !== undefined && 'state' in optionsArg && optionsArg.state === null;
+		const historyStateArg = hasExplicitState ? unwrapHistoryState(optionsArg.state) : hasExplicitNullState ? null : undefined;
+		const nextLocationState =
+			historyStateArg !== undefined
+				? historyStateArg
+				: replace
+					? (from.state ?? (typeof window !== 'undefined' && window.history !== undefined ? unwrapHistoryState(window.history.state) : null))
+					: null;
+		const to: RouterLocation = { ...parseLocation(target, from.pathname, base), state: nextLocationState };
+
+		const handleNavError = (targetMatches: readonly RouteMatch[], err: unknown): never => {
+			if (mySeq === navSeq) {
+				if (!controller.signal.aborted) {
+					const fallbackDepth = Math.max(0, targetMatches.length - 1);
+					const failedDepth = extractFailedDepth(err, fallbackDepth);
+					routeLoadError.value = { error: err, depth: computeErrorDepth(routeState.peek().matches, targetMatches, failedDepth) };
+				}
+				isNavigating.value = false;
+			}
+			throw err;
+		};
 
 		const handleTransportResult = (result: RouterTransportResult): Promise<void> => {
 			if (mySeq !== navSeq || controller.signal.aborted) {
@@ -376,24 +470,45 @@ export function createRouter(options: RouterOptions): RouterInstance {
 			}
 
 			if (result.kind === 'redirect') {
-				return runNavigation(result.to, { replace: result.replace ?? replace, state }, skipHistory, redirectDepth + 1, restoreScrollKey);
+				return runNavigation(result.to, { replace: result.replace ?? replace, state: optionsArg?.state }, skipHistory, redirectDepth + 1, restoreScrollKey);
 			}
 
 			const nextMatches = matchCompiledRoutes(compiled, to.pathname);
-			const finishNavigation = (nextLoaderData: ReadonlyMap<AnyRouteDefinition, unknown>, useViewTransition: boolean): Promise<void> => {
+			const finishNavigation = (
+				nextLoaderData: ReadonlyMap<AnyRouteDefinition, unknown>,
+				useViewTransition: boolean,
+				committedTo: RouterLocation = to,
+				committedMatches: RouteMatch[] = nextMatches,
+				committedReplace: boolean = replace,
+			): Promise<void> => {
 				const applyCommit = (): void => {
 					if (!skipHistory) {
-						updateHistory(to, replace, state);
+						updateHistory(committedTo, committedReplace, historyStateArg);
 					}
-					commitState(to, nextMatches, nextLoaderData);
+					routeLoadError.value = null;
+					commitState(committedTo, committedMatches, nextLoaderData);
 					isNavigating.value = false;
-					applyNavigationScroll(to, skipHistory, replace, restoreScrollKey);
+					applyNavigationScroll(committedTo, skipHistory, committedReplace, restoreScrollKey);
 				};
 				return Promise.resolve(runWithViewTransition(useViewTransition, applyCommit));
 			};
 
 			if (result.kind === 'handled') {
-				return finishNavigation(routeState.peek().loaderData, false);
+				let committedTo = to;
+				let committedMatches = nextMatches;
+				let committedReplace = replace;
+				if (result.finalUrl !== undefined && typeof window !== 'undefined' && window.location !== undefined) {
+					try {
+						const resolvedFinal = new URL(result.finalUrl, window.location.origin);
+						if (resolvedFinal.origin === window.location.origin) {
+							const finalTarget = `${resolvedFinal.pathname}${resolvedFinal.search}${resolvedFinal.hash}`;
+							committedTo = { ...parseLocation(finalTarget, from.pathname, base), state: nextLocationState };
+							committedMatches = matchCompiledRoutes(compiled, committedTo.pathname);
+							committedReplace = true;
+						}
+					} catch {}
+				}
+				return finishNavigation(routeState.peek().loaderData, false, committedTo, committedMatches, committedReplace);
 			}
 
 			if (!hasPendingRouteWork(nextMatches, to, prefetcher)) {
@@ -411,24 +526,14 @@ export function createRouter(options: RouterOptions): RouterInstance {
 					}
 					return finishNavigation(nextLoaderData, viewTransition);
 				},
-				(err: unknown) => {
-					if (mySeq === navSeq) {
-						isNavigating.value = false;
-					}
-					throw err;
-				},
+				(err: unknown) => handleNavError(nextMatches, err),
 			);
 		};
 
-		const transportOutput = transport.navigate({ to, from, replace, state, signal: controller.signal });
+		const transportOutput = transport.navigate({ to, from, replace, state: nextLocationState, signal: controller.signal });
 		if (isPromiseLike(transportOutput)) {
 			isNavigating.value = true;
-			return transportOutput.then(handleTransportResult, (err: unknown) => {
-				if (mySeq === navSeq) {
-					isNavigating.value = false;
-				}
-				throw err;
-			});
+			return transportOutput.then(handleTransportResult, (err: unknown) => handleNavError(matchCompiledRoutes(compiled, to.pathname), err));
 		}
 
 		return handleTransportResult(transportOutput);
@@ -449,8 +554,10 @@ export function createRouter(options: RouterOptions): RouterInstance {
 				isNavigating.value = false;
 			},
 			(err: unknown) => {
-				if (navSeq === initialSeq) {
-					routeLoadError.value = err;
+				if (navSeq === initialSeq && !initialController.signal.aborted) {
+					const fallbackDepth = Math.max(0, initialMatches.length - 1);
+					const failedDepth = extractFailedDepth(err, fallbackDepth);
+					routeLoadError.value = { error: err, depth: computeErrorDepth(initialMatches, initialMatches, failedDepth) };
 					isNavigating.value = false;
 				}
 			},
@@ -463,7 +570,8 @@ export function createRouter(options: RouterOptions): RouterInstance {
 		}
 		const currentUrl = currentWindowHref();
 		const restoreKey = readHistoryScrollKey(event.state);
-		void runNavigation(currentUrl, { replace: true, state: event.state }, true, 0, restoreKey).catch(() => {
+		const unwrappedState = unwrapHistoryState(event.state);
+		void runNavigation(currentUrl, { replace: true, state: unwrappedState }, true, 0, restoreKey).catch(() => {
 			performFullDocumentFallback(currentUrl, true);
 		});
 	}
@@ -506,43 +614,9 @@ export function createRouter(options: RouterOptions): RouterInstance {
 		const prefetchController = new AbortController();
 
 		const tasks: Array<Promise<unknown>> = [];
+		const ignoreErr = (): undefined => undefined;
 		for (const match of matched) {
-			const route = match.route;
-			prefetcher.preloadChunks(route.chunks);
-			const cacheKey = buildLoaderCacheKey(match.params, target.search);
-			const moduleTask = route.component === undefined && route.load !== undefined ? prefetcher.loadRoute(route).catch(() => null) : null;
-
-			if (route.loader !== undefined) {
-				tasks.push(
-					prefetcher
-						.loadRouteData(route, route.loader, cacheKey, { params: match.params, searchParams: prefetchSearchParams, signal: prefetchController.signal }, true)
-						.catch(() => undefined),
-				);
-				if (moduleTask !== null) {
-					tasks.push(moduleTask);
-				}
-			} else if (moduleTask !== null) {
-				tasks.push(
-					moduleTask.then(() => {
-						const modLoader = prefetcher.getResolvedLoader(route);
-						if (modLoader !== undefined) {
-							return prefetcher
-								.loadRouteData(route, modLoader, cacheKey, { params: match.params, searchParams: prefetchSearchParams, signal: prefetchController.signal }, true)
-								.catch(() => undefined);
-						}
-						return undefined;
-					}),
-				);
-			} else {
-				const existingLoader = prefetcher.getResolvedLoader(route);
-				if (existingLoader !== undefined) {
-					tasks.push(
-						prefetcher
-							.loadRouteData(route, existingLoader, cacheKey, { params: match.params, searchParams: prefetchSearchParams, signal: prefetchController.signal }, true)
-							.catch(() => undefined),
-					);
-				}
-			}
+			enqueueMatchLoadTasks(tasks, match, target.search, prefetchSearchParams, prefetchController.signal, true, undefined, ignoreErr);
 		}
 
 		prefetcher.addSpeculationUrl(joinBase(target.href, base));
@@ -621,6 +695,10 @@ export function createRouter(options: RouterOptions): RouterInstance {
 		getSlotToken(depth: number): ReadonlySignal<SlotToken | null> {
 			return computed<SlotToken | null>(() => {
 				const currentMatches = routeState.value.matches;
+				const loadErr = routeLoadError.value;
+				if (loadErr !== null && depth === loadErr.depth) {
+					return { kind: 'error', error: loadErr.error };
+				}
 				if (currentMatches.length === 0) {
 					return depth === 0 ? NOT_FOUND_TOKEN : null;
 				}
@@ -629,8 +707,8 @@ export function createRouter(options: RouterOptions): RouterInstance {
 					return null;
 				}
 				const token = resolveRouteToken(match.route);
-				if (token === LOADING_TOKEN && routeLoadError.value !== null) {
-					return { kind: 'error', error: routeLoadError.value };
+				if (token === LOADING_TOKEN && loadErr !== null && depth < loadErr.depth && !isNavigating.value) {
+					return { kind: 'error', error: loadErr.error };
 				}
 				return token;
 			});

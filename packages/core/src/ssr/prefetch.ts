@@ -1,6 +1,7 @@
 import type { KbpFrameView } from '../loader';
 import type { CompiledRoutePattern, PrefetchManifest, PrefetchPriority, WorkerInMessage, WorkerOutMessage } from './prefetch-shared';
 
+import { toTrustedScriptUrl } from '../trusted-types';
 import { compileDynamicRoutes, extractChunkId, isConstrainedNetwork, matchDynamicRoute, normalizeChunkBase, normalizeRoutePath, resolveChunkUrl } from './prefetch-shared';
 import { getKelvaRuntime, isKvEventAttr, iterComputedEntries, scheduleIdle } from './runtime';
 
@@ -16,6 +17,7 @@ export interface ChunkPrefetcherOptions {
 	readonly serviceWorker?: boolean;
 	readonly workerUrl?: string;
 	readonly serviceWorkerUrl?: string;
+	readonly serviceWorkerScope?: string;
 	readonly manifestUrl?: string;
 }
 
@@ -208,12 +210,17 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 	}
 
 	function getActiveBuildHash(): number | undefined {
-		return getKelvaRuntime()?.buildHash || manifest?.buildHash || undefined;
+		const rt = getKelvaRuntime();
+		if (rt !== undefined) {
+			return rt.buildHash !== 0 ? rt.buildHash : undefined;
+		}
+		return manifest?.buildHash || undefined;
 	}
 
 	function expandChunkIdMain(chunkId: string, out: string[]): void {
+		const activeHash = getActiveBuildHash();
 		const mapped = manifest?.chunks?.[chunkId] ?? chunkId;
-		const primary = resolveChunkUrl(mapped, chunkBase, getActiveBuildHash());
+		const primary = resolveChunkUrl(mapped, chunkBase, activeHash);
 		if (primary !== null) {
 			out.push(primary);
 		}
@@ -256,11 +263,6 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		}
 	}
 
-	function toTrustedScriptUrl(url: string): string {
-		const tu = getKelvaRuntime()?._tu;
-		return tu ? tu(url) : url;
-	}
-
 	function startWorker(workerUrl: string, initialManifest: PrefetchManifest): void {
 		if (!useWorker || worker !== null || workerFailed || disposed || typeof Worker !== 'function') {
 			return;
@@ -282,7 +284,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 				worker = null;
 			});
 			worker = w;
-			postToWorker({ type: 'init', chunkBase, buildHash: getKelvaRuntime()?.buildHash || undefined, manifestUrl, manifest: initialManifest });
+			postToWorker({ type: 'init', chunkBase, buildHash: getKelvaRuntime()?.buildHash, manifestUrl, manifest: initialManifest });
 		} catch {
 			workerFailed = true;
 			worker = null;
@@ -347,8 +349,9 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		params.set('base', chunkBase);
 		const sep = baseSwUrl.includes('?') ? '&' : '?';
 		const swUrl = `${baseSwUrl}${sep}${params.toString()}`;
+		const swScope = options?.serviceWorkerScope ?? '/';
 		void navigator.serviceWorker
-			.register(toTrustedScriptUrl(swUrl), { scope: '/', type: 'module' })
+			.register(toTrustedScriptUrl(swUrl), { scope: swScope, type: 'module' })
 			.then((reg) => {
 				if (disposed) {
 					return;
@@ -578,8 +581,8 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		cancelIdleSweep();
 		pruneDisconnectedObserved();
 		deferredRoutes.length = 0;
-		const currentHash = getKelvaRuntime()?.buildHash || undefined;
-		if (currentHash !== undefined && manifestBuildHash !== undefined && currentHash !== manifestBuildHash) {
+		const currentHash = getKelvaRuntime()?.buildHash;
+		if (currentHash !== undefined && currentHash !== 0 && manifestBuildHash !== undefined && currentHash !== manifestBuildHash) {
 			manifest = null;
 			dynamicRoutes = [];
 			preloaded.clear();

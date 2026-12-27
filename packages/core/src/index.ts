@@ -45,16 +45,16 @@ export type {
 	TimeHTMLAttributes,
 	TrackHTMLAttributes,
 } from './jsx-types';
-export type { Cleanup, EffectCallback, KelvaGlobal, MountCallback, MountOptions, MountTrigger } from './scope';
+export type { Cleanup, EffectCallback, KelvaContext, KelvaContextProviderProps, KelvaGlobal, MountCallback, MountOptions, MountTrigger } from './scope';
 export type { ElementRef, ElementRefTarget, ReadonlySignal, Signal } from './signal';
 export type { StoreOptions } from './store';
-export type { AsyncBoundaryProps, Component, KelvaElement, KelvaNode, LazyComponent, ServerHandle, TrustedHtml } from './types';
+export type { AsyncBoundaryProps, AsyncComponent, Component, ErrorBoundaryProps, KelvaElement, KelvaNode, LazyComponent, PortalProps, ServerHandle, TrustedHtml } from './types';
 
 export { mount } from './render';
-export { effectClient, onMountClient, ScopeRegistry } from './scope';
-export { batch, computed, isSignal, ref, signal, untracked } from './signal';
+export { createContext, effectClient, onCleanup, onMountClient, ScopeRegistry, useContext } from './scope';
+export { batch, computed, createEffect, isSignal, ref, signal, untracked } from './signal';
 export { isStore, store } from './store';
-export { AsyncBoundary, Fragment, f64, i32, i64, isLazyComponent, isTrustedHtml, lazy, trustedHtml } from './types';
+export { AsyncBoundary, ErrorBoundary, Fragment, f64, i32, i64, isLazyComponent, isTrustedHtml, lazy, Portal, trustedHtml } from './types';
 
 export function lazy$<Args extends unknown[], Result>(fn: (...args: Args) => Result | Promise<Result>): (...args: Args) => Promise<Result> {
 	return async (...args: Args): Promise<Result> => fn(...args);

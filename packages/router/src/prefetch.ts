@@ -1,14 +1,13 @@
-import type { AnyRouteDefinition, DocumentHead, RouteLoader, RouteLoaderContext, SpeculationRulesMode } from './types';
+import { isConstrainedNetwork, toTrustedScript } from '@kelva/core/internal';
+
+import type { AnyRouteDefinition, DocumentHead, RouteCacheOptions, RouteLoader, RouteLoaderContext, SpeculationRulesMode } from './types';
+
+export { isConstrainedNetwork };
 
 type ResolvedRouteComponent = (props: never) => unknown;
 
 interface SpeculationScriptConstructor {
 	supports?(type: string): boolean;
-}
-
-interface NetworkConnectionLike {
-	readonly saveData?: boolean;
-	readonly effectiveType?: string;
 }
 
 const DEFAULT_PREFETCH_STALE_TIME_MS = 15_000;
@@ -17,17 +16,6 @@ interface CachedLoaderData {
 	readonly data: unknown;
 	readonly fetchedAt: number;
 	readonly prefetched: boolean;
-}
-
-export function isConstrainedNetwork(): boolean {
-	if (typeof navigator === 'undefined') {
-		return false;
-	}
-	const conn = (navigator as { readonly connection?: NetworkConnectionLike }).connection;
-	if (conn === undefined) {
-		return false;
-	}
-	return conn.saveData === true || conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g';
 }
 
 export type CachedDataLookup = { readonly hit: true; readonly data: unknown; readonly fresh: boolean } | { readonly hit: false };
@@ -54,6 +42,7 @@ export class RoutePrefetcher {
 	readonly #loadedHeads = new Map<AnyRouteDefinition, DocumentHead>();
 	readonly #loadedLoaders = new Map<AnyRouteDefinition, RouteLoader<unknown, Record<string, string>>>();
 	readonly #loadedStaleTimes = new Map<AnyRouteDefinition, number>();
+	readonly #loadedCaches = new Map<AnyRouteDefinition, RouteCacheOptions>();
 	readonly #inflight = new Map<AnyRouteDefinition, Promise<ResolvedRouteComponent | null>>();
 	readonly #dataCache = new WeakMap<AnyRouteDefinition, Map<string, CachedLoaderData>>();
 	readonly #inflightData = new WeakMap<AnyRouteDefinition, Map<string, { readonly promise: Promise<unknown>; readonly signal: AbortSignal }>>();
@@ -112,11 +101,28 @@ export class RoutePrefetcher {
 	}
 
 	getStaleTime(route: AnyRouteDefinition): number {
-		return route.staleTime ?? this.#loadedStaleTimes.get(route) ?? 0;
+		const explicit = route.staleTime ?? this.#loadedStaleTimes.get(route);
+		if (explicit !== undefined) {
+			return explicit;
+		}
+		const cache = route.cache ?? this.#loadedCaches.get(route);
+		if (cache !== undefined) {
+			if (cache.scope === 'no-store') {
+				return 0;
+			}
+			if (typeof cache.clientTtl === 'number') {
+				return Math.max(0, cache.clientTtl * 1000);
+			}
+		}
+		return 0;
 	}
 
 	#hasExplicitStaleTime(route: AnyRouteDefinition): boolean {
-		return route.staleTime !== undefined || this.#loadedStaleTimes.has(route);
+		if (route.staleTime !== undefined || this.#loadedStaleTimes.has(route)) {
+			return true;
+		}
+		const cache = route.cache ?? this.#loadedCaches.get(route);
+		return cache !== undefined && (cache.scope === 'no-store' || typeof cache.clientTtl === 'number');
 	}
 
 	getCachedData(route: AnyRouteDefinition, cacheKey: string): CachedDataLookup {
@@ -213,6 +219,9 @@ export class RoutePrefetcher {
 					if (typeof mod.staleTime === 'number') {
 						this.#loadedStaleTimes.set(route, mod.staleTime);
 					}
+					if (mod.cache !== undefined && typeof mod.cache === 'object' && mod.cache !== null) {
+						this.#loadedCaches.set(route, mod.cache);
+					}
 				}
 				this.#loaded.set(route, comp);
 				this.#inflight.delete(route);
@@ -277,9 +286,11 @@ export class RoutePrefetcher {
 			const script = document.createElement('script');
 			script.type = 'speculationrules';
 			script.setAttribute('data-kv-speculation', '');
-			script.textContent = JSON.stringify({ [this.#speculationMode]: [{ urls }] });
-			document.head.appendChild(script);
-			this.#speculationScripts.push(script);
+			try {
+				script.textContent = toTrustedScript(JSON.stringify({ [this.#speculationMode]: [{ urls }] }));
+				document.head.appendChild(script);
+				this.#speculationScripts.push(script);
+			} catch {}
 		});
 	}
 

@@ -58,9 +58,24 @@ export interface ElementRefTarget<in E extends Element = Element> {
 }
 
 let activeConsumer: ReactiveConsumer | null = null;
+let activeCleanupRegistrar: ((cleanup: () => void) => void) | null = null;
 let batchDepth = 0;
 let flushing = false;
 const pendingEffects: Flushable[] = [];
+
+export function runWithCleanupRegistrar<T>(registrar: ((cleanup: () => void) => void) | null, fn: () => T): T {
+	const prev = activeCleanupRegistrar;
+	activeCleanupRegistrar = registrar;
+	try {
+		return fn();
+	} finally {
+		activeCleanupRegistrar = prev;
+	}
+}
+
+export function onCleanup(fn: () => void): void {
+	activeCleanupRegistrar?.(fn);
+}
 
 function enqueueEffect(effect: Flushable): void {
 	if (!effect.queued) {
@@ -263,6 +278,29 @@ class SignalSubscription<T> implements ReactiveSubscriber, Flushable {
 	}
 }
 
+function notifySubscribersDirty(subs: Set<ReactiveSubscriber> | null): void {
+	if (subs === null || subs.size === 0) {
+		return;
+	}
+	batchDepth += 1;
+	try {
+		for (const sub of subs) {
+			sub.mark(DIRTY);
+		}
+	} finally {
+		batchDepth -= 1;
+	}
+	flushEffects();
+}
+
+function detachAllDepLinks(owner: DepListOwner): void {
+	let link = owner.depHead;
+	while (link !== null) {
+		link.source.removeSubscriber(owner);
+		link = link.next;
+	}
+}
+
 class SignalImpl<T> implements Signal<T>, ReactiveSource {
 	declare readonly [signalBrand]: true;
 	declare readonly [writableSignalBrand]: (value: T) => void;
@@ -287,18 +325,7 @@ class SignalImpl<T> implements Signal<T>, ReactiveSource {
 		}
 		this.#value = next;
 		this.version += 1;
-		const subs = this.#subscribers;
-		if (subs !== null && subs.size > 0) {
-			batchDepth += 1;
-			try {
-				for (const sub of subs) {
-					sub.mark(DIRTY);
-				}
-			} finally {
-				batchDepth -= 1;
-			}
-			flushEffects();
-		}
+		notifySubscribersDirty(this.#subscribers);
 	}
 
 	peek(): T {
@@ -501,11 +528,7 @@ class ComputedImpl<T> implements ReadonlySignal<T>, ReactiveSource, DepListOwner
 			return;
 		}
 		if (this.#subscribers.size === 0) {
-			let link = this.depHead;
-			while (link !== null) {
-				link.source.removeSubscriber(this);
-				link = link.next;
-			}
+			detachAllDepLinks(this);
 		}
 	}
 
@@ -523,6 +546,7 @@ class ComputedImpl<T> implements ReadonlySignal<T>, ReactiveSource, DepListOwner
 		this.depTail = null;
 		this.depCursor = this.depHead;
 		activeConsumer = this;
+		ensureKbpSignalTracker();
 		try {
 			const nextValue = this.#fn();
 			if (!this.#hasValue || !Object.is(this.#value, nextValue)) {
@@ -547,7 +571,7 @@ class EffectNode implements DepListOwner, ReactiveConsumer, Flushable {
 	depHead: DepLink | null = null;
 	depTail: DepLink | null = null;
 	depCursor: DepLink | null = null;
-	#cleanup: (() => void) | undefined;
+	#cleanups: Array<() => void> | null = null;
 	#state: NodeState = DIRTY;
 	#disposed: boolean = false;
 	depth = 1;
@@ -586,6 +610,15 @@ class EffectNode implements DepListOwner, ReactiveConsumer, Flushable {
 		return this.#disposed;
 	}
 
+	#addCleanup(fn: () => void): void {
+		if (this.#isDisposed()) {
+			untracked(fn);
+			return;
+		}
+		this.#cleanups ??= [];
+		this.#cleanups.push(fn);
+	}
+
 	run(): void {
 		if (this.#isDisposed()) {
 			return;
@@ -597,20 +630,20 @@ class EffectNode implements DepListOwner, ReactiveConsumer, Flushable {
 
 		this.#state = CLEAN;
 		const prevConsumer = activeConsumer;
+		const prevRegistrar = activeCleanupRegistrar;
 		this.depTail = null;
 		this.depCursor = this.depHead;
 		activeConsumer = this;
+		activeCleanupRegistrar = (fn) => this.#addCleanup(fn);
+		ensureKbpSignalTracker();
 		let cleanup: unknown;
 		try {
 			cleanup = this.#fn();
 		} finally {
 			activeConsumer = prevConsumer;
+			activeCleanupRegistrar = prevRegistrar;
 			if (this.#disposed) {
-				let link = this.depHead;
-				while (link !== null) {
-					link.source.removeSubscriber(this);
-					link = link.next;
-				}
+				detachAllDepLinks(this);
 				this.depHead = null;
 				this.depTail = null;
 				this.depCursor = null;
@@ -621,12 +654,7 @@ class EffectNode implements DepListOwner, ReactiveConsumer, Flushable {
 		}
 
 		if (typeof cleanup === 'function') {
-			const cleanupFn = cleanup as () => void;
-			if (this.#isDisposed()) {
-				untracked(cleanupFn);
-			} else {
-				this.#cleanup = cleanupFn;
-			}
+			this.#addCleanup(cleanup as () => void);
 		}
 	}
 
@@ -636,24 +664,168 @@ class EffectNode implements DepListOwner, ReactiveConsumer, Flushable {
 		}
 		this.#disposed = true;
 		removePendingEffect(this);
-		let link = this.depHead;
-		while (link !== null) {
-			link.source.removeSubscriber(this);
-			link = link.next;
-		}
+		detachAllDepLinks(this);
 		this.depHead = null;
 		this.#runCleanup();
 	}
 
 	#runCleanup(): void {
-		const cleanup = this.#cleanup;
-		if (cleanup === undefined) {
+		const cleanups = this.#cleanups;
+		if (cleanups === null || cleanups.length === 0) {
 			return;
 		}
-		this.#cleanup = undefined;
-		untracked(cleanup);
+		this.#cleanups = null;
+		let firstErr: unknown;
+		let hasErr = false;
+		for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+			const fn = cleanups[i];
+			if (fn !== undefined) {
+				try {
+					untracked(fn);
+				} catch (err: unknown) {
+					if (!hasErr) {
+						hasErr = true;
+						firstErr = err;
+					}
+				}
+			}
+		}
+		if (hasErr) {
+			throw firstErr;
+		}
 	}
 }
+
+interface KelvaSignalHost {
+	scopes?: Map<number, unknown>;
+	onSignalChange?: (sigId: number, listener: () => void) => () => void;
+	_ts?: (sigId: number, read: () => unknown, subscribe?: (listener: () => void) => () => void, owner?: object) => void;
+}
+
+class KbpReactiveSource implements ReactiveSource {
+	version = 0;
+	depth = 0;
+	readonly #sigId: number;
+	readonly #ownerMap: Map<number, KbpReactiveSource>;
+	#read: () => unknown;
+	#subscribe: ((listener: () => void) => () => void) | undefined;
+	#lastValue: unknown;
+	#initialized: boolean = false;
+	readonly #subscribers = new Set<ReactiveSubscriber>();
+	#unsub: (() => void) | null = null;
+
+	constructor(sigId: number, read: () => unknown, ownerMap: Map<number, KbpReactiveSource>, subscribe?: (listener: () => void) => () => void) {
+		this.#sigId = sigId;
+		this.#ownerMap = ownerMap;
+		this.#read = read;
+		this.#subscribe = subscribe;
+	}
+
+	bind(read: () => unknown, subscribe?: (listener: () => void) => () => void): void {
+		this.#read = read;
+		if (subscribe !== undefined) {
+			this.#subscribe = subscribe;
+		}
+		if (!this.#initialized) {
+			this.#lastValue = read();
+			this.#initialized = true;
+		}
+	}
+
+	refresh(): void {
+		const next = this.#read();
+		if (!this.#initialized) {
+			this.#lastValue = next;
+			this.#initialized = true;
+		} else if (!Object.is(this.#lastValue, next)) {
+			this.#lastValue = next;
+			this.version += 1;
+		}
+	}
+
+	addSubscriber(sub: ReactiveSubscriber): void {
+		const wasEmpty = this.#subscribers.size === 0;
+		this.#subscribers.add(sub);
+		if (wasEmpty) {
+			if (!this.#ownerMap.has(this.#sigId)) {
+				this.#ownerMap.set(this.#sigId, this);
+			}
+			this.refresh();
+			const onChange = (): void => {
+				const next = this.#read();
+				if (!this.#initialized || !Object.is(this.#lastValue, next)) {
+					this.#lastValue = next;
+					this.#initialized = true;
+					this.version += 1;
+					notifySubscribersDirty(this.#subscribers);
+				}
+			};
+			if (this.#subscribe !== undefined) {
+				this.#unsub = this.#subscribe(onChange);
+			} else {
+				const host = (globalThis as { __KELVA__?: KelvaSignalHost }).__KELVA__;
+				if (host !== undefined && typeof host.onSignalChange === 'function') {
+					this.#unsub = host.onSignalChange(this.#sigId, onChange);
+				}
+			}
+		}
+	}
+
+	removeSubscriber(sub: ReactiveSubscriber): void {
+		if (!this.#subscribers.delete(sub)) {
+			return;
+		}
+		if (this.#subscribers.size === 0) {
+			if (this.#unsub !== null) {
+				this.#unsub();
+				this.#unsub = null;
+			}
+			this.#initialized = false;
+			this.#lastValue = undefined;
+			if (this.#ownerMap.get(this.#sigId) === this) {
+				this.#ownerMap.delete(this.#sigId);
+			}
+		}
+	}
+}
+
+const kbpSourcesByOwner = new WeakMap<object, Map<number, KbpReactiveSource>>();
+const fallbackKbpSources = new Map<number, KbpReactiveSource>();
+
+function trackKbpSignal(sigId: number, read: () => unknown, subscribe?: (listener: () => void) => () => void, owner?: object): void {
+	if (activeConsumer === null) {
+		return;
+	}
+	const scopeOwner = owner ?? (globalThis as { __KELVA__?: KelvaSignalHost }).__KELVA__;
+	let map: Map<number, KbpReactiveSource>;
+	if (scopeOwner !== undefined) {
+		let existing = kbpSourcesByOwner.get(scopeOwner);
+		if (existing === undefined) {
+			existing = new Map<number, KbpReactiveSource>();
+			kbpSourcesByOwner.set(scopeOwner, existing);
+		}
+		map = existing;
+	} else {
+		map = fallbackKbpSources;
+	}
+	let source = map.get(sigId);
+	if (source === undefined) {
+		source = new KbpReactiveSource(sigId, read, map, subscribe);
+	}
+	source.bind(read, subscribe);
+	activeConsumer.track(source);
+}
+
+function ensureKbpSignalTracker(): void {
+	const g = globalThis as { __KELVA__?: KelvaSignalHost };
+	if (g.__KELVA__ !== undefined) {
+		g.__KELVA__._ts ??= trackKbpSignal;
+	} else {
+		g.__KELVA__ = { scopes: new Map<number, unknown>(), _ts: trackKbpSignal };
+	}
+}
+
+ensureKbpSignalTracker();
 
 export function signal(initialValue: boolean): Signal<boolean>;
 export function signal<T>(initialValue: T): Signal<T>;
@@ -671,7 +843,12 @@ export function computed<T>(fn: () => T): ReadonlySignal<T> {
 
 export function createEffect(fn: EffectFn): () => void {
 	const effect = new EffectNode(fn);
-	effect.run();
+	try {
+		effect.run();
+	} catch (err: unknown) {
+		effect.dispose();
+		throw err;
+	}
 	return () => effect.dispose();
 }
 

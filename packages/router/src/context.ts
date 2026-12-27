@@ -1,8 +1,6 @@
-import type { Component, KelvaNode, ReadonlySignal } from '@kelva/core';
-import type { ComponentScope } from '@kelva/core/internal';
+import type { Component, KelvaContext, KelvaNode, ReadonlySignal } from '@kelva/core';
 
-import { computed } from '@kelva/core';
-import { getCurrentScope } from '@kelva/core/internal';
+import { computed, createContext, useContext } from '@kelva/core';
 
 import type { NavigateOptions, ResolvedDocumentHead, RouteMatch, RouterInstance, RouterLocation, SearchParamsUpdater } from './types';
 
@@ -19,35 +17,15 @@ export interface SlotContextValue {
 	readonly depth: number;
 }
 
-const routerContextMap = new WeakMap<ComponentScope, RouterContextValue>();
-const slotContextMap = new WeakMap<ComponentScope, SlotContextValue>();
+export const RouterContext: KelvaContext<RouterContextValue | null> = createContext<RouterContextValue | null>(null);
+export const SlotContext: KelvaContext<SlotContextValue | null> = createContext<SlotContextValue | null>(null);
 
-export function setRouterContext(scope: ComponentScope, value: RouterContextValue): void {
-	routerContextMap.set(scope, value);
+export function findRouterContext(): RouterContextValue | null {
+	return useContext(RouterContext);
 }
 
-export function setSlotContext(scope: ComponentScope, value: SlotContextValue): void {
-	slotContextMap.set(scope, value);
-}
-
-function findInScope<T>(map: WeakMap<ComponentScope, T>, startScope: ComponentScope | null): T | null {
-	let cursor = startScope;
-	while (cursor !== null) {
-		const ctx = map.get(cursor);
-		if (ctx !== undefined) {
-			return ctx;
-		}
-		cursor = cursor.parent;
-	}
-	return null;
-}
-
-export function findRouterContext(startScope: ComponentScope | null = getCurrentScope()): RouterContextValue | null {
-	return findInScope(routerContextMap, startScope);
-}
-
-export function findSlotContext(startScope: ComponentScope | null = getCurrentScope()): SlotContextValue | null {
-	return findInScope(slotContextMap, startScope);
+export function findSlotContext(): SlotContextValue | null {
+	return useContext(SlotContext);
 }
 
 export function useRouter(): RouterInstance {
@@ -76,8 +54,7 @@ export function useDocumentHead(): ReadonlySignal<ResolvedDocumentHead> {
 }
 
 export function useMatch<Params extends Record<string, string> = Record<string, string>>(): ReadonlySignal<RouteMatch<Params> | null> {
-	const scope = getCurrentScope();
-	const slotCtx = findSlotContext(scope);
+	const slotCtx = findSlotContext();
 	if (slotCtx !== null) {
 		return computed<RouteMatch<Params> | null>(() => (slotCtx.router.matches.value[slotCtx.depth] as RouteMatch<Params> | undefined) ?? null);
 	}
@@ -89,8 +66,7 @@ export function useMatch<Params extends Record<string, string> = Record<string, 
 }
 
 export function useLoaderData<T = unknown>(): ReadonlySignal<T> {
-	const scope = getCurrentScope();
-	const slotCtx = findSlotContext(scope);
+	const slotCtx = findSlotContext();
 	if (slotCtx !== null) {
 		return getRouterLoaderData(slotCtx.router, slotCtx.depth) as ReadonlySignal<T>;
 	}

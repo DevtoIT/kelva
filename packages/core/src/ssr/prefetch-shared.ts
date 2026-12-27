@@ -57,6 +57,11 @@ export function extractChunkId(sym: string): string | null {
 	return raw.replace(/^\/+/, '').replace(/\.js$/, '');
 }
 
+export function isContentHashedChunk(pathOrUrl: string): boolean {
+	const clean = pathOrUrl.split(/[?#]/, 1)[0] ?? pathOrUrl;
+	return /(?:^|\/)chunk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{6,}\.js$|\.(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{6,}\.js$/.test(clean);
+}
+
 export function resolveChunkUrl(symOrFile: string, chunkBase: string, buildHash?: number): string | null {
 	const trimmed = symOrFile.trim();
 	if (trimmed.length === 0) {
@@ -74,7 +79,7 @@ export function resolveChunkUrl(symOrFile: string, chunkBase: string, buildHash?
 		const rel = chunk.replace(/^\/+/, '');
 		url = `${chunkBase}${rel.endsWith('.js') ? rel : `${rel}.js`}`;
 	}
-	if (buildHash !== undefined && buildHash !== 0 && !url.includes('?')) {
+	if (buildHash !== undefined && buildHash !== 0 && !url.includes('?') && !isContentHashedChunk(url)) {
 		return `${url}?v=${buildHash}`;
 	}
 	return url;

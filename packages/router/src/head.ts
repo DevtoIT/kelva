@@ -301,7 +301,13 @@ export function applyStreamHead(headMeta: StreamHeadMeta | null, fallbackTitle: 
 		document.title = title;
 	}
 	const docHead = document.head;
-	if (headMeta === null || docHead === null) {
+	if (docHead === null) {
+		return;
+	}
+	if (headMeta === null) {
+		for (const stale of docHead.querySelectorAll(`[${STREAM_HEAD_ATTR}="1"]`)) {
+			stale.remove();
+		}
 		return;
 	}
 	if (typeof headMeta.lang === 'string' && headMeta.lang.length > 0 && document.documentElement !== null && document.documentElement.lang !== headMeta.lang) {

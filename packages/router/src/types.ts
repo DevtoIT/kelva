@@ -1,4 +1,4 @@
-import type { AnchorHTMLAttributes, Component, KelvaNode, ReadonlySignal } from '@kelva/core';
+import type { AnchorHTMLAttributes, Component, KelvaNode, MaybeSignal, ReadonlySignal } from '@kelva/core';
 
 type ExtractSegmentKey<Segment extends string> = Segment extends `:${infer Name}`
 	? Name extends ''
@@ -41,6 +41,7 @@ export interface RouterLocation {
 	readonly search: string;
 	readonly hash: string;
 	readonly href: string;
+	readonly state?: unknown;
 }
 
 export interface DocumentMeta {
@@ -107,10 +108,27 @@ export interface RouteLoaderContext<Params extends Record<string, string> = Reco
 
 export type RouteLoader<Data = unknown, Params extends Record<string, string> = Record<string, string>> = (context: RouteLoaderContext<Params>) => Promise<Data> | Data;
 
+export type RouteCacheScope = 'public' | 'private' | 'no-store';
+
+export interface RouteCacheOptions {
+	readonly maxAge?: number;
+	readonly sMaxAge?: number;
+	readonly staleWhileRevalidate?: number;
+	readonly clientTtl?: number;
+	readonly scope?: RouteCacheScope;
+}
+
 export type RouteComponent<Params extends Record<string, string> = Record<string, string>> = Component<Record<string, never>> | Component<RouteComponentProps<Params>>;
 
 export type LazyRouteModule<Params extends Record<string, string> = Record<string, string>> =
-	RouteComponent<Params> | { readonly default: RouteComponent<Params>; readonly head?: DocumentHead; readonly loader?: RouteLoader<unknown, Params>; readonly staleTime?: number };
+	| RouteComponent<Params>
+	| {
+			readonly default: RouteComponent<Params>;
+			readonly head?: DocumentHead;
+			readonly loader?: RouteLoader<unknown, Params>;
+			readonly staleTime?: number;
+			readonly cache?: RouteCacheOptions;
+	  };
 
 export type LazyRouteLoader<Params extends Record<string, string> = Record<string, string>> = () => Promise<LazyRouteModule<Params>>;
 
@@ -120,10 +138,17 @@ export interface AnyRouteDefinition {
 	readonly component?: (props: never) => KelvaNode;
 	readonly load?: () => Promise<
 		| ((props: never) => KelvaNode)
-		| { readonly default: (props: never) => KelvaNode; readonly head?: DocumentHead; readonly loader?: RouteLoader<unknown, Record<string, string>>; readonly staleTime?: number }
+		| {
+				readonly default: (props: never) => KelvaNode;
+				readonly head?: DocumentHead;
+				readonly loader?: RouteLoader<unknown, Record<string, string>>;
+				readonly staleTime?: number;
+				readonly cache?: RouteCacheOptions;
+		  }
 	>;
 	readonly loader?: RouteLoader<unknown, Record<string, string>>;
 	readonly staleTime?: number;
+	readonly cache?: RouteCacheOptions;
 	readonly head?: DocumentHead;
 	readonly chunks?: readonly string[];
 	readonly meta?: Readonly<Record<string, unknown>>;
@@ -144,6 +169,7 @@ export interface RouteDefinition<
 	readonly load?: LazyRouteLoader<Params>;
 	readonly loader?: RouteLoader<Data, Params>;
 	readonly staleTime?: number;
+	readonly cache?: RouteCacheOptions;
 	readonly head?: DocumentHead;
 	readonly chunks?: readonly string[];
 	readonly meta?: Readonly<Record<string, unknown>>;
@@ -233,15 +259,15 @@ export interface SlotProps {
 }
 
 export interface LinkProps<Path extends string = string> extends Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'> {
-	readonly to?: Path;
-	readonly href?: string;
-	readonly params?: PathParamValues<Path>;
-	readonly search?: SearchParamsInput;
-	readonly hash?: string;
+	readonly to?: MaybeSignal<Path>;
+	readonly href?: MaybeSignal<string>;
+	readonly params?: MaybeSignal<PathParamValues<Path>>;
+	readonly search?: MaybeSignal<SearchParamsInput | undefined>;
+	readonly hash?: MaybeSignal<string | undefined>;
 	readonly replace?: boolean;
 	readonly state?: unknown;
-	readonly activeClass?: string;
-	readonly exact?: boolean;
+	readonly activeClass?: MaybeSignal<string | undefined>;
+	readonly exact?: MaybeSignal<boolean | undefined>;
 	readonly prefetch?: PrefetchStrategy;
 	readonly router?: RouterInstance;
 }

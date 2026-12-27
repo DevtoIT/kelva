@@ -1,5 +1,9 @@
-import { createEffect, untracked } from './signal';
+import type { Component, KelvaNode } from './types';
+
+import { createEffect, onCleanup, runWithCleanupRegistrar, untracked } from './signal';
 import { scheduleIdle } from './ssr/runtime';
+
+export { onCleanup };
 
 export interface KelvaGlobal {
 	scopes: Map<number, unknown>;
@@ -52,9 +56,21 @@ export interface ComponentScope {
 	readonly mountHooks: MountCallback[];
 	readonly effectHooks: EffectCallback[];
 	readonly cleanups: Array<() => void>;
+	contexts: Map<symbol, unknown> | null;
 	rootEl: Element | null;
 	mounted: boolean;
 	disposed: boolean;
+}
+
+export interface KelvaContextProviderProps<T> {
+	readonly value: T;
+	readonly children?: KelvaNode;
+}
+
+export interface KelvaContext<T> {
+	readonly id: symbol;
+	readonly defaultValue: T;
+	readonly Provider: Component<KelvaContextProviderProps<T>>;
 }
 
 let nextCsrScopeId = -1;
@@ -70,6 +86,7 @@ export function createScope(parent: ComponentScope | null, registerInRegistry: b
 		mountHooks: [],
 		effectHooks: [],
 		cleanups: [],
+		contexts: null,
 		rootEl: null,
 		mounted: false,
 		disposed: false,
@@ -87,7 +104,7 @@ export function getCurrentScope(): ComponentScope | null {
 	return activeScope;
 }
 
-export function runWithScope<T>(scope: ComponentScope, fn: () => T): T {
+export function runWithScopeOnly<T>(scope: ComponentScope, fn: () => T): T {
 	const prev = activeScope;
 	activeScope = scope;
 	try {
@@ -95,6 +112,42 @@ export function runWithScope<T>(scope: ComponentScope, fn: () => T): T {
 	} finally {
 		activeScope = prev;
 	}
+}
+
+export function runWithScope<T>(scope: ComponentScope, fn: () => T): T {
+	const prev = activeScope;
+	activeScope = scope;
+	try {
+		return runWithCleanupRegistrar((cleanup) => addScopeCleanup(scope, cleanup), fn);
+	} finally {
+		activeScope = prev;
+	}
+}
+
+export function createContext<T>(defaultValue: T): KelvaContext<T>;
+export function createContext<T = unknown>(defaultValue?: T): KelvaContext<T>;
+export function createContext<T>(defaultValue?: T): KelvaContext<T> {
+	const id = Symbol('kelva.context');
+	const Provider: Component<KelvaContextProviderProps<T>> = (props) => {
+		const scope = activeScope;
+		if (scope !== null) {
+			scope.contexts ??= new Map<symbol, unknown>();
+			scope.contexts.set(id, props.value);
+		}
+		return props.children ?? null;
+	};
+	return { id, defaultValue: defaultValue as T, Provider };
+}
+
+export function useContext<T>(context: KelvaContext<T>): T {
+	let cursor = activeScope;
+	while (cursor !== null) {
+		if (cursor.contexts?.has(context.id)) {
+			return cursor.contexts.get(context.id) as T;
+		}
+		cursor = cursor.parent;
+	}
+	return context.defaultValue;
 }
 
 export function addScopeCleanup(scope: ComponentScope, cleanup: () => void): void {
@@ -133,7 +186,7 @@ export function activateScope(scope: ComponentScope, fallbackRootEl: Element): v
 		if (isScopeDisposed(scope)) {
 			return;
 		}
-		const stop = createEffect(() => runWithScope(scope, () => hook()));
+		const stop = createEffect(() => runWithScopeOnly(scope, () => hook()));
 		addScopeCleanup(scope, stop);
 	}
 }
@@ -294,7 +347,7 @@ export function effectClient(fn: EffectCallback): void {
 	}
 	if (activeScope.mounted) {
 		const scope = activeScope;
-		const stop = createEffect(() => runWithScope(scope, () => fn()));
+		const stop = createEffect(() => runWithScopeOnly(scope, () => fn()));
 		addScopeCleanup(scope, stop);
 		return;
 	}

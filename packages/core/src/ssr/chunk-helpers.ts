@@ -1,4 +1,5 @@
 import type { KbpComponentScopeView, KbpFrameView, KbpScopeView, KelvaRuntime } from '../loader';
+import type { ReadonlySignal } from '../signal';
 import type { ComputedTableEntry } from './runtime';
 
 import { decodeB85 } from './b85';
@@ -7,14 +8,18 @@ import { getKelvaRuntime, iterComputedEntries, parseKbpFrameView } from './runti
 
 export { ensureMountScope, resolveMountLocal, resolveRef };
 
-export interface SignalProxy<T = unknown> {
+const SIGNAL_KEY = Symbol.for('kelva.signal');
+
+export interface SignalProxy<T = unknown> extends ReadonlySignal<T> {
 	value: T;
 	peek(): T;
+	subscribe(listener: (value: T) => void): () => void;
 }
 
-export interface ReadonlySignalProxy<T = unknown> {
+export interface ReadonlySignalProxy<T = unknown> extends ReadonlySignal<T> {
 	readonly value: T;
 	peek(): T;
+	subscribe(listener: (value: T) => void): () => void;
 }
 
 export type SignalReader = <T = unknown>(sigId: number) => T;
@@ -140,7 +145,10 @@ export function ensureKbpRuntime(runtime?: KelvaRuntime): KelvaRuntime | undefin
 			}
 			return utf8.decode(frame.bytes.subarray(start, start + meta));
 		}
-		return rt._e?.(frame, offset);
+		if (rt._e === undefined) {
+			throw new Error(`Kelva KBP extended slot decoder is not installed for tag 0x${tag.toString(16)}; call installKbpDecoder() before reading complex KBP slots`);
+		}
+		return rt._e(frame, offset);
 	};
 
 	const elOf = (frameId: number, nodeId: number): Element | null => {
@@ -451,36 +459,26 @@ export function ensureKbpRuntime(runtime?: KelvaRuntime): KelvaRuntime | undefin
 		};
 	};
 	rt._evict = (minFrameId: number): void => {
-		for (const fid of Array.from(textRuns.keys())) {
-			if (fid >= minFrameId) {
-				textRuns.delete(fid);
+		const evictFrameMap = (m: Map<number, unknown>): void => {
+			for (const fid of Array.from(m.keys())) {
+				if (fid >= minFrameId) {
+					m.delete(fid);
+				}
 			}
-		}
-		for (const fid of Array.from(elCache.keys())) {
-			if (fid >= minFrameId) {
-				elCache.delete(fid);
+		};
+		const evictSigKeys = (c: { keys(): Iterable<number>; delete(k: number): boolean }): void => {
+			for (const sigId of Array.from(c.keys())) {
+				if (sigId >>> 16 >= minFrameId) {
+					c.delete(sigId);
+				}
 			}
-		}
-		for (const fid of Array.from(depToComputed.keys())) {
-			if (fid >= minFrameId) {
-				depToComputed.delete(fid);
-			}
-		}
-		for (const sigId of Array.from(dirtyTargets)) {
-			if (sigId >>> 16 >= minFrameId) {
-				dirtyTargets.delete(sigId);
-			}
-		}
-		for (const sigId of Array.from(pendingChanged)) {
-			if (sigId >>> 16 >= minFrameId) {
-				pendingChanged.delete(sigId);
-			}
-		}
-		for (const sigId of Array.from(watchers.keys())) {
-			if (sigId >>> 16 >= minFrameId) {
-				watchers.delete(sigId);
-			}
-		}
+		};
+		evictFrameMap(textRuns);
+		evictFrameMap(elCache);
+		evictFrameMap(depToComputed);
+		evictSigKeys(dirtyTargets);
+		evictSigKeys(pendingChanged);
+		evictSigKeys(watchers);
 	};
 
 	for (const frame of rt.frames.values()) {
@@ -504,31 +502,59 @@ export function resolveComponentScope(readScope: ((scopeId: number) => KbpScopeV
 	return scope !== null && scope.kind === 'component' ? scope : null;
 }
 
+function notifyKbpSignalRead(sigId: number, read: () => unknown, subscribe: (listener: () => void) => () => void, owner?: object): void {
+	(globalThis as { __KELVA__?: { _ts?: (id: number, r: () => unknown, sub?: (listener: () => void) => () => void, owner?: object) => void } }).__KELVA__?._ts?.(
+		sigId,
+		read,
+		subscribe,
+		owner,
+	);
+}
+
+function makeSignalSub(sigId: number, rt: KelvaRuntime | undefined, io?: SignalIO): (listener: () => void) => () => void {
+	return (listener: () => void): (() => void) => {
+		const ioSub = (io as (SignalIO & { onSignalChange?: (id: number, fn: () => void) => () => void }) | undefined)?.onSignalChange;
+		if (typeof ioSub === 'function') {
+			return ioSub.call(io, sigId, listener);
+		}
+		const activeRt = rt ?? ensureKbpRuntime();
+		return typeof activeRt?.onSignalChange === 'function' ? activeRt.onSignalChange(sigId, listener) : () => {};
+	};
+}
+
 export function createSignalProxy<T = unknown>(io: SignalIO, sigId: number): SignalProxy<T> {
-	ensureKbpRuntime();
+	const read = (): T => io.readSignal<T>(sigId);
+	const rawSub = makeSignalSub(sigId, ensureKbpRuntime(), io);
 	return {
+		[SIGNAL_KEY]: true,
 		get value(): T {
-			return io.readSignal<T>(sigId);
+			notifyKbpSignalRead(sigId, read, rawSub, io);
+			return read();
 		},
 		set value(next: T) {
 			io.writeSignal(sigId, next);
 		},
-		peek(): T {
-			return io.readSignal<T>(sigId);
+		peek: read,
+		subscribe(listener: (value: T) => void): () => void {
+			return rawSub(() => listener(read()));
 		},
-	};
+	} as unknown as SignalProxy<T>;
 }
 
 export function createReadonlySignal<T = unknown>(readSignal: SignalReader, sigId: number): ReadonlySignalProxy<T> {
-	ensureKbpRuntime();
+	const read = (): T => readSignal<T>(sigId);
+	const rawSub = makeSignalSub(sigId, ensureKbpRuntime());
 	return {
+		[SIGNAL_KEY]: true,
 		get value(): T {
-			return readSignal<T>(sigId);
+			notifyKbpSignalRead(sigId, read, rawSub, readSignal);
+			return read();
 		},
-		peek(): T {
-			return readSignal<T>(sigId);
+		peek: read,
+		subscribe(listener: (value: T) => void): () => void {
+			return rawSub(() => listener(read()));
 		},
-	};
+	} as unknown as ReadonlySignalProxy<T>;
 }
 
 export function createStoreProxy<T extends Record<string, SignalProxy | undefined>>(fields: T): Record<string, unknown> {
@@ -553,15 +579,19 @@ export function createEffectHook(runtime: KelvaRuntime | undefined, depSigIds: r
 	let cleanup: (() => void) | undefined;
 	let disposed = false;
 
-	const invoke = (): void => {
-		if (disposed) {
-			return;
-		}
+	const runCleanup = (): void => {
 		if (typeof cleanup === 'function') {
 			const prev = cleanup;
 			cleanup = undefined;
 			prev();
 		}
+	};
+
+	const invoke = (): void => {
+		if (disposed) {
+			return;
+		}
+		runCleanup();
 		const next = run();
 		if (typeof next === 'function') {
 			const fn = next as () => void;
@@ -591,10 +621,6 @@ export function createEffectHook(runtime: KelvaRuntime | undefined, depSigIds: r
 			unsub();
 		}
 		unsubs.length = 0;
-		if (typeof cleanup === 'function') {
-			const prev = cleanup;
-			cleanup = undefined;
-			prev();
-		}
+		runCleanup();
 	};
 }

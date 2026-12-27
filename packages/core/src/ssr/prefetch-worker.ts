@@ -13,6 +13,7 @@ const workerScope = globalThis as unknown as WorkerScopeLike;
 
 let chunkBase = '/_kv/';
 let activeBuildHash: number | undefined;
+let hasExplicitBuildHash = false;
 let manifestUrl = '/_kv/asset-manifest.json';
 let manifest: PrefetchManifest | null = null;
 let manifestPromise: Promise<void> | null = null;
@@ -109,7 +110,7 @@ function scheduleFlush(): void {
 function applyManifest(parsed: PrefetchManifest): void {
 	manifest = parsed;
 	dynamicRoutes = compileDynamicRoutes(parsed.routes);
-	if (typeof parsed.buildHash === 'number') {
+	if (!hasExplicitBuildHash && typeof parsed.buildHash === 'number' && parsed.buildHash !== 0) {
 		activeBuildHash = parsed.buildHash;
 	}
 	const pendingSyms = deferredSymbols.splice(0);
@@ -149,13 +150,15 @@ workerScope.addEventListener('message', (event: MessageEvent<WorkerInMessage>) =
 	if (msg.type === 'init') {
 		chunkBase = normalizeChunkBase(msg.chunkBase);
 		manifestUrl = msg.manifestUrl ?? `${chunkBase}asset-manifest.json`;
-		if (msg.buildHash !== undefined && msg.buildHash !== 0) {
-			if (activeBuildHash !== undefined && activeBuildHash !== msg.buildHash) {
+		if (msg.buildHash !== undefined) {
+			hasExplicitBuildHash = true;
+			const nextHash = msg.buildHash !== 0 ? msg.buildHash : undefined;
+			if (activeBuildHash !== undefined && activeBuildHash !== nextHash) {
 				emitted.clear();
 				manifest = null;
 				dynamicRoutes = [];
 			}
-			activeBuildHash = msg.buildHash;
+			activeBuildHash = nextHash;
 		}
 		if (msg.manifest !== undefined && msg.manifest !== null && typeof msg.manifest === 'object') {
 			applyManifest(msg.manifest);
@@ -168,12 +171,18 @@ workerScope.addEventListener('message', (event: MessageEvent<WorkerInMessage>) =
 		queues[2].clear();
 		queues[3].clear();
 		deferredRoutes.length = 0;
-		if (msg.buildHash !== undefined && msg.buildHash !== 0 && activeBuildHash !== undefined && activeBuildHash !== msg.buildHash) {
-			activeBuildHash = msg.buildHash;
-			emitted.clear();
-			manifest = null;
-			dynamicRoutes = [];
-			loadManifest(true);
+		if (msg.buildHash !== undefined) {
+			hasExplicitBuildHash = true;
+			const nextHash = msg.buildHash !== 0 ? msg.buildHash : undefined;
+			if (activeBuildHash !== undefined && nextHash !== undefined && activeBuildHash !== nextHash) {
+				activeBuildHash = nextHash;
+				emitted.clear();
+				manifest = null;
+				dynamicRoutes = [];
+				loadManifest(true);
+			} else {
+				activeBuildHash = nextHash;
+			}
 		}
 		return;
 	}

@@ -24,6 +24,8 @@ export type {
 	PathParamValues,
 	PrefetchStrategy,
 	ResolvedDocumentHead,
+	RouteCacheOptions,
+	RouteCacheScope,
 	RouteComponent,
 	RouteComponentProps,
 	RouteDefinition,

@@ -1,3 +1,5 @@
+import type { KelvaStreamChunk } from './ssr/stream';
+
 export interface KbpFrameView {
 	readonly buf: ArrayBuffer;
 	readonly dv: DataView;
@@ -36,6 +38,7 @@ export type KbpScopeView = KbpComponentScopeView | KbpLexicalScopeView;
 
 export interface HandlerContext {
 	readonly el: Element;
+	readonly currentTarget: Element;
 	readonly scopeId: number;
 	readonly mountNodeId: number;
 	readonly runtime: KelvaRuntime;
@@ -91,11 +94,13 @@ export interface KelvaRuntime {
 	/** @internal */
 	_tt?: (html: string) => string;
 	/** @internal */
+	_tj?: (script: string) => string;
+	/** @internal */
 	_tu?: (url: string) => string;
 	/** @internal */
 	_tr?: Record<number, () => void>;
 	/** @internal */
-	_d?: Record<number, [Promise<void>, () => void]>;
+	_d?: Record<number, [Promise<void>, () => void, number?]>;
 	/** @internal */
 	_y?: Record<string, unknown>;
 	/** @internal */
@@ -104,6 +109,16 @@ export interface KelvaRuntime {
 	_b?: StructuralBlockHandler;
 	/** @internal */
 	_w?: (id: number) => void;
+	/** @internal */
+	_ts?: (sigId: number, read: () => unknown, subscribe?: (listener: () => void) => () => void, owner?: object) => void;
+	/** @internal */
+	_nav?: (url: string) => void | Promise<void>;
+	/** @internal */
+	_refreshNav?: () => void | Promise<void>;
+	/** @internal */
+	_applyRevalidatedStream?: (headers: Headers) => { onChunk(chunk: KelvaStreamChunk): void | Promise<void>; finish(): Promise<void> } | null;
+	/** @internal */
+	_invalidateStreamCache?: () => void;
 }
 
 interface KelvaEl extends Element {
@@ -131,7 +146,7 @@ if (ex?.pushFrame) {
 	const cow = new Map<number, unknown>();
 	const syms: Record<string, unknown> = {};
 	const chunks: Record<string, Promise<Record<string, unknown>> | undefined> = {};
-	const mDef: Record<number, [Promise<void>, () => void]> = {};
+	const mDef: Record<number, [Promise<void>, () => void, number?]> = {};
 	const mTrig: Record<number, () => void> = {};
 	const evs: Record<string, number> = {};
 	let loadNav: (() => void) | undefined;
@@ -144,17 +159,17 @@ if (ex?.pushFrame) {
 				r = x;
 			}),
 			r,
-		]) as [Promise<void>, () => void];
+		]) as [Promise<void>, () => void, number?];
 	};
 
 	const mkCtx = (el: Element, scopeId: number, mountNodeId: number): HandlerContext =>
-		({ __proto__: rt, el, scopeId, mountNodeId, scope: scopes.get(mountNodeId) }) as unknown as HandlerContext;
+		({ __proto__: rt, el, currentTarget: el, scopeId, mountNodeId, scope: scopes.get(mountNodeId) }) as unknown as HandlerContext;
 
 	const res = async (k: string): Promise<unknown> => {
 		if (!(k in syms)) {
 			const [c, e] = k.split('#') as [string, string | undefined];
 			if (!c || /[^\w/-]|^\//.test(c)) throw Error();
-			const u = `${rt.chunkBase}${c}.js${rt.buildHash ? `?v=${rt.buildHash}` : ''}`;
+			const u = `${rt.chunkBase}${c}.js${rt.buildHash && !/(?:(?:^|\/)chunk-|\.)(?=[\w-]*\d)[\w-]{6,}$/.test(c) ? `?v=${rt.buildHash}` : ''}`;
 			try {
 				// biome-ignore lint/suspicious/noAssignInExpressions: loader size budget
 				syms[k] = (await (chunks[u] ||= import(/* @vite-ignore */ u) as Promise<Record<string, unknown>>))[e || 'default'];
@@ -181,6 +196,7 @@ if (ex?.pushFrame) {
 		if (e._s === 2 || !e.isConnected) return;
 		e._s = 2;
 		delete mTrig[mId];
+		const d = gm(mId);
 		void (async () => {
 			try {
 				const fns = await Promise.all(symStr.split(',').map(res));
@@ -199,7 +215,8 @@ if (ex?.pushFrame) {
 			} catch (x) {
 				console.error(x);
 			}
-			gm(mId)[1]();
+			d[2] = 1;
+			d[1]();
 		})();
 	};
 
@@ -220,18 +237,24 @@ if (ex?.pushFrame) {
 		return null;
 	};
 
-	const tp = (
-		g as unknown as {
-			trustedTypes?: {
-				createPolicy(
-					name: string,
-					rules: { createHTML(s: string): string; createScriptURL(s: string): string },
-				): { createHTML(s: string): string; createScriptURL(s: string): string };
-			};
-		}
-	).trustedTypes?.createPolicy('kelva', { createHTML: (s) => s, createScriptURL: (s) => s });
-	const tt = (s: string): string => (tp ? tp.createHTML(s) : s);
-	const tu = (s: string): string => (tp ? tp.createScriptURL(s) : s);
+	let tp: { createHTML(s: string): string; createScript(s: string): string; createScriptURL(s: string): string } | undefined;
+	if (!ex?._tt || !ex._tj || !ex._tu) {
+		try {
+			tp = (
+				g as unknown as {
+					trustedTypes?: {
+						createPolicy(
+							name: string,
+							rules: { createHTML(s: string): string; createScript(s: string): string; createScriptURL(s: string): string },
+						): { createHTML(s: string): string; createScript(s: string): string; createScriptURL(s: string): string };
+					};
+				}
+			).trustedTypes?.createPolicy('kelva', { createHTML: (s) => s, createScript: (s) => s, createScriptURL: (s) => s });
+		} catch {}
+	}
+	const tt = ex?._tt || ((s: string): string => (tp ? tp.createHTML(s) : s));
+	const tj = ex?._tj || ((s: string): string => (tp ? tp.createScript(s) : s));
+	const tu = ex?._tu || ((s: string): string => (tp ? tp.createScriptURL(s) : s));
 
 	const sw = (id: number, c: HTMLTemplateElement | DocumentFragment | string): Element | null => {
 		const s = D.querySelector(`[data-kv-slot="${+id}"]`);
@@ -315,20 +338,44 @@ if (ex?.pushFrame) {
 		if (rt._pt?.length || rt._pi?.length) loadNav?.();
 	};
 
+	const setQ = (el: KelvaEl, p: Promise<unknown>): void => {
+		const w: Promise<unknown> = p.catch(console.error).finally(() => {
+			if (el._q === w) el._q = undefined;
+		});
+		el._q = w;
+	};
+
 	const onEv = (ev: Event): void => {
-		for (let el = ev.target as KelvaEl | null; el; el = (ev.bubbles && el.parentElement) as KelvaEl | null) {
+		for (let el = ev.target as KelvaEl | null; el && !ev.cancelBubble; el = (ev.bubbles && el.parentElement) as KelvaEl | null) {
 			const raw = ga(el, ev.type);
 			if (raw) {
-				const [sym, s, m] = raw.split('|') as [string, string | undefined, string | undefined];
+				const [sym, s, m, fl] = raw.split('|') as [string, string | undefined, string | undefined, string | undefined];
+				const f = +(fl || 0);
+				if (f & 4 && ev.target !== el) continue;
+				if (f & 1) ev.preventDefault();
 				const mid = m ? +m : -1;
-				if (mid >= 0) mTrig[mid]?.();
-				const sp = res(sym);
-				const q = el._q;
-				el._q = (async () => {
-					await q;
-					if (mid >= 0) await gm(mid)[0];
-					((await sp) as ((e: Event, c: HandlerContext) => unknown) | undefined)?.(ev, mkCtx(el, +(s || -1), mid));
-				})().catch(console.error);
+				const sid = +(s || -1);
+				if (sym in syms && !el._q && (mid < 0 || (!(mid in mTrig) && Boolean(mDef[mid]?.[2])))) {
+					try {
+						const r = (syms[sym] as ((e: Event, c: HandlerContext) => unknown) | undefined)?.(ev, mkCtx(el, sid, mid));
+						if ((r as { then?: unknown } | null | undefined)?.then) setQ(el, Promise.resolve(r));
+					} catch (x) {
+						console.error(x);
+					}
+				} else {
+					if (mid >= 0) mTrig[mid]?.();
+					const sp = res(sym);
+					const q = el._q;
+					setQ(
+						el,
+						(async () => {
+							await q;
+							if (mid >= 0) await gm(mid)[0];
+							return ((await sp) as ((e: Event, c: HandlerContext) => unknown) | undefined)?.(ev, mkCtx(el, sid, mid));
+						})(),
+					);
+				}
+				if (f & 2) break;
 			}
 		}
 	};
@@ -345,6 +392,7 @@ if (ex?.pushFrame) {
 		_tr: mTrig,
 		_y: syms,
 		_tt: tt,
+		_tj: tj,
 		_tu: tu,
 		registerEvents: regEv,
 		resolveSymbol: res,

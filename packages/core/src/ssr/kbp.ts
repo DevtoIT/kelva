@@ -1,4 +1,5 @@
 import type { KbpFrameView, KelvaRuntime } from '../loader';
+import type { ReadonlySignal } from '../signal';
 import type { DecodedServerHandle, KbpFrameHeader } from './runtime';
 
 import { getKelvaRuntime, isServerHandle, KBP_HEADER_LEN, KBP_MAGIC, KBP_WIRE_VERSION, parseKbpFrameView, readKbpHeader, SERVER_HANDLE_SYMBOL, validateKbpHeader } from './runtime';
@@ -6,13 +7,15 @@ import { getKelvaRuntime, isServerHandle, KBP_HEADER_LEN, KBP_MAGIC, KBP_WIRE_VE
 export type { DecodedServerHandle, KbpFrameHeader };
 export { getKelvaRuntime, isServerHandle, KBP_HEADER_LEN, KBP_MAGIC, KBP_WIRE_VERSION, readKbpHeader, SERVER_HANDLE_SYMBOL, validateKbpHeader };
 
+const SIGNAL_KEY = Symbol.for('kelva.signal');
 export const SIGNAL_REF_SYMBOL = Symbol.for('kelva.signalRef');
 
-export interface KbpSignalRef<T = unknown> {
+export interface KbpSignalRef<T = unknown> extends ReadonlySignal<T> {
 	readonly [SIGNAL_REF_SYMBOL]: true;
 	readonly id: number;
 	value: T;
 	peek(): T;
+	subscribe(listener: (value: T) => void): () => void;
 }
 
 export type StructFieldType =
@@ -310,11 +313,9 @@ function manifestTypeToFieldType(ty: ManifestType): StructFieldType {
 	}
 	if (typeof ty === 'object') {
 		const rec = ty as Record<string, unknown>;
-		if (typeof rec.struct === 'number') {
-			return { kind: 'structRef', schemaId: rec.struct };
-		}
-		if (typeof rec.Struct === 'number') {
-			return { kind: 'structRef', schemaId: rec.Struct };
+		const directStructId = typeof rec.struct === 'number' ? rec.struct : typeof rec.Struct === 'number' ? rec.Struct : undefined;
+		if (directStructId !== undefined) {
+			return { kind: 'structRef', schemaId: directStructId };
 		}
 		if (rec.kind === 'struct' || rec.kind === 'structRef') {
 			const sid = typeof rec.schema_id === 'number' ? rec.schema_id : typeof rec.schemaId === 'number' ? rec.schemaId : undefined;
@@ -322,16 +323,9 @@ function manifestTypeToFieldType(ty: ManifestType): StructFieldType {
 				return { kind: 'structRef', schemaId: sid };
 			}
 		}
-		if (rec.kind === 'option' && rec.inner !== undefined) {
-			const inner = manifestTypeToFieldType(rec.inner as ManifestType);
-			return inner.kind === 'structRef' ? inner : { kind: 'slot' };
-		}
-		if (rec.option !== undefined) {
-			const inner = manifestTypeToFieldType(rec.option as ManifestType);
-			return inner.kind === 'structRef' ? inner : { kind: 'slot' };
-		}
-		if (rec.Option !== undefined) {
-			const inner = manifestTypeToFieldType(rec.Option as ManifestType);
+		const optInner = rec.kind === 'option' ? rec.inner : (rec.option ?? rec.Option);
+		if (optInner !== undefined) {
+			const inner = manifestTypeToFieldType(optInner as ManifestType);
 			return inner.kind === 'structRef' ? inner : { kind: 'slot' };
 		}
 		if (typeof rec.kind === 'string') {
@@ -410,10 +404,23 @@ function createSignalRef(signalId: number, fallbackFrame: KbpFrameView): KbpSign
 		}
 		return undefined;
 	};
+	const rawSub = (listener: () => void): (() => void) => {
+		let rt = getKelvaRuntime();
+		if (rt !== undefined && typeof rt.onSignalChange !== 'function') {
+			(globalThis as { __KELVA_KBP__?: (r?: KelvaRuntime) => KelvaRuntime | undefined }).__KELVA_KBP__?.(rt);
+			rt = getKelvaRuntime();
+		}
+		if (rt !== undefined && typeof rt.onSignalChange === 'function') {
+			return rt.onSignalChange(signalId, listener);
+		}
+		return () => {};
+	};
 	return {
+		[SIGNAL_KEY]: true,
 		[SIGNAL_REF_SYMBOL]: true,
 		id: signalId,
 		get value(): unknown {
+			(globalThis as { __KELVA__?: { _ts?: (id: number, r: () => unknown, sub?: (listener: () => void) => () => void) => void } }).__KELVA__?._ts?.(signalId, read, rawSub);
 			return read();
 		},
 		set value(next: unknown) {
@@ -423,7 +430,12 @@ function createSignalRef(signalId: number, fallbackFrame: KbpFrameView): KbpSign
 			}
 		},
 		peek: read,
-	};
+		subscribe(listener: (value: unknown) => void): () => void {
+			return rawSub(() => {
+				listener(read());
+			});
+		},
+	} as unknown as KbpSignalRef;
 }
 
 function decodeServerHandle(frame: KbpFrameView, subtype: number, handleIdx: number): DecodedServerHandle {
@@ -494,49 +506,32 @@ export function decodeKbpSlot(frame: KbpFrameView, slotOff: number, ctx?: Decode
 			const itemsOff = payload + 8;
 			const elemSize = meta > 0 ? meta : 1;
 			assertRange(frame, itemsOff, len * elemSize, 'array items');
-			if (meta === 8) {
-				if (subtype === 1) {
-					const arr: number[] = new Array<number>(len);
-					for (let i = 0; i < len; i += 1) {
-						arr[i] = dv.getFloat64(itemsOff + i * 8, true);
-					}
-					return arr;
-				}
-				if (subtype === 2) {
-					const arr: bigint[] = new Array<bigint>(len);
-					for (let i = 0; i < len; i += 1) {
-						arr[i] = dv.getBigInt64(itemsOff + i * 8, true);
-					}
-					return arr;
-				}
-				const arr: unknown[] = new Array<unknown>(len);
-				for (let i = 0; i < len; i += 1) {
-					arr[i] = decodeKbpSlot(frame, itemsOff + i * 8, childCtx);
-				}
-				return arr;
-			}
 			if (meta === 1) {
 				return frame.bytes.subarray(itemsOff, itemsOff + len);
 			}
-			if (meta === 2) {
-				const arr: number[] = new Array<number>(len);
+			const readArray = <T>(readItem: (i: number) => T): T[] => {
+				const arr: T[] = new Array<T>(len);
 				for (let i = 0; i < len; i += 1) {
-					arr[i] = subtype === 1 ? dv.getInt16(itemsOff + i * 2, true) : dv.getUint16(itemsOff + i * 2, true);
+					arr[i] = readItem(i);
 				}
 				return arr;
+			};
+			if (meta === 8) {
+				if (subtype === 1) {
+					return readArray((i) => dv.getFloat64(itemsOff + i * 8, true));
+				}
+				if (subtype === 2) {
+					return readArray((i) => dv.getBigInt64(itemsOff + i * 8, true));
+				}
+				return readArray((i) => decodeKbpSlot(frame, itemsOff + i * 8, childCtx));
+			}
+			if (meta === 2) {
+				return readArray((i) => (subtype === 1 ? dv.getInt16(itemsOff + i * 2, true) : dv.getUint16(itemsOff + i * 2, true)));
 			}
 			if (meta === 4) {
-				const arr: number[] = new Array<number>(len);
-				for (let i = 0; i < len; i += 1) {
-					arr[i] = subtype === 1 ? dv.getUint32(itemsOff + i * 4, true) : dv.getInt32(itemsOff + i * 4, true);
-				}
-				return arr;
+				return readArray((i) => (subtype === 1 ? dv.getUint32(itemsOff + i * 4, true) : dv.getInt32(itemsOff + i * 4, true)));
 			}
-			const slices: Uint8Array[] = new Array<Uint8Array>(len);
-			for (let i = 0; i < len; i += 1) {
-				slices[i] = frame.bytes.subarray(itemsOff + i * meta, itemsOff + (i + 1) * meta);
-			}
-			return slices;
+			return readArray((i) => frame.bytes.subarray(itemsOff + i * meta, itemsOff + (i + 1) * meta));
 		}
 		case 0x09: {
 			assertRange(frame, payload, 8, 'map header');

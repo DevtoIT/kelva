@@ -52,11 +52,26 @@ export function Fragment(props: { children?: KelvaNode }): KelvaNode {
 
 export interface AsyncBoundaryProps {
 	readonly fallback?: KelvaNode | (() => KelvaNode);
+	readonly errorFallback?: KelvaNode | ((error: unknown) => KelvaNode);
 	readonly name?: string;
 	readonly children?: KelvaNode;
 }
 
 export const AsyncBoundary: Component<AsyncBoundaryProps> = (props) => props.children ?? null;
+
+export interface ErrorBoundaryProps {
+	readonly fallback: KelvaNode | ((error: unknown, reset: () => void) => KelvaNode);
+	readonly children?: KelvaNode;
+}
+
+export const ErrorBoundary: Component<ErrorBoundaryProps> = (props) => props.children ?? null;
+
+export interface PortalProps {
+	readonly target: Element | string;
+	readonly children?: KelvaNode;
+}
+
+export const Portal: Component<PortalProps> = (props) => props.children ?? null;
 
 export interface LazyComponentState<Props extends object = Record<string, never>> {
 	status: 'idle' | 'pending' | 'resolved' | 'rejected';
@@ -118,6 +133,12 @@ export function isLazyComponent(value: unknown): value is LazyComponent<Record<s
 export type KelvaNode = KelvaElement | string | number | bigint | boolean | null | undefined | TrustedHtml | ReadonlySignal<KelvaNode> | (() => KelvaNode) | readonly KelvaNode[];
 
 export type Component<Props extends object = Record<string, never>> = (props: Props) => KelvaNode;
+
+export declare const asyncComponentBrand: unique symbol;
+
+export type AsyncComponent<LoadedProps extends object, InputProps extends object = Record<never, never>> = ((props: Readonly<LoadedProps & InputProps>) => KelvaNode) & {
+	readonly [asyncComponentBrand]?: readonly [InputProps];
+};
 
 export interface KelvaElement {
 	readonly $$typeof: typeof ELEMENT_TYPE;

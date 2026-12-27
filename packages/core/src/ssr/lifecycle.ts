@@ -2,6 +2,7 @@ import type { KbpFrameView, KelvaRuntime, SoftNavListener } from '../loader';
 import type { Component } from '../types';
 import type { MemoryCompactor } from './compactor';
 
+import { toTrustedHtml } from '../trusted-types';
 import { createMemoryCompactor } from './compactor';
 import { getKelvaRuntime, scheduleIdle } from './runtime';
 
@@ -249,7 +250,7 @@ function installLifecycleHooks(rt: KelvaRuntime): void {
 		}
 		rt.disposeMountsIn(slot, false);
 		if (typeof content === 'string') {
-			slot.innerHTML = rt._tt ? rt._tt(content) : content;
+			slot.innerHTML = rt._tt ? rt._tt(content) : toTrustedHtml(content);
 		} else if ('content' in content) {
 			rt.registerEvents(content.getAttribute('data-kv-ev'));
 			slot.replaceChildren(content.content);

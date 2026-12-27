@@ -1,16 +1,50 @@
 import type { ComponentScope } from './scope';
 import type { ReadonlySignal, Signal } from './signal';
-import type { AsyncBoundaryProps, Component, KelvaElement, KelvaNode, LazyComponent } from './types';
+import type { AsyncBoundaryProps, Component, ErrorBoundaryProps, KelvaElement, KelvaNode, LazyComponent, PortalProps } from './types';
 
-import { activateScope, addScopeCleanup, createScope, disposeScope, runWithScope } from './scope';
-import { computed, createEffect, isSignal, untracked } from './signal';
-import { AsyncBoundary, ELEMENT_TYPE, Fragment, isKelvaElement, isLazyComponent, isTrustedHtml, LAZY_COMPONENT_KEY } from './types';
+import { activateScope, addScopeCleanup, createScope, disposeScope, runWithScope, runWithScopeOnly } from './scope';
+import { computed, createEffect, isSignal, runWithCleanupRegistrar, untracked } from './signal';
+import { toTrustedHtml } from './trusted-types';
+import { AsyncBoundary, ELEMENT_TYPE, ErrorBoundary, Fragment, isKelvaElement, isLazyComponent, isTrustedHtml, LAZY_COMPONENT_KEY, Portal } from './types';
+
+export { toTrustedHtml };
+
+export const LAZY_EVENT_FLAGS = Symbol.for('kelva.lazyEventFlags');
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
 
 type FallbackSource = KelvaNode | (() => KelvaNode) | null;
+type ErrorBoundaryCatcher = { readonly kind: 'error-boundary'; readonly handle: (err: unknown) => void; readonly parent: ErrorCatcher };
+type ErrorCatcher =
+	ErrorBoundaryCatcher | { readonly kind: 'async-boundary'; readonly fallback: KelvaNode | ((error: unknown) => KelvaNode); readonly parent: ErrorCatcher } | null;
+
 let activeFallback: FallbackSource = null;
+let activeErrorCatcher: ErrorCatcher = null;
+
+function withBoundaryContext<T>(fallback: FallbackSource, catcher: ErrorCatcher, fn: () => T): T {
+	const prevFallback = activeFallback;
+	const prevCatcher = activeErrorCatcher;
+	activeFallback = fallback;
+	activeErrorCatcher = catcher;
+	try {
+		return fn();
+	} finally {
+		activeFallback = prevFallback;
+		activeErrorCatcher = prevCatcher;
+	}
+}
+
+function findErrorBoundaryCatcher(catcher: ErrorCatcher): ErrorBoundaryCatcher | null {
+	let cursor = catcher;
+	while (cursor !== null) {
+		if (cursor.kind === 'error-boundary') {
+			return cursor;
+		}
+		cursor = cursor.parent;
+	}
+	return null;
+}
 
 const HTML_ATTR_ALIASES: Record<string, string> = {
 	acceptCharset: 'accept-charset',
@@ -60,12 +94,42 @@ function primitiveToText(value: string | number | bigint | boolean | null | unde
 	return value === null || value === undefined || typeof value === 'boolean' ? '' : String(value);
 }
 
-function isEventProp(name: string): boolean {
+interface ParsedEventProp {
+	readonly eventName: string;
+	readonly flags: number;
+}
+
+function parseEventProp(name: string): ParsedEventProp | null {
 	if (name.length <= 3) {
-		return false;
+		return null;
 	}
 	const c2 = name.charCodeAt(2);
-	return name.charCodeAt(0) === 111 && name.charCodeAt(1) === 110 && c2 >= 65 && c2 <= 90 && name.charCodeAt(name.length - 1) === 36;
+	if (name.charCodeAt(0) !== 111 || name.charCodeAt(1) !== 110 || c2 < 65 || c2 > 90) {
+		return null;
+	}
+	const dollarIdx = name.indexOf('$', 3);
+	if (dollarIdx < 3) {
+		return null;
+	}
+	const eventName = name.slice(2, dollarIdx).toLowerCase();
+	if (dollarIdx === name.length - 1) {
+		return { eventName, flags: 0 };
+	}
+	let flags = 0;
+	const parts = name.slice(dollarIdx + 1).split('$');
+	for (let i = 0; i < parts.length; i += 1) {
+		const mod = parts[i];
+		if (mod === 'prevent') {
+			flags |= 1;
+		} else if (mod === 'stop') {
+			flags |= 2;
+		} else if (mod === 'self') {
+			flags |= 4;
+		} else {
+			return null;
+		}
+	}
+	return { eventName, flags };
 }
 
 function isStringBooleanAttr(attrName: string): boolean {
@@ -185,12 +249,29 @@ function bindProps(el: Element, props: Record<string, unknown>, scope: Component
 			continue;
 		}
 
-		if (isEventProp(name)) {
+		const parsedEvent = parseEventProp(name);
+		if (parsedEvent !== null) {
 			if (typeof value === 'function') {
-				const eventName = name.slice(2, -1).toLowerCase();
-				const listener = value as EventListener;
-				el.addEventListener(eventName, listener);
-				addScopeCleanup(scope, () => el.removeEventListener(eventName, listener));
+				const fnFlags = ((value as unknown as Record<symbol, unknown>)[LAZY_EVENT_FLAGS] as number | undefined) ?? 0;
+				const flags = parsedEvent.flags | fnFlags;
+				const rawHandler = value as EventListener;
+				const listener: EventListener =
+					flags === 0
+						? rawHandler
+						: (ev: Event) => {
+								if (flags & 4 && ev.target !== el) {
+									return;
+								}
+								if (flags & 1) {
+									ev.preventDefault();
+								}
+								if (flags & 2) {
+									ev.stopPropagation();
+								}
+								rawHandler(ev);
+							};
+				el.addEventListener(parsedEvent.eventName, listener);
+				addScopeCleanup(scope, () => el.removeEventListener(parsedEvent.eventName, listener));
 			}
 			continue;
 		}
@@ -250,27 +331,16 @@ function clearBetween(start: Node, end: Node): void {
 	}
 }
 
+function removeMarkerRange(start: Node, end: Node): void {
+	clearBetween(start, end);
+	start.parentNode?.removeChild(start);
+	end.parentNode?.removeChild(end);
+}
+
 function flushMountQueue(queue: ComponentScope[], fallbackRootEl: Element): void {
 	for (const scope of queue) {
 		activateScope(scope, fallbackRootEl);
 	}
-}
-
-let fallbackTrustedHtml: ((html: string) => string) | null = null;
-
-function toTrustedHtml(html: string): string {
-	const g = globalThis as unknown as {
-		__KELVA__?: { _tt?: (s: string) => string };
-		trustedTypes?: { createPolicy(name: string, rules: { createHTML(s: string): string }): { createHTML(s: string): string } };
-	};
-	if (g.__KELVA__?._tt) {
-		return g.__KELVA__._tt(html);
-	}
-	if (fallbackTrustedHtml === null) {
-		const policy = g.trustedTypes?.createPolicy('kelva', { createHTML: (s) => s });
-		fallbackTrustedHtml = policy ? (s) => policy.createHTML(s) : (s) => s;
-	}
-	return fallbackTrustedHtml(html);
 }
 
 function renderTrustedHtml(html: string, target: Node, ns: string | null): void {
@@ -300,13 +370,46 @@ interface KeyedSlotItem {
 	index: number;
 }
 
-function isKeyedElementArray(value: unknown): value is readonly KelvaElement[] {
+function normalizeKeyedElements(value: unknown): readonly KelvaElement[] | null {
 	if (!Array.isArray(value) || value.length === 0) {
+		return null;
+	}
+	let hasHoles = false;
+	let elemCount = 0;
+	for (let i = 0; i < value.length; i += 1) {
+		const item = value[i];
+		if (item === null || item === undefined || typeof item === 'boolean') {
+			hasHoles = true;
+			continue;
+		}
+		if (!isKelvaElement(item) || item.key === null || item.key === undefined) {
+			return null;
+		}
+		elemCount += 1;
+	}
+	if (elemCount === 0) {
+		return null;
+	}
+	if (!hasHoles) {
+		return value as readonly KelvaElement[];
+	}
+	const filtered: KelvaElement[] = [];
+	for (let i = 0; i < value.length; i += 1) {
+		const item = value[i];
+		if (isKelvaElement(item)) {
+			filtered.push(item);
+		}
+	}
+	return filtered;
+}
+
+function isEmptyPlaceholderArray(value: unknown): boolean {
+	if (!Array.isArray(value)) {
 		return false;
 	}
 	for (let i = 0; i < value.length; i += 1) {
 		const item = value[i];
-		if (!isKelvaElement(item) || item.key === null || item.key === undefined) {
+		if (item !== null && item !== undefined && typeof item !== 'boolean') {
 			return false;
 		}
 	}
@@ -386,6 +489,7 @@ function createReactiveSlot(
 	let branchScope: ComponentScope | null = null;
 	let keyedMap: Map<CsrKey | symbol, KeyedSlotItem> | null = null;
 	const slotFallback = activeFallback;
+	const slotErrorCatcher = activeErrorCatcher;
 
 	const disposeBranch = (): void => {
 		if (keyedMap !== null) {
@@ -400,19 +504,23 @@ function createReactiveSlot(
 		}
 	};
 
+	const renderKeyedItem = (el: KelvaElement, index: number, queue: ComponentScope[]): { readonly item: KeyedSlotItem; readonly frag: DocumentFragment } => {
+		const itemScope = createScope(scope, false);
+		const frag = document.createDocumentFragment();
+		renderInto(el, frag, enclosingEl, ns, itemScope, queue);
+		queue.push(itemScope);
+		return { item: { nodes: Array.from(frag.childNodes), scope: itemScope, element: el, index }, frag };
+	};
+
 	const renderKeyedInitial = (items: readonly KelvaElement[], container: Node, queue: ComponentScope[]): void => {
 		const map = new Map<CsrKey | symbol, KeyedSlotItem>();
 		for (let i = 0; i < items.length; i += 1) {
 			const el = items[i] as KelvaElement;
 			const rawKey = el.key as CsrKey;
 			const key: CsrKey | symbol = map.has(rawKey) ? Symbol(String(rawKey)) : rawKey;
-			const itemScope = createScope(scope, false);
-			const frag = document.createDocumentFragment();
-			renderInto(el, frag, enclosingEl, ns, itemScope, queue);
-			queue.push(itemScope);
-			const nodes = Array.from(frag.childNodes);
+			const { item, frag } = renderKeyedItem(el, i, queue);
 			container.appendChild(frag);
-			map.set(key, { nodes, scope: itemScope, element: el, index: i });
+			map.set(key, item);
 		}
 		keyedMap = map;
 	};
@@ -448,11 +556,7 @@ function createReactiveSlot(
 			const prev = prevMap.get(key);
 
 			if (prev === undefined) {
-				const itemScope = createScope(scope, false);
-				const frag = document.createDocumentFragment();
-				renderInto(el, frag, enclosingEl, ns, itemScope, updateQueue);
-				updateQueue.push(itemScope);
-				entries[i] = { nodes: Array.from(frag.childNodes), scope: itemScope, element: el, index: i };
+				entries[i] = renderKeyedItem(el, i, updateQueue).item;
 				oldIndices[i] = -1;
 				needsInsert[i] = 1;
 				continue;
@@ -466,11 +570,7 @@ function createReactiveSlot(
 				continue;
 			}
 
-			const itemScope = createScope(scope, false);
-			const frag = document.createDocumentFragment();
-			renderInto(el, frag, enclosingEl, ns, itemScope, updateQueue);
-			updateQueue.push(itemScope);
-			const nextNodes = Array.from(frag.childNodes);
+			const { item, frag } = renderKeyedItem(el, i, updateQueue);
 			const firstOld = prev.nodes[0];
 			if (firstOld !== undefined && firstOld.parentNode === parent) {
 				parent.insertBefore(frag, firstOld);
@@ -482,7 +582,7 @@ function createReactiveSlot(
 				oldNode.parentNode?.removeChild(oldNode);
 			}
 			oldIndices[i] = prev.index;
-			entries[i] = { nodes: nextNodes, scope: itemScope, element: el, index: i };
+			entries[i] = item;
 		}
 
 		const inLis = computeLis(oldIndices);
@@ -526,12 +626,17 @@ function createReactiveSlot(
 			if (isPrimitiveNode(initial)) {
 				fastTextNode = document.createTextNode(primitiveToText(initial));
 				target.appendChild(fastTextNode);
-			} else if (isKeyedElementArray(initial)) {
-				renderKeyedInitial(initial, target, mountQueue);
 			} else {
-				branchScope = createScope(scope, false);
-				renderInto(initial, target, enclosingEl, ns, branchScope, mountQueue);
-				mountQueue.push(branchScope);
+				const keyedItems = normalizeKeyedElements(initial);
+				runWithCleanupRegistrar(null, () => {
+					if (keyedItems !== null) {
+						renderKeyedInitial(keyedItems, target, mountQueue);
+					} else {
+						branchScope = createScope(scope, false);
+						renderInto(initial, target, enclosingEl, ns, branchScope, mountQueue);
+						mountQueue.push(branchScope);
+					}
+				});
 			}
 			target.appendChild(endMarker);
 		},
@@ -562,15 +667,16 @@ function createReactiveSlot(
 			if (parent === null) {
 				return;
 			}
-			const prevFallback = activeFallback;
-			activeFallback = slotFallback;
-			try {
-				if (keyedMap !== null && isKeyedElementArray(next)) {
-					reconcileKeyed(parent, next);
+			withBoundaryContext(slotFallback, slotErrorCatcher, () => {
+				const nextKeyed = normalizeKeyedElements(next);
+				if (keyedMap !== null && (nextKeyed !== null || isEmptyPlaceholderArray(next))) {
+					runWithCleanupRegistrar(null, () => {
+						reconcileKeyed(parent, nextKeyed ?? []);
+					});
 					return;
 				}
 				disposeBranch();
-				clearBetween(startMarker, endMarker);
+				clearBetween(startMarker as Comment, endMarker as Comment);
 				if (isPrimitiveNode(next)) {
 					fastTextNode = document.createTextNode(primitiveToText(next));
 					parent.insertBefore(fastTextNode, endMarker);
@@ -578,25 +684,23 @@ function createReactiveSlot(
 				}
 				const updateQueue: ComponentScope[] = [];
 				const frag = document.createDocumentFragment();
-				if (isKeyedElementArray(next)) {
-					renderKeyedInitial(next, frag, updateQueue);
-				} else {
-					branchScope = createScope(scope, false);
-					renderInto(next, frag, enclosingEl, ns, branchScope, updateQueue);
-					updateQueue.push(branchScope);
-				}
+				runWithCleanupRegistrar(null, () => {
+					if (nextKeyed !== null) {
+						renderKeyedInitial(nextKeyed, frag, updateQueue);
+					} else {
+						branchScope = createScope(scope, false);
+						renderInto(next, frag, enclosingEl, ns, branchScope, updateQueue);
+						updateQueue.push(branchScope);
+					}
+				});
 				parent.insertBefore(frag, endMarker);
 				flushMountQueue(updateQueue, enclosingEl);
-			} finally {
-				activeFallback = prevFallback;
-			}
+			});
 		},
 		dispose(): void {
 			disposeBranch();
 			if (startMarker !== null && endMarker !== null) {
-				clearBetween(startMarker, endMarker);
-				startMarker.parentNode?.removeChild(startMarker);
-				endMarker.parentNode?.removeChild(endMarker);
+				removeMarkerRange(startMarker, endMarker);
 			} else {
 				fastTextNode?.parentNode?.removeChild(fastTextNode);
 			}
@@ -604,10 +708,61 @@ function createReactiveSlot(
 	};
 }
 
+function bindEffectSlot(
+	slot: { init(initial: KelvaNode): void; update(next: KelvaNode): void; dispose(): void },
+	read: () => KelvaNode,
+	scope: ComponentScope,
+	errorBoundary: ErrorBoundaryCatcher | null,
+): void {
+	let isInitial = true;
+	const stop = createEffect(() => {
+		if (scope.disposed) {
+			return;
+		}
+		let nextValue: KelvaNode;
+		try {
+			nextValue = read();
+		} catch (err: unknown) {
+			if (!isInitial && errorBoundary !== null) {
+				errorBoundary.handle(err);
+				return;
+			}
+			throw err;
+		}
+		untracked(() => {
+			try {
+				if (isInitial) {
+					slot.init(nextValue);
+					isInitial = false;
+				} else {
+					slot.update(nextValue);
+				}
+			} catch (err: unknown) {
+				if (!isInitial && errorBoundary !== null) {
+					errorBoundary.handle(err);
+					return;
+				}
+				throw err;
+			}
+		});
+	});
+	addScopeCleanup(scope, () => {
+		stop();
+		slot.dispose();
+	});
+}
+
 function renderSignalChild(sig: ReadonlySignal<KelvaNode>, target: Node, enclosingEl: Element, ns: string | null, scope: ComponentScope, mountQueue: ComponentScope[]): void {
 	const slot = createReactiveSlot(target, enclosingEl, ns, scope, mountQueue, true);
+	const errorBoundary = findErrorBoundaryCatcher(activeErrorCatcher);
+	if (errorBoundary !== null) {
+		bindEffectSlot(slot, () => sig.value, scope, errorBoundary);
+		return;
+	}
 	slot.init(sig.peek());
-	const unsub = sig.subscribe(slot.update);
+	const unsub = sig.subscribe((next) => {
+		slot.update(next);
+	});
 	addScopeCleanup(scope, () => {
 		unsub();
 		slot.dispose();
@@ -616,25 +771,7 @@ function renderSignalChild(sig: ReadonlySignal<KelvaNode>, target: Node, enclosi
 
 function renderDynamicChild(fn: () => KelvaNode, target: Node, enclosingEl: Element, ns: string | null, scope: ComponentScope, mountQueue: ComponentScope[]): void {
 	const slot = createReactiveSlot(target, enclosingEl, ns, scope, mountQueue, false);
-	let isInitial = true;
-	const stop = createEffect(() => {
-		if (scope.disposed) {
-			return;
-		}
-		const nextValue = fn();
-		untracked(() => {
-			if (isInitial) {
-				slot.init(nextValue);
-				isInitial = false;
-			} else {
-				slot.update(nextValue);
-			}
-		});
-	});
-	addScopeCleanup(scope, () => {
-		stop();
-		slot.dispose();
-	});
+	bindEffectSlot(slot, () => runWithScopeOnly(scope, fn), scope, findErrorBoundaryCatcher(activeErrorCatcher));
 }
 
 function renderLazyElement(
@@ -655,12 +792,34 @@ function renderLazyElement(
 
 	const slot = createReactiveSlot(target, enclosingEl, ns, scope, mountQueue, false);
 	const fallback = activeFallback;
-	const fallbackNode = typeof fallback === 'function' ? untracked(fallback) : fallback;
-	slot.init(fallbackNode ?? null);
+	const errorCatcher = activeErrorCatcher;
+	let fallbackScope: ComponentScope | null = null;
+	const disposeFallbackScope = (): void => {
+		if (fallbackScope !== null) {
+			disposeScope(fallbackScope);
+			fallbackScope = null;
+		}
+	};
+	let fallbackNode: KelvaNode;
+	if (typeof fallback === 'function') {
+		fallbackScope = createScope(scope, false);
+		try {
+			fallbackNode = runWithScope(fallbackScope, () => untracked(fallback));
+			slot.init(fallbackNode ?? null);
+			mountQueue.push(fallbackScope);
+		} catch (err: unknown) {
+			disposeFallbackScope();
+			throw err;
+		}
+	} else {
+		fallbackNode = fallback;
+		slot.init(fallbackNode ?? null);
+	}
 
 	let active = true;
 	addScopeCleanup(scope, () => {
 		active = false;
+		disposeFallbackScope();
 		slot.dispose();
 	});
 
@@ -670,17 +829,220 @@ function renderLazyElement(
 			if (!active || scope.disposed) {
 				return;
 			}
-			const prevFallback = activeFallback;
-			activeFallback = fallback;
-			try {
-				slot.update({ $$typeof: ELEMENT_TYPE, type: resolvedComp as (props: never) => KelvaNode, props, key });
-			} finally {
-				activeFallback = prevFallback;
-			}
+			disposeFallbackScope();
+			withBoundaryContext(fallback, errorCatcher, () => {
+				try {
+					slot.update({ $$typeof: ELEMENT_TYPE, type: resolvedComp as (props: never) => KelvaNode, props, key });
+				} catch (err: unknown) {
+					const errorBoundary = findErrorBoundaryCatcher(errorCatcher);
+					if (errorBoundary !== null) {
+						errorBoundary.handle(err);
+						return;
+					}
+					throw err;
+				}
+			});
 		})
 		.catch((err: unknown) => {
+			if (!active || scope.disposed) {
+				return;
+			}
+			disposeFallbackScope();
+			if (errorCatcher !== null) {
+				if (errorCatcher.kind === 'async-boundary') {
+					const ef = errorCatcher.fallback;
+					withBoundaryContext(fallback, errorCatcher.parent, () => {
+						const errScope = typeof ef === 'function' ? createScope(scope, false) : null;
+						try {
+							const errNode = errScope !== null ? runWithScope(errScope, () => untracked(() => (ef as (error: unknown) => KelvaNode)(err))) : (ef as KelvaNode);
+							slot.update(errNode);
+							if (errScope !== null) {
+								fallbackScope = errScope;
+								activateScope(errScope, enclosingEl);
+							}
+						} catch (fallbackErr: unknown) {
+							if (errScope !== null) {
+								disposeScope(errScope);
+							}
+							const outerBoundary = findErrorBoundaryCatcher(errorCatcher.parent);
+							if (outerBoundary !== null) {
+								outerBoundary.handle(fallbackErr);
+								return;
+							}
+							console.error('Kelva AsyncBoundary errorFallback threw:', fallbackErr);
+						}
+					});
+					return;
+				}
+				errorCatcher.handle(err);
+				return;
+			}
 			console.error('Kelva lazy() component failed to load:', err);
 		});
+}
+
+function renderErrorBoundary(
+	boundaryProps: ErrorBoundaryProps,
+	target: Node,
+	enclosingEl: Element,
+	ns: string | null,
+	parentScope: ComponentScope,
+	mountQueue: ComponentScope[],
+): void {
+	const startMarker = document.createComment('');
+	const endMarker = document.createComment('');
+	target.appendChild(startMarker);
+	target.appendChild(endMarker);
+
+	const outerFallback = activeFallback;
+	const outerCatcher = activeErrorCatcher;
+	let branchScope: ComponentScope | null = null;
+	let hasError = false;
+	let isInitial = true;
+
+	const disposeCurrentBranch = (): void => {
+		if (branchScope !== null) {
+			disposeScope(branchScope);
+			branchScope = null;
+		}
+		clearBetween(startMarker, endMarker);
+	};
+
+	const reset = (): void => {
+		if (parentScope.disposed || !hasError) {
+			return;
+		}
+		hasError = false;
+		mountChildren(false);
+	};
+
+	const mountFallback = (err: unknown, initial: boolean): void => {
+		if (parentScope.disposed) {
+			return;
+		}
+		hasError = true;
+		disposeCurrentBranch();
+		const parent = endMarker.parentNode;
+		if (parent === null) {
+			return;
+		}
+		const fbScope = createScope(parentScope, false);
+		branchScope = fbScope;
+		const localQueue: ComponentScope[] = [];
+		const frag = document.createDocumentFragment();
+		withBoundaryContext(outerFallback, outerCatcher, () => {
+			try {
+				const fbNode =
+					typeof boundaryProps.fallback === 'function'
+						? runWithScope(fbScope, () => untracked(() => (boundaryProps.fallback as (error: unknown, resetFn: () => void) => KelvaNode)(err, reset)))
+						: boundaryProps.fallback;
+				renderInto(fbNode, frag, enclosingEl, ns, fbScope, localQueue);
+				localQueue.push(fbScope);
+				parent.insertBefore(frag, endMarker);
+				if (initial) {
+					mountQueue.push(...localQueue);
+				} else {
+					flushMountQueue(localQueue, enclosingEl);
+				}
+			} catch (fallbackErr: unknown) {
+				branchScope = null;
+				disposeScope(fbScope);
+				clearBetween(startMarker, endMarker);
+				if (!initial) {
+					const outerBoundary = findErrorBoundaryCatcher(outerCatcher);
+					if (outerBoundary !== null) {
+						outerBoundary.handle(fallbackErr);
+						return;
+					}
+				}
+				throw fallbackErr;
+			}
+		});
+	};
+
+	const selfCatcher: ErrorCatcher = {
+		kind: 'error-boundary',
+		parent: outerCatcher,
+		handle(err: unknown): void {
+			if (parentScope.disposed) {
+				return;
+			}
+			mountFallback(err, isInitial);
+		},
+	};
+
+	const mountChildren = (initial: boolean): void => {
+		disposeCurrentBranch();
+		const parent = endMarker.parentNode;
+		if (parent === null) {
+			return;
+		}
+		const childScope = createScope(parentScope, false);
+		branchScope = childScope;
+		const localQueue: ComponentScope[] = [];
+		const frag = document.createDocumentFragment();
+		withBoundaryContext(outerFallback, selfCatcher, () => {
+			try {
+				renderInto(boundaryProps.children ?? null, frag, enclosingEl, ns, childScope, localQueue);
+				localQueue.push(childScope);
+				parent.insertBefore(frag, endMarker);
+				if (initial) {
+					const flushGuard = createScope(childScope, false);
+					flushGuard.mountHooks.push(() => {
+						if (branchScope !== childScope) {
+							return;
+						}
+						try {
+							flushMountQueue(localQueue, enclosingEl);
+						} catch (err: unknown) {
+							selfCatcher.handle(err);
+						}
+					});
+					mountQueue.push(flushGuard);
+				} else {
+					flushMountQueue(localQueue, enclosingEl);
+				}
+			} catch (err: unknown) {
+				branchScope = null;
+				disposeScope(childScope);
+				mountFallback(err, initial);
+			}
+		});
+	};
+
+	addScopeCleanup(parentScope, () => {
+		disposeCurrentBranch();
+		removeMarkerRange(startMarker, endMarker);
+	});
+	mountChildren(true);
+	isInitial = false;
+}
+
+function renderPortal(portalProps: PortalProps, scope: ComponentScope, mountQueue: ComponentScope[]): void {
+	const portalTarget = resolveMountTarget(portalProps.target);
+	const portalScope = createScope(scope, false);
+	portalScope.rootEl = portalTarget;
+	const portalNs = portalTarget.namespaceURI === SVG_NS ? SVG_NS : portalTarget.namespaceURI === MATHML_NS ? MATHML_NS : null;
+	const portalStart = document.createComment('');
+	const portalEnd = document.createComment('');
+	const portalFrag = document.createDocumentFragment();
+	const localQueue: ComponentScope[] = [];
+
+	portalFrag.appendChild(portalStart);
+	try {
+		renderInto(portalProps.children ?? null, portalFrag, portalTarget, portalNs, portalScope, localQueue);
+	} catch (err: unknown) {
+		disposeScope(portalScope);
+		throw err;
+	}
+	portalFrag.appendChild(portalEnd);
+	portalTarget.appendChild(portalFrag);
+
+	addScopeCleanup(portalScope, () => {
+		removeMarkerRange(portalStart, portalEnd);
+	});
+
+	mountQueue.push(...localQueue, portalScope);
 }
 
 export function renderInto(node: KelvaNode, target: Node, enclosingEl: Element, ns: string | null, scope: ComponentScope, mountQueue: ComponentScope[]): void {
@@ -720,13 +1082,21 @@ export function renderInto(node: KelvaNode, target: Node, enclosingEl: Element, 
 
 	if (node.type === AsyncBoundary) {
 		const boundaryProps = node.props as AsyncBoundaryProps;
-		const prevFallback = activeFallback;
-		activeFallback = boundaryProps.fallback ?? null;
-		try {
+		const nextCatcher: ErrorCatcher =
+			boundaryProps.errorFallback !== undefined ? { kind: 'async-boundary', fallback: boundaryProps.errorFallback, parent: activeErrorCatcher } : activeErrorCatcher;
+		withBoundaryContext(boundaryProps.fallback ?? null, nextCatcher, () => {
 			renderInto(boundaryProps.children ?? null, target, enclosingEl, ns, scope, mountQueue);
-		} finally {
-			activeFallback = prevFallback;
-		}
+		});
+		return;
+	}
+
+	if (node.type === ErrorBoundary) {
+		renderErrorBoundary(node.props as unknown as ErrorBoundaryProps, target, enclosingEl, ns, scope, mountQueue);
+		return;
+	}
+
+	if (node.type === Portal) {
+		renderPortal(node.props as unknown as PortalProps, scope, mountQueue);
 		return;
 	}
 

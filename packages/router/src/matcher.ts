@@ -1,3 +1,5 @@
+import { splitSegments } from '@kelva/core/internal';
+
 import type { AnyRouteDefinition, PathParams, PathParamValues, RouteDefinition, RouteMatch, RouterLocation, SearchParamsInput } from './types';
 
 import { normalizePathname } from './url';
@@ -119,14 +121,6 @@ export function parseLocation(input: string, currentPathname = '/', base = ''): 
 	return { pathname, search, hash, href: `${pathname}${search}${hash}` };
 }
 
-function splitPathSegments(pathname: string): string[] {
-	const trimmed = pathname.replace(/^\/+|\/+$/g, '');
-	if (trimmed === '') {
-		return [];
-	}
-	return trimmed.split('/').filter((segment) => segment.length > 0);
-}
-
 function formatPatternSegment(seg: CompiledSegment): string {
 	if (seg.kind === 'wildcard') {
 		return seg.value === '*' ? '*' : `*${seg.value}`;
@@ -146,7 +140,7 @@ function joinRoutePaths(parentPattern: string, segments: readonly CompiledSegmen
 }
 
 function compileSegments(path: string): CompiledSegment[] {
-	const raw = splitPathSegments(path);
+	const raw = splitSegments(path);
 	const segments: CompiledSegment[] = [];
 	for (const part of raw) {
 		if (isGroupSegment(part)) {
@@ -324,7 +318,7 @@ function matchBranch(
 
 export function matchCompiledRoutes(compiled: readonly CompiledRoute[], pathname: string): RouteMatch[] {
 	const normalized = normalizePathname(pathname);
-	const pathSegments = splitPathSegments(normalized);
+	const pathSegments = splitSegments(normalized);
 	const result = matchBranch(compiled, pathSegments, 0, {}, false);
 	if (result !== null) {
 		return result.matches;

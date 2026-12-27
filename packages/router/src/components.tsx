@@ -1,14 +1,13 @@
 import type { Component, KelvaNode, MaybeSignal, Signal } from '@kelva/core';
 
 import { computed, effectClient, isSignal, onMountClient, ref } from '@kelva/core';
-import { getCurrentScope } from '@kelva/core/internal';
+import { isConstrainedNetwork } from '@kelva/core/internal';
 
 import type { LinkProps, RouteComponentProps, RouteMatch, RouterInstance, RouterProps, SlotProps } from './types';
 
-import { findRouterContext, findSlotContext, setRouterContext, setSlotContext } from './context';
+import { findRouterContext, findSlotContext, RouterContext, SlotContext } from './context';
 import { applyDocumentHead, cleanupDocumentHead } from './head';
 import { buildPath, formatSearch, parseLocation } from './matcher';
-import { isConstrainedNetwork } from './prefetch';
 import { createRouter, getRouterSlotToken, observeRouterVisibleLink, performFullDocumentFallback } from './router';
 import { isLinkActive, isModifiedClick, normalizePathname } from './url';
 
@@ -21,12 +20,7 @@ interface RouteSlotProps {
 }
 
 const RouteSlot: Component<RouteSlotProps> = (props) => {
-	const scope = getCurrentScope();
-	if (scope !== null) {
-		setSlotContext(scope, { router: props.router, depth: props.depth });
-	}
-
-	const routerCtx = findRouterContext(scope);
+	const routerCtx = findRouterContext();
 	const slotToken = getRouterSlotToken(props.router, props.depth);
 	const slotMatch = computed<RouteMatch | null>(() => props.router.matches.value[props.depth] ?? null);
 
@@ -62,7 +56,7 @@ const RouteSlot: Component<RouteSlotProps> = (props) => {
 		return <RouteComp params={props.router.params} match={slotMatch} />;
 	});
 
-	return slotNode;
+	return <SlotContext.Provider value={{ router: props.router, depth: props.depth }}>{slotNode}</SlotContext.Provider>;
 };
 
 export const Router: Component<RouterProps> = (props) => {
@@ -77,10 +71,6 @@ export const Router: Component<RouterProps> = (props) => {
 					speculationRules: props.speculationRules,
 					viewTransition: props.viewTransition,
 				});
-	const scope = getCurrentScope();
-	if (scope !== null) {
-		setRouterContext(scope, { router, fallback: props.fallback, notFound: props.notFound });
-	}
 
 	const initialTitle = typeof document !== 'undefined' ? document.title : '';
 	const managedHeadElements = new Map<string, Element>();
@@ -97,7 +87,11 @@ export const Router: Component<RouterProps> = (props) => {
 		applyDocumentHead(router.head.value, initialTitle, managedHeadElements);
 	});
 
-	return <RouteSlot router={router} depth={0} fallback={props.fallback} />;
+	return (
+		<RouterContext.Provider value={{ router, fallback: props.fallback, notFound: props.notFound }}>
+			<RouteSlot router={router} depth={0} fallback={props.fallback} />
+		</RouterContext.Provider>
+	);
 };
 
 export const Slot: Component<SlotProps> = (props) => {
@@ -113,6 +107,10 @@ function unwrapMaybeSignal<T>(value: MaybeSignal<T>): T {
 		return value.value;
 	}
 	return typeof value === 'function' ? (value as () => T)() : value;
+}
+
+function isReactiveValue(value: unknown): boolean {
+	return isSignal(value) || typeof value === 'function';
 }
 
 function isExternalUrl(raw: string): boolean {
@@ -131,16 +129,28 @@ function isExternalUrl(raw: string): boolean {
 	return false;
 }
 
+interface ResolvedLinkTarget {
+	readonly targetPath: string;
+	readonly external: boolean;
+	readonly resolvedHref: string;
+	readonly normalizedPathname: string | null;
+}
+
 function buildTargetPath<Path extends string>(props: LinkProps<Path>): string {
-	const raw = props.to ?? props.href ?? '/';
+	const rawTo = props.to !== undefined ? unwrapMaybeSignal(props.to) : undefined;
+	const rawHref = props.href !== undefined ? unwrapMaybeSignal(props.href) : undefined;
+	const raw = (rawTo as string | undefined) ?? rawHref ?? '/';
 	if (isExternalUrl(raw)) {
 		return raw;
 	}
-	const built = props.params !== undefined ? buildPath(raw as string, props.params as Record<string, string | number>, props.search) : `${raw}${formatSearch(props.search)}`;
-	if (props.hash === undefined || props.hash === '') {
+	const rawParams = props.params !== undefined ? unwrapMaybeSignal(props.params) : undefined;
+	const rawSearch = props.search !== undefined ? unwrapMaybeSignal(props.search) : undefined;
+	const rawHash = props.hash !== undefined ? unwrapMaybeSignal(props.hash) : undefined;
+	const built = rawParams !== undefined ? buildPath(raw, rawParams as Record<string, string | number>, rawSearch) : `${raw}${formatSearch(rawSearch)}`;
+	if (rawHash === undefined || rawHash === '') {
 		return built;
 	}
-	const hash = props.hash.startsWith('#') ? props.hash : `#${props.hash}`;
+	const hash = rawHash.startsWith('#') ? rawHash : `#${rawHash}`;
 	return `${built}${hash}`;
 }
 
@@ -170,10 +180,21 @@ export function Link<Path extends string = string>(props: LinkProps<Path>): Kelv
 	} = props;
 
 	const router = explicitRouter ?? findRouterContext()?.router ?? null;
-	const targetPath = buildTargetPath(props);
-	const external = isExternalUrl(targetPath);
-	const resolvedHref = external || router === null ? targetPath : router.resolveHref(targetPath);
-	const normalizedTargetPathname = router !== null && !external ? normalizePathname(parseLocation(targetPath, router.location.peek().pathname, router.base).pathname) : null;
+	const hasReactiveTarget =
+		isReactiveValue(props.to) || isReactiveValue(props.href) || isReactiveValue(props.params) || isReactiveValue(props.search) || isReactiveValue(props.hash);
+
+	const computeTargetInfo = (): ResolvedLinkTarget => {
+		const targetPath = buildTargetPath(props);
+		const external = isExternalUrl(targetPath);
+		const resolvedHref = external || router === null ? targetPath : router.resolveHref(targetPath);
+		const normalizedPathname = router !== null && !external ? normalizePathname(parseLocation(targetPath, router.location.peek().pathname, router.base).pathname) : null;
+		return { targetPath, external, resolvedHref, normalizedPathname };
+	};
+
+	const targetSignal = hasReactiveTarget ? computed<ResolvedLinkTarget>(computeTargetInfo) : null;
+	const staticTarget = targetSignal === null ? computeTargetInfo() : null;
+	const getTargetInfo = (): ResolvedLinkTarget => (targetSignal !== null ? targetSignal.value : (staticTarget as ResolvedLinkTarget));
+	const hrefAttr = targetSignal !== null ? computed<string>(() => targetSignal.value.resolvedHref) : (staticTarget as ResolvedLinkTarget).resolvedHref;
 
 	const anchorRef = ref<HTMLAnchorElement>();
 
@@ -199,16 +220,19 @@ export function Link<Path extends string = string>(props: LinkProps<Path>): Kelv
 	};
 
 	const triggerPrefetch = (): void => {
-		if (router !== null && !external && !isConstrainedNetwork()) {
-			void router.prefetch(targetPath);
+		const info = getTargetInfo();
+		if (router !== null && !info.external && !isConstrainedNetwork()) {
+			void router.prefetch(info.targetPath);
 		}
 	};
 
-	if (prefetch === 'hover' && !external && router !== null) {
+	const canPrefetchOnClient = router !== null && (hasReactiveTarget || !(staticTarget as ResolvedLinkTarget).external);
+
+	if (prefetch === 'hover' && canPrefetchOnClient) {
 		onMountClient(() => clearHoverTimer);
 	}
 
-	if (prefetch === 'visible' && !external && router !== null) {
+	if (prefetch === 'visible' && canPrefetchOnClient) {
 		onMountClient(() => {
 			const el = anchorRef.value;
 			if (el === null) {
@@ -219,18 +243,30 @@ export function Link<Path extends string = string>(props: LinkProps<Path>): Kelv
 	}
 
 	const activeSignal =
-		router !== null && normalizedTargetPathname !== null ? computed<boolean>(() => isLinkActive(router.location.value.pathname, normalizedTargetPathname, exact === true)) : null;
+		router !== null && (hasReactiveTarget || (staticTarget as ResolvedLinkTarget).normalizedPathname !== null)
+			? computed<boolean>(() => {
+					const info = getTargetInfo();
+					if (info.normalizedPathname === null) {
+						return false;
+					}
+					const isExact = exact !== undefined ? unwrapMaybeSignal(exact) === true : false;
+					return isLinkActive(router.location.value.pathname, info.normalizedPathname, isExact);
+				})
+			: null;
 
 	const baseClass = classProp ?? classNameProp;
+	const hasActiveClass = activeClass !== undefined && (isReactiveValue(activeClass) || activeClass !== '');
 	const combinedClass =
-		activeClass !== undefined && activeClass !== '' && activeSignal !== null
+		hasActiveClass && activeSignal !== null
 			? computed<string | undefined>(() => {
 					const base = baseClass === undefined ? undefined : unwrapMaybeSignal(baseClass);
 					const baseStr = typeof base === 'string' && base.length > 0 ? base : '';
-					if (!activeSignal.value) {
+					const resolvedActive = unwrapMaybeSignal(activeClass);
+					const activeStr = typeof resolvedActive === 'string' ? resolvedActive.trim() : '';
+					if (!activeSignal.value || activeStr === '') {
 						return baseStr === '' ? undefined : baseStr;
 					}
-					return baseStr === '' ? activeClass : `${baseStr} ${activeClass}`;
+					return baseStr === '' ? activeStr : `${baseStr} ${activeStr}`;
 				})
 			: baseClass;
 
@@ -238,7 +274,8 @@ export function Link<Path extends string = string>(props: LinkProps<Path>): Kelv
 
 	const handleClick = (event: MouseEvent): void => {
 		onClick$?.(event);
-		if (event.defaultPrevented || isModifiedClick(event) || external || router === null) {
+		const info = getTargetInfo();
+		if (event.defaultPrevented || isModifiedClick(event) || info.external || router === null) {
 			return;
 		}
 		const targetAttr = anchorProps.target === undefined ? undefined : unwrapMaybeSignal(anchorProps.target);
@@ -250,14 +287,15 @@ export function Link<Path extends string = string>(props: LinkProps<Path>): Kelv
 			return;
 		}
 		event.preventDefault();
-		void router.navigate(targetPath, { replace, state }).catch(() => {
-			performFullDocumentFallback(resolvedHref, replace === true);
+		void router.navigate(info.targetPath, { replace, state }).catch(() => {
+			performFullDocumentFallback(info.resolvedHref, replace === true);
 		});
 	};
 
 	const handlePointerEnter = (event: PointerEvent): void => {
 		onPointerEnter$?.(event);
-		if (prefetch === 'hover' && !external && router !== null && !isConstrainedNetwork()) {
+		const info = getTargetInfo();
+		if (prefetch === 'hover' && !info.external && router !== null && !isConstrainedNetwork()) {
 			clearHoverTimer();
 			hoverTimer = setTimeout(() => {
 				hoverTimer = null;
@@ -291,7 +329,7 @@ export function Link<Path extends string = string>(props: LinkProps<Path>): Kelv
 		<a
 			{...anchorProps}
 			ref={anchorRef}
-			href={resolvedHref}
+			href={hrefAttr}
 			class={combinedClass}
 			aria-current={ariaCurrent}
 			onClick$={handleClick}

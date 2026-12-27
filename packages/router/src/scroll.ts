@@ -7,6 +7,14 @@ interface ScrollPos {
 	y: number;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+		return false;
+	}
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
 export function readHistoryScrollKey(state: unknown): number | null {
 	if (state !== null && typeof state === 'object' && '__kvScrollKey' in state) {
 		const raw = (state as { readonly __kvScrollKey?: unknown }).__kvScrollKey;
@@ -17,14 +25,30 @@ export function readHistoryScrollKey(state: unknown): number | null {
 	return null;
 }
 
+export function unwrapHistoryState(state: unknown): unknown {
+	if (!isPlainObject(state) || !('__kvScrollKey' in state)) {
+		return state;
+	}
+	if ('__kvState' in state) {
+		return state.__kvState;
+	}
+	const keys = Object.keys(state);
+	if (keys.length === 1 && keys[0] === '__kvScrollKey') {
+		return null;
+	}
+	const { __kvScrollKey: _ignored, ...rest } = state;
+	return rest;
+}
+
 export function withHistoryScrollKey(state: unknown, key: number): unknown {
-	if (state === null || state === undefined) {
+	const raw = unwrapHistoryState(state);
+	if (raw === null || raw === undefined) {
 		return { __kvScrollKey: key };
 	}
-	if (typeof state === 'object' && !Array.isArray(state)) {
-		return { ...(state as Record<string, unknown>), __kvScrollKey: key };
+	if (isPlainObject(raw) && !('__kvState' in raw) && !('__kvScrollKey' in raw) && Object.keys(raw).length > 0) {
+		return { ...raw, __kvScrollKey: key };
 	}
-	return state;
+	return { __kvScrollKey: key, __kvState: raw };
 }
 
 export function scrollToHashOrTop(hash: string): void {
