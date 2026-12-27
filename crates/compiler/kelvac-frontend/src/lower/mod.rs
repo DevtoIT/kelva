@@ -16,11 +16,12 @@ use oxc_span::Span;
 
 use kelvac_ir::{
     ClientChunkEntry, ClientChunkKind, ClientRouteEntry, ClientSplitManifest, IrAsyncTask,
-    IrBindTarget, IrComponent, IrExpr, IrFlushPolicy, IrFunction, IrHeadMode, IrParam, IrRoute,
-    IrRpcEndpoint, IrStaticHead, IrType, LocalId, MANIFEST_PROTOCOL_VERSION, ManifestEnumSchema,
-    ManifestImport, ManifestModuleDecl, ManifestStoreBinding, ManifestStructSchema, PureFnId,
-    SigSlotId, SsrInstr, SsrIrModule, compare_not_found_specificity, compare_route_specificity,
-    optimize_module, prune_dead_components,
+    IrBindTarget, IrCacheScope, IrComponent, IrExpr, IrFlushPolicy, IrFunction, IrHeadMode,
+    IrParam, IrRoute, IrRouteCache, IrRpcEndpoint, IrStaticHead, IrType, LocalId,
+    MANIFEST_PROTOCOL_VERSION, ManifestEnumSchema, ManifestImport, ManifestModuleDecl,
+    ManifestStoreBinding, ManifestStructSchema, PureFnId, SigSlotId, SsrInstr, SsrIrModule,
+    compare_not_found_specificity, compare_route_specificity, optimize_module,
+    prune_dead_components,
 };
 
 use crate::DiscoveredRpcInput;
@@ -75,6 +76,7 @@ pub(super) struct DiscoveredComponent<'a> {
     pub(super) component_idx: u32,
     pub(super) schema_id: u16,
     pub(super) props_type: IrType,
+    pub(super) async_input_fields: Option<HashSet<String>>,
 }
 
 pub(super) struct PureFnEntry<'a> {
@@ -103,6 +105,7 @@ pub(super) struct LazyHandlerInfo {
     pub(super) chunk_sym: String,
     pub(super) uses_mount_scope: bool,
     pub(super) span: Span,
+    pub(super) modifiers: u8,
 }
 
 #[derive(Clone)]
@@ -713,11 +716,14 @@ impl LowerGraphCtx<'_> {
     }
 }
 
+pub(super) type AsyncTaskSplit = (u32, Vec<(String, IrType)>, Vec<(String, IrType)>);
+
 pub(super) struct LowerEmitState {
     pub(super) chunks: ChunkGenerator,
     pub(super) next_async_slot: u16,
     pub(super) next_async_task: u32,
     pub(super) async_tasks: Vec<IrAsyncTask>,
+    pub(super) async_task_splits: Vec<AsyncTaskSplit>,
 }
 
 impl LowerEmitState {
@@ -727,6 +733,7 @@ impl LowerEmitState {
             next_async_slot: 1,
             next_async_task: 0,
             async_tasks: Vec::new(),
+            async_task_splits: Vec::new(),
         }
     }
 }
@@ -753,6 +760,7 @@ pub(crate) fn lower_graph<'a>(
     };
     let mut route_heads: HashMap<ModuleId, IrHeadMode> = HashMap::new();
     let mut route_flush: HashMap<ModuleId, IrFlushPolicy> = HashMap::new();
+    let mut route_caches: HashMap<ModuleId, IrRouteCache> = HashMap::new();
 
     for module in parsed {
         let src = &graph.modules[module.id.0];
@@ -761,10 +769,34 @@ pub(crate) fn lower_graph<'a>(
             continue;
         }
 
-        extract_route_metadata(module, &mut route_heads, &mut route_flush);
+        extract_route_metadata(
+            module,
+            &mut route_heads,
+            &mut route_flush,
+            &mut route_caches,
+        );
         ctx.collect_module_consts(module, diagnostics);
         ctx.collect_pure_functions(module, src, diagnostics);
         ctx.collect_components(module, src, diagnostics);
+    }
+
+    let merged_rpcs = ctx.schemas.merge_discovered(
+        discovered_rpcs.type_pool,
+        discovered_rpcs.structs,
+        discovered_rpcs.enums,
+        discovered_rpcs.tuples,
+        discovered_rpcs.unions,
+        discovered_rpcs.rpcs,
+        diagnostics,
+    );
+    for rpc in merged_rpcs {
+        if !ctx
+            .rpcs
+            .iter()
+            .any(|existing| existing.rpc_id == rpc.rpc_id)
+        {
+            ctx.rpcs.push(rpc);
+        }
     }
 
     let pure_order = topo_order_pure_functions(&ctx);
@@ -786,6 +818,38 @@ pub(crate) fn lower_graph<'a>(
         comp_files.push(graph.modules[mod_id.0].display_path.clone());
         let ir_comp = component::lower_component(comp_idx, &mut ctx, &mut emit, diagnostics);
         ir_components.push(ir_comp);
+    }
+
+    let fallback_file = graph
+        .modules
+        .first()
+        .map_or_else(|| "<project>".to_owned(), |m| m.display_path.clone());
+    for (task_id, input_fields, loaded_fields) in std::mem::take(&mut emit.async_task_splits) {
+        if let Some(task) = emit.async_tasks.iter_mut().find(|t| t.task_id == task_id) {
+            let pascal_task = crate::schema::pascal_case(&task.name, "AsyncSlot");
+            match ctx
+                .schemas
+                .create_named_struct_schema(format!("{pascal_task}Args"), &input_fields)
+            {
+                Some(args_sid) => task.input_props_type = Some(IrType::Struct(args_sid)),
+                None => diagnostics.push(FrontendDiagnostic::file_error(
+                    fallback_file.clone(),
+                    "E0201",
+                    "schema ID limit exceeded (maximum 65,534 boundary schemas per build)",
+                )),
+            }
+            match ctx
+                .schemas
+                .create_named_struct_schema(format!("{pascal_task}LoadedProps"), &loaded_fields)
+            {
+                Some(loaded_sid) => task.loaded_props_type = Some(IrType::Struct(loaded_sid)),
+                None => diagnostics.push(FrontendDiagnostic::file_error(
+                    fallback_file.clone(),
+                    "E0201",
+                    "schema ID limit exceeded (maximum 65,534 boundary schemas per build)",
+                )),
+            }
+        }
     }
 
     let mut route_pairs: Vec<(IrRoute, ClientRouteEntry)> = Vec::new();
@@ -821,6 +885,7 @@ pub(crate) fn lower_graph<'a>(
             };
 
             let mut layout_indices = Vec::new();
+            let mut layout_params = Vec::new();
             let mut layout_mod_ids = Vec::new();
             let mut layout_names = Vec::new();
             let mut layout_files = Vec::new();
@@ -838,6 +903,7 @@ pub(crate) fn lower_graph<'a>(
                     }
                     if let Some(l_idx) = resolve_module_component(&ctx, l_mod_id) {
                         layout_indices.push(l_idx);
+                        layout_params.push(layout.params.clone());
                         layout_mod_ids.push(l_mod_id);
                         layout_names.push(ctx.components[l_idx as usize].name.clone());
                         layout_files.push(graph.modules[l_mod_id.0].display_path.clone());
@@ -869,12 +935,15 @@ pub(crate) fn lower_graph<'a>(
                 head,
                 layout_head,
                 params: route.params.clone(),
+                layout_params,
                 page_async_task_ids: Vec::new(),
                 layout_async_task_ids: Vec::new(),
+                layout_async_task_ids_by_depth: Vec::new(),
                 events: Vec::new(),
                 page_events: Vec::new(),
                 layout_events: Vec::new(),
                 stylesheets: Vec::new(),
+                cache: route_caches.get(&mod_id).cloned().filter(|c| !c.is_empty()),
             };
 
             let client_route = ClientRouteEntry {
@@ -904,24 +973,6 @@ pub(crate) fn lower_graph<'a>(
 
     let (ir_routes, mut client_routes): (Vec<IrRoute>, Vec<ClientRouteEntry>) =
         route_pairs.into_iter().unzip();
-
-    let merged_rpcs = ctx.schemas.merge_discovered(
-        discovered_rpcs.type_pool,
-        discovered_rpcs.structs,
-        discovered_rpcs.enums,
-        discovered_rpcs.tuples,
-        discovered_rpcs.unions,
-        discovered_rpcs.rpcs,
-    );
-    for rpc in merged_rpcs {
-        if !ctx
-            .rpcs
-            .iter()
-            .any(|existing| existing.rpc_id == rpc.rpc_id)
-        {
-            ctx.rpcs.push(rpc);
-        }
-    }
 
     let (type_pool, struct_schemas, enum_schemas, tuple_schemas, union_schemas) =
         ctx.schemas.into_parts();
@@ -985,6 +1036,7 @@ pub(crate) fn lower_graph<'a>(
         let mut layout_info = ReachableInfo::default();
         let mut seen_layout_tasks: HashSet<u32> = HashSet::new();
         let mut per_layout_events = Vec::with_capacity(ir_route.layout_indices.len());
+        let mut per_layout_tasks = Vec::with_capacity(ir_route.layout_indices.len());
         for &l_idx in &ir_route.layout_indices {
             let l_info = get_or_collect_reachable(
                 l_idx,
@@ -994,11 +1046,14 @@ pub(crate) fn lower_graph<'a>(
                 &comp_css_map,
             );
             per_layout_events.push(l_info.events.iter().cloned().collect());
+            let mut depth_tasks = Vec::new();
             for &tid in &l_info.task_ids {
                 if seen_layout_tasks.insert(tid) {
                     layout_info.task_ids.push(tid);
+                    depth_tasks.push(tid);
                 }
             }
+            per_layout_tasks.push(depth_tasks);
             layout_info.files.extend(l_info.files.iter().cloned());
             layout_info.events.extend(l_info.events.iter().cloned());
             layout_info.chunks.extend(l_info.chunks.iter().cloned());
@@ -1026,6 +1081,7 @@ pub(crate) fn lower_graph<'a>(
 
         ir_route.page_async_task_ids = page_info.task_ids;
         ir_route.layout_async_task_ids = layout_info.task_ids;
+        ir_route.layout_async_task_ids_by_depth = per_layout_tasks;
         ir_route.events = all_events.into_iter().collect();
         ir_route.page_events = page_info.events.into_iter().collect();
         ir_route.layout_events = per_layout_events;
@@ -1071,12 +1127,21 @@ pub(crate) fn lower_graph<'a>(
         .filter(|s| client_struct_ids.contains(&s.schema_id))
         .map(|s| ManifestStructSchema::from_ir(s, &ir.type_pool))
         .collect();
-    let manifest_enums = ir
+    let mut manifest_enums = Vec::new();
+    for e in ir
         .enums
         .iter()
         .filter(|e| client_enum_ids.contains(&e.schema_id))
-        .map(|e| ManifestEnumSchema::from_ir(e, &ir.type_pool))
-        .collect();
+    {
+        match ManifestEnumSchema::try_from_ir(e, &ir.type_pool) {
+            Ok(manifest_enum) => manifest_enums.push(manifest_enum),
+            Err(msg) => diagnostics.push(FrontendDiagnostic::file_error(
+                fallback_file.clone(),
+                "E0201",
+                msg,
+            )),
+        }
+    }
 
     let mut manifest = ClientSplitManifest {
         protocol_version: MANIFEST_PROTOCOL_VERSION,
@@ -1389,6 +1454,7 @@ fn collect_client_decoded_schemas(
             let mut captured_sigs = HashSet::new();
             collect_referenced_chunk_signals(&comp.body, &needed_chunks, &mut captured_sigs);
             if !captured_sigs.is_empty() {
+                expand_transitive_computed_signals(&comp.body, &mut captured_sigs);
                 collect_component_signal_types(&comp.body, &captured_sigs, &mut queue);
             }
         }
@@ -1457,6 +1523,38 @@ fn collect_referenced_chunk_signals(
         instr.visit_children(|child| {
             collect_referenced_chunk_signals(child, needed, out);
         });
+    }
+}
+
+fn expand_transitive_computed_signals(instrs: &[SsrInstr], captured_sigs: &mut HashSet<u32>) {
+    let mut comp_deps: Vec<(u32, Vec<u32>)> = Vec::new();
+    collect_computed_signal_edges(instrs, &mut comp_deps);
+    loop {
+        let mut added = false;
+        for (target, deps) in &comp_deps {
+            if captured_sigs.contains(target) {
+                for &dep in deps {
+                    if captured_sigs.insert(dep) {
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+}
+
+fn collect_computed_signal_edges(instrs: &[SsrInstr], out: &mut Vec<(u32, Vec<u32>)>) {
+    for instr in instrs {
+        if let SsrInstr::RegisterComputed {
+            target_sig, deps, ..
+        } = instr
+        {
+            out.push((target_sig.0, deps.iter().map(|d| d.0).collect()));
+        }
+        instr.visit_children(|child| collect_computed_signal_edges(child, out));
     }
 }
 
@@ -1705,10 +1803,14 @@ fn extract_route_metadata(
     module: &ParsedModule<'_>,
     route_heads: &mut HashMap<ModuleId, IrHeadMode>,
     route_flush: &mut HashMap<ModuleId, IrFlushPolicy>,
+    route_caches: &mut HashMap<ModuleId, IrRouteCache>,
 ) {
     let mut head_mode = IrHeadMode::None;
     let mut meta_static: Option<StaticMetaInfo> = None;
     let mut saw_head = false;
+    let mut explicit_cache: Option<IrRouteCache> = None;
+    let mut meta_cache: Option<IrRouteCache> = None;
+    let mut stale_time_ms: Option<u64> = None;
 
     for stmt in &module.program.body {
         let Statement::ExportDeclaration(export) = stmt else {
@@ -1742,6 +1844,9 @@ fn extract_route_metadata(
                             if let Some(static_meta) = extract_static_meta(init) {
                                 meta_static = Some(static_meta);
                             }
+                            if let Some(mc) = extract_meta_cache(init) {
+                                meta_cache = Some(mc);
+                            }
                         }
                         "dynamicHead" => {
                             if matches!(
@@ -1757,12 +1862,32 @@ fn extract_route_metadata(
                                 route_flush.insert(module.id, policy);
                             }
                         }
+                        "cache" => {
+                            if let Some(parsed_cache) = extract_route_cache(init) {
+                                explicit_cache = Some(parsed_cache);
+                            }
+                        }
+                        "staleTime" => {
+                            if let Some(ms) = extract_static_u64_expr(init) {
+                                stale_time_ms = Some(ms);
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    let mut resolved_cache = explicit_cache.or(meta_cache).unwrap_or_default();
+    if resolved_cache.client_ttl.is_none()
+        && let Some(ms) = stale_time_ms
+    {
+        resolved_cache.client_ttl = Some(ms_to_ttl_secs(ms));
+    }
+    if !resolved_cache.is_empty() {
+        route_caches.insert(module.id, resolved_cache);
     }
 
     if saw_head {
@@ -1941,6 +2066,77 @@ fn extract_flush_policy(expr: &Expression<'_>) -> Option<IrFlushPolicy> {
         Expression::TSAsExpression(ts_as) => extract_flush_policy(&ts_as.expression),
         _ => None,
     }
+}
+
+fn extract_static_u64_expr(expr: &Expression<'_>) -> Option<u64> {
+    match unwrap_ts_wrappers(expr) {
+        Expression::NumericLiteral(n) if n.value.is_finite() && n.value >= 0.0 => {
+            Some(n.value.trunc() as u64)
+        }
+        _ => None,
+    }
+}
+
+fn extract_static_u32_expr(expr: &Expression<'_>) -> Option<u32> {
+    let val = extract_static_u64_expr(expr)?;
+    Some(u32::try_from(val).unwrap_or(u32::MAX))
+}
+
+fn ms_to_ttl_secs(ms: u64) -> u32 {
+    if ms == 0 {
+        return 0;
+    }
+    let secs = ms.div_ceil(1000);
+    u32::try_from(secs).unwrap_or(u32::MAX)
+}
+
+fn extract_cache_scope(expr: &Expression<'_>) -> Option<IrCacheScope> {
+    match extract_static_string_expr(expr).as_deref() {
+        Some("public") => Some(IrCacheScope::Public),
+        Some("private") => Some(IrCacheScope::Private),
+        Some("no-store" | "no_store" | "noStore") => Some(IrCacheScope::NoStore),
+        _ => None,
+    }
+}
+
+fn extract_cache_from_obj(expr: &Expression<'_>, allow_meta_aliases: bool) -> Option<IrRouteCache> {
+    let Expression::ObjectExpression(obj) = unwrap_ts_wrappers(expr) else {
+        return None;
+    };
+    let client_ttl = find_object_prop(obj, "clientTtl")
+        .and_then(extract_static_u32_expr)
+        .or_else(|| {
+            allow_meta_aliases
+                .then(|| {
+                    find_object_prop(obj, "staleTime")
+                        .and_then(extract_static_u64_expr)
+                        .map(ms_to_ttl_secs)
+                })
+                .flatten()
+        });
+    let scope = if allow_meta_aliases {
+        find_object_prop(obj, "cacheScope").or_else(|| find_object_prop(obj, "scope"))
+    } else {
+        find_object_prop(obj, "scope")
+    }
+    .and_then(extract_cache_scope);
+    let cache = IrRouteCache {
+        max_age: find_object_prop(obj, "maxAge").and_then(extract_static_u32_expr),
+        s_max_age: find_object_prop(obj, "sMaxAge").and_then(extract_static_u32_expr),
+        stale_while_revalidate: find_object_prop(obj, "staleWhileRevalidate")
+            .and_then(extract_static_u32_expr),
+        client_ttl,
+        scope,
+    };
+    (!cache.is_empty()).then_some(cache)
+}
+
+fn extract_route_cache(expr: &Expression<'_>) -> Option<IrRouteCache> {
+    extract_cache_from_obj(expr, false)
+}
+
+fn extract_meta_cache(expr: &Expression<'_>) -> Option<IrRouteCache> {
+    extract_cache_from_obj(expr, true)
 }
 
 pub(super) fn extract_fn_return_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a Expression<'a>> {

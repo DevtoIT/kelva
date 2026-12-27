@@ -5,9 +5,9 @@ use oxc_ast::ast::{
     ObjectPropertyKind, TSLiteral, TSType, TSTypeOperatorOperator, UnaryOperator,
 };
 use oxc_semantic::SymbolId;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 
-use kelvac_ir::{BinOpKind, BuiltinOp, IrExpr, IrType, LocalId, PureFnId, UnaryOpKind};
+use kelvac_ir::{BinOpKind, BuiltinOp, IrExpr, IrType, LocalId, PureFnId, SsrInstr, UnaryOpKind};
 
 use crate::diag::FrontendDiagnostic;
 use crate::graph::{ModuleId, ModuleSource, ParsedModule, resolve_symbol};
@@ -38,56 +38,7 @@ pub(super) struct ExprLowerCtx<'a, 'b> {
 }
 
 impl<'a, 'b> ExprLowerCtx<'a, 'b> {
-    pub(super) fn new_pure(ctx: &'b LowerGraphCtx<'a>, entry: &PureFnEntry<'a>) -> Self {
-        let mut local_symbols = HashMap::new();
-        for &(sym, id, ty) in &entry.param_symbols {
-            local_symbols.insert(sym, (id, ty));
-        }
-        Self {
-            ctx,
-            module: &ctx.parsed[entry.module_id.0],
-            src: &ctx.graph.modules[entry.module_id.0],
-            props_type: IrType::Bool,
-            props_symbol: None,
-            destructured_props: HashMap::new(),
-            destructured_slots: HashMap::new(),
-            destructured_handlers: HashMap::new(),
-            signals: HashMap::new(),
-            stores: HashMap::new(),
-            local_symbols,
-            locals: Vec::new(),
-            next_local: entry.params.len() as u32,
-            resolving_consts: HashSet::new(),
-        }
-    }
-
-    pub(super) fn new_component(
-        ctx: &'b LowerGraphCtx<'a>,
-        comp: &DiscoveredComponent<'a>,
-    ) -> Self {
-        Self {
-            ctx,
-            module: &ctx.parsed[comp.module_id.0],
-            src: &ctx.graph.modules[comp.module_id.0],
-            props_type: comp.props_type,
-            props_symbol: None,
-            destructured_props: HashMap::new(),
-            destructured_slots: HashMap::new(),
-            destructured_handlers: HashMap::new(),
-            signals: HashMap::new(),
-            stores: HashMap::new(),
-            local_symbols: HashMap::new(),
-            locals: Vec::new(),
-            next_local: 0,
-            resolving_consts: HashSet::new(),
-        }
-    }
-
-    fn new_const(
-        ctx: &'b LowerGraphCtx<'a>,
-        module_id: ModuleId,
-        resolving_consts: HashSet<(ModuleId, String)>,
-    ) -> Self {
+    fn new_base(ctx: &'b LowerGraphCtx<'a>, module_id: ModuleId) -> Self {
         Self {
             ctx,
             module: &ctx.parsed[module_id.0],
@@ -102,7 +53,81 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
             local_symbols: HashMap::new(),
             locals: Vec::new(),
             next_local: 0,
-            resolving_consts,
+            resolving_consts: HashSet::new(),
+        }
+    }
+
+    pub(super) fn new_pure(ctx: &'b LowerGraphCtx<'a>, entry: &PureFnEntry<'a>) -> Self {
+        let mut s = Self::new_base(ctx, entry.module_id);
+        for &(sym, id, ty) in &entry.param_symbols {
+            s.local_symbols.insert(sym, (id, ty));
+        }
+        s.next_local = entry.params.len() as u32;
+        s
+    }
+
+    pub(super) fn new_component(
+        ctx: &'b LowerGraphCtx<'a>,
+        comp: &DiscoveredComponent<'a>,
+    ) -> Self {
+        let mut s = Self::new_base(ctx, comp.module_id);
+        s.props_type = comp.props_type;
+        s
+    }
+
+    fn new_const(
+        ctx: &'b LowerGraphCtx<'a>,
+        module_id: ModuleId,
+        resolving_consts: HashSet<(ModuleId, String)>,
+    ) -> Self {
+        let mut s = Self::new_base(ctx, module_id);
+        s.resolving_consts = resolving_consts;
+        s
+    }
+
+    pub(super) fn push_err(
+        &self,
+        diags: &mut Vec<FrontendDiagnostic>,
+        span: Span,
+        code: &str,
+        msg: impl Into<String>,
+    ) {
+        diags.push(FrontendDiagnostic::from_span(self.src, span, code, msg));
+    }
+
+    pub(super) fn push_err_help(
+        &self,
+        diags: &mut Vec<FrontendDiagnostic>,
+        span: Span,
+        code: &str,
+        msg: impl Into<String>,
+        help: impl Into<String>,
+    ) {
+        diags.push(FrontendDiagnostic::from_span(self.src, span, code, msg).with_help(help));
+    }
+
+    pub(super) fn struct_fields(&self, ty: IrType) -> Option<Vec<(String, IrType)>> {
+        let IrType::Struct(sid) = ty else {
+            return None;
+        };
+        self.ctx
+            .schemas
+            .get_struct(sid)
+            .map(|s| s.fields.iter().map(|f| (f.name.clone(), f.ty)).collect())
+    }
+
+    pub(super) fn materialize_base(
+        &mut self,
+        expr: IrExpr,
+        ty: IrType,
+        out: &mut Vec<SsrInstr>,
+    ) -> IrExpr {
+        if matches!(expr, IrExpr::Props | IrExpr::Local(_)) {
+            expr
+        } else {
+            let tmp = self.alloc_local(ty);
+            out.push(SsrInstr::Let { dst: tmp, ty, expr });
+            IrExpr::Local(tmp)
         }
     }
 
@@ -170,6 +195,107 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
         }
     }
 
+    fn err<T>(
+        &self,
+        diags: &mut Vec<FrontendDiagnostic>,
+        span: Span,
+        msg: impl Into<String>,
+    ) -> Option<T> {
+        self.push_err(diags, span, "E0303", msg);
+        None
+    }
+
+    fn signal_read(sig: &SignalInfo, is_live: bool) -> LoweredExpr {
+        let mut reactive = BTreeSet::new();
+        reactive.insert(sig.slot);
+        LoweredExpr {
+            expr: IrExpr::Local(sig.val_local),
+            ty: sig.ty,
+            signal: Some(sig.slot),
+            reactive_signals: reactive,
+            is_live_signal_value: is_live,
+        }
+    }
+
+    fn null_lowered(&self, expected: Option<IrType>) -> LoweredExpr {
+        let ty = match expected {
+            Some(t @ IrType::Option(_)) => t,
+            Some(t) => self.option_of(t),
+            None => self.option_of(IrType::Bool),
+        };
+        LoweredExpr::plain(IrExpr::ConstNull, ty)
+    }
+
+    fn resolve_target_type(&self, actual: IrType, expected: IrType) -> IrType {
+        if let IrType::Option(inner_id) = expected
+            && !matches!(actual, IrType::Option(_))
+            && let Some(inner_ty) = self.ctx.schemas.resolve_type_id(inner_id)
+        {
+            inner_ty
+        } else {
+            expected
+        }
+    }
+
+    fn wrap_opt_guard(
+        &self,
+        guard_expr: Option<IrExpr>,
+        then_expr: IrExpr,
+        ret_ty: IrType,
+        reactive: BTreeSet<kelvac_ir::SigSlotId>,
+    ) -> LoweredExpr {
+        if let Some(guard) = guard_expr {
+            let opt_ty = self.option_of(ret_ty);
+            LoweredExpr::with_reactive(
+                IrExpr::Ternary {
+                    cond: Box::new(IrExpr::IsSome(Box::new(guard))),
+                    then_expr: Box::new(then_expr),
+                    else_expr: Box::new(IrExpr::ConstNull),
+                    ty: opt_ty,
+                },
+                opt_ty,
+                reactive,
+            )
+        } else {
+            LoweredExpr::with_reactive(then_expr, ret_ty, reactive)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_method_builtin(
+        &mut self,
+        recv: LoweredExpr,
+        is_opt_recv: bool,
+        method: &str,
+        call_args: &[oxc_ast::ast::Argument<'_>],
+        op: BuiltinOp,
+        ret_ty: IrType,
+        diagnostics: &mut Vec<FrontendDiagnostic>,
+    ) -> Option<LoweredExpr> {
+        let recv_guard = is_opt_recv.then(|| recv.expr.clone());
+        let mut args = Vec::with_capacity(call_args.len() + 1);
+        let mut reactive = recv.reactive_signals;
+        args.push(recv.expr);
+        for a in call_args {
+            let Some(e) = a.as_expression() else {
+                return self.err(
+                    diagnostics,
+                    a.span(),
+                    format!("`.{method}()` does not support spread arguments"),
+                );
+            };
+            let lowered = self.lower_expr(e, diagnostics)?;
+            reactive.extend(lowered.reactive_signals);
+            args.push(lowered.expr);
+        }
+        Some(self.wrap_opt_guard(
+            recv_guard,
+            IrExpr::CallBuiltin { op, args, ret_ty },
+            ret_ty,
+            reactive,
+        ))
+    }
+
     pub(super) fn lower_expr(
         &mut self,
         expr: &Expression<'_>,
@@ -188,14 +314,7 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
             Expression::ParenthesizedExpression(p) => {
                 self.lower_expr_with_expected(&p.expression, expected, diagnostics)
             }
-            Expression::NullLiteral(_) => {
-                let ty = match expected {
-                    Some(t @ IrType::Option(_)) => t,
-                    Some(t) => self.option_of(t),
-                    None => self.option_of(IrType::Bool),
-                };
-                Some(LoweredExpr::plain(IrExpr::ConstNull, ty))
-            }
+            Expression::NullLiteral(_) => Some(self.null_lowered(expected)),
             Expression::BooleanLiteral(lit) => Some(LoweredExpr::plain(
                 IrExpr::ConstBool(lit.value),
                 IrType::Bool,
@@ -224,16 +343,14 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         IrType::I64,
                     ))
                 } else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
-                        self.src,
+                    self.err(
+                        diagnostics,
                         lit.span,
-                        "E0303",
                         format!(
                             "BigInt literal `{}` exceeds signed 64-bit integer range",
                             lit.value
                         ),
-                    ));
-                    None
+                    )
                 }
             }
             Expression::StringLiteral(lit) => Some(LoweredExpr::plain(
@@ -281,12 +398,7 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
             }
             Expression::Identifier(id) => {
                 if id.name.as_str() == "undefined" {
-                    let ty = match expected {
-                        Some(t @ IrType::Option(_)) => t,
-                        Some(t) => self.option_of(t),
-                        None => self.option_of(IrType::Bool),
-                    };
-                    return Some(LoweredExpr::plain(IrExpr::ConstNull, ty));
+                    return Some(self.null_lowered(expected));
                 }
                 if let Some(sym) = self.resolve_ident_symbol(id) {
                     if self.props_symbol == Some(sym) {
@@ -303,15 +415,7 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         ));
                     }
                     if let Some(sig) = self.signals.get(&sym) {
-                        let mut reactive = BTreeSet::new();
-                        reactive.insert(sig.slot);
-                        return Some(LoweredExpr {
-                            expr: IrExpr::Local(sig.val_local),
-                            ty: sig.ty,
-                            signal: Some(sig.slot),
-                            reactive_signals: reactive,
-                            is_live_signal_value: true,
-                        });
+                        return Some(Self::signal_read(sig, true));
                     }
                     if let Some(&(local_id, ty)) = self.local_symbols.get(&sym) {
                         return Some(LoweredExpr::plain(IrExpr::Local(local_id), ty));
@@ -337,16 +441,14 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         return lowered;
                     }
                 }
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
+                self.err(
+                    diagnostics,
                     id.span,
-                    "E0303",
                     format!(
                         "identifier `{}` cannot be resolved in synchronous view or `@pure` expression",
                         id.name
                     ),
-                ));
-                None
+                )
             }
             Expression::ArrayExpression(arr) => {
                 let expected_elem = match expected {
@@ -362,13 +464,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 for elem in &arr.elements {
                     let Some(e) = elem.as_expression() else {
                         if matches!(elem, ArrayExpressionElement::SpreadElement(_)) {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                            return self.err(
+                                diagnostics,
                                 elem.span(),
-                                "E0303",
                                 "spread elements in array literals are not supported in view expressions",
-                            ));
-                            return None;
+                            );
                         }
                         continue;
                     };
@@ -380,39 +480,28 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     for (expr, ty, span) in &lowered_items {
                         if matches!(expr, IrExpr::ConstNull) {
                             if !matches!(exp, IrType::Option(_)) {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.src,
+                                return self.err(
+                                    diagnostics,
                                     *span,
-                                    "E0303",
                                     format!(
                                         "array element is not nullable (expected `{}`)",
                                         self.ctx.schemas.display_type(exp),
                                     ),
-                                ));
-                                return None;
+                                );
                             }
                             continue;
                         }
-                        let compatible = if let IrType::Option(inner_id) = exp
-                            && !matches!(ty, IrType::Option(_))
-                            && let Some(inner_ty) = self.ctx.schemas.resolve_type_id(inner_id)
-                        {
-                            is_type_assignable(*ty, inner_ty)
-                        } else {
-                            is_type_assignable(*ty, exp)
-                        };
-                        if !compatible {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                        let target = self.resolve_target_type(*ty, exp);
+                        if !is_type_assignable(*ty, target) {
+                            return self.err(
+                                diagnostics,
                                 *span,
-                                "E0303",
                                 format!(
                                     "incompatible array element type: expected `{}`, got `{}`",
                                     self.ctx.schemas.display_type(exp),
                                     self.ctx.schemas.display_type(*ty),
                                 ),
-                            ));
-                            return None;
+                            );
                         }
                     }
                     exp
@@ -429,57 +518,35 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                                 continue;
                             }
                             if cur.is_numeric() && ty.is_numeric() {
-                                unified = Some(if cur == IrType::F64 || *ty == IrType::F64 {
-                                    IrType::F64
-                                } else if cur == IrType::I64 || *ty == IrType::I64 {
-                                    IrType::I64
-                                } else {
-                                    IrType::I32
-                                });
+                                unified = Some(widen_numeric(cur, *ty));
                             } else if let IrType::Option(cid) = cur
                                 && !matches!(ty, IrType::Option(_))
                                 && let Some(inner) = self.ctx.schemas.resolve_type_id(cid)
                                 && is_type_assignable(*ty, inner)
                             {
                                 if inner.is_numeric() && ty.is_numeric() {
-                                    let widened = if inner == IrType::F64 || *ty == IrType::F64 {
-                                        IrType::F64
-                                    } else if inner == IrType::I64 || *ty == IrType::I64 {
-                                        IrType::I64
-                                    } else {
-                                        IrType::I32
-                                    };
-                                    unified = Some(self.option_of(widened));
+                                    unified = Some(self.option_of(widen_numeric(inner, *ty)));
                                 }
                             } else if let IrType::Option(tid) = *ty
                                 && !matches!(cur, IrType::Option(_))
                                 && let Some(inner) = self.ctx.schemas.resolve_type_id(tid)
                                 && is_type_assignable(cur, inner)
                             {
-                                if inner.is_numeric() && cur.is_numeric() {
-                                    let widened = if inner == IrType::F64 || cur == IrType::F64 {
-                                        IrType::F64
-                                    } else if inner == IrType::I64 || cur == IrType::I64 {
-                                        IrType::I64
-                                    } else {
-                                        IrType::I32
-                                    };
-                                    unified = Some(self.option_of(widened));
+                                unified = Some(if inner.is_numeric() && cur.is_numeric() {
+                                    self.option_of(widen_numeric(inner, cur))
                                 } else {
-                                    unified = Some(*ty);
-                                }
+                                    *ty
+                                });
                             } else {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.src,
+                                return self.err(
+                                    diagnostics,
                                     *span,
-                                    "E0303",
                                     format!(
                                         "incompatible array element type: expected `{}`, got `{}`",
                                         self.ctx.schemas.display_type(cur),
                                         self.ctx.schemas.display_type(*ty),
                                     ),
-                                ));
-                                return None;
+                                );
                             }
                         } else {
                             unified = Some(*ty);
@@ -496,17 +563,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     .into_iter()
                     .map(|(expr, ty, _)| {
                         if matches!(expr, IrExpr::ConstNull) {
-                            return expr;
-                        }
-                        let target_ty = if let IrType::Option(inner_id) = elem_ty
-                            && !matches!(ty, IrType::Option(_))
-                            && let Some(inner_ty) = self.ctx.schemas.resolve_type_id(inner_id)
-                        {
-                            inner_ty
+                            expr
                         } else {
-                            elem_ty
-                        };
-                        coerce_expr_to_type(expr, ty, target_ty)
+                            let target_ty = self.resolve_target_type(ty, elem_ty);
+                            coerce_expr_to_type(expr, ty, target_ty)
+                        }
                     })
                     .collect();
                 let elem_id = self.ctx.schemas.intern_type(elem_ty);
@@ -529,13 +590,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     _ => None,
                 };
                 let Some(sid) = target_sid else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
-                        self.src,
+                    return self.err(
+                        diagnostics,
                         obj.span,
-                        "E0303",
                         "untyped object literal in view expression requires a known struct type",
-                    ));
-                    return None;
+                    );
                 };
                 let schema = self.ctx.schemas.get_struct(sid)?;
                 let schema_name = schema.name.clone();
@@ -548,42 +607,35 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 let mut reactive_signals = BTreeSet::new();
                 for prop in &obj.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
+                        return self.err(
+                            diagnostics,
                             prop.span(),
-                            "E0303",
                             "spread properties in object literals are not supported in view expressions",
-                        ));
-                        return None;
+                        );
                     };
                     let Some(key) = property_key_name(&p.key) else {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
+                        return self.err(
+                            diagnostics,
                             p.span,
-                            "E0303",
                             "computed property keys are not supported in object literals",
-                        ));
-                        return None;
+                        );
                     };
-                    let field_ty = fields_spec.iter().find(|(n, _)| n == &key).map(|(_, t)| *t);
-                    let Some(expected_fty) = field_ty else {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
+                    let Some(expected_fty) =
+                        fields_spec.iter().find(|(n, _)| n == &key).map(|(_, t)| *t)
+                    else {
+                        return self.err(
+                            diagnostics,
                             p.span,
-                            "E0303",
                             format!("unknown field `{key}` on struct `{schema_name}`"),
-                        ));
-                        return None;
+                        );
                     };
                     if is_nullish_literal(unwrap_ts_wrappers(&p.value)) {
                         if !matches!(expected_fty, IrType::Option(_)) {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                            return self.err(
+                                diagnostics,
                                 p.span,
-                                "E0303",
                                 format!("field `{key}` is not nullable"),
-                            ));
-                            return None;
+                            );
                         }
                         provided.insert(key, None);
                     } else {
@@ -592,26 +644,17 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                             Some(expected_fty),
                             diagnostics,
                         )?;
-                        let compatible = if let IrType::Option(inner_id) = expected_fty
-                            && !matches!(lowered.ty, IrType::Option(_))
-                            && let Some(inner_ty) = self.ctx.schemas.resolve_type_id(inner_id)
-                        {
-                            is_type_assignable(lowered.ty, inner_ty)
-                        } else {
-                            is_type_assignable(lowered.ty, expected_fty)
-                        };
-                        if !compatible {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                        let target = self.resolve_target_type(lowered.ty, expected_fty);
+                        if !is_type_assignable(lowered.ty, target) {
+                            return self.err(
+                                diagnostics,
                                 p.value.span(),
-                                "E0303",
                                 format!(
                                     "field `{key}` on struct `{schema_name}` expected `{}`, got `{}`",
                                     self.ctx.schemas.display_type(expected_fty),
                                     self.ctx.schemas.display_type(lowered.ty),
                                 ),
-                            ));
-                            return None;
+                            );
                         }
                         reactive_signals.extend(lowered.reactive_signals.iter().copied());
                         provided.insert(key, Some(lowered));
@@ -620,25 +663,16 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 let mut field_exprs = Vec::with_capacity(fields_spec.len());
                 for (fname, fty) in &fields_spec {
                     if let Some(Some(val)) = provided.remove(fname) {
-                        let target_ty = if let IrType::Option(inner_id) = *fty
-                            && !matches!(val.ty, IrType::Option(_))
-                            && let Some(inner_ty) = self.ctx.schemas.resolve_type_id(inner_id)
-                        {
-                            inner_ty
-                        } else {
-                            *fty
-                        };
+                        let target_ty = self.resolve_target_type(val.ty, *fty);
                         field_exprs.push(coerce_expr_to_type(val.expr, val.ty, target_ty));
                     } else if matches!(fty, IrType::Option(_)) {
                         field_exprs.push(IrExpr::ConstNull);
                     } else {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
+                        return self.err(
+                            diagnostics,
                             obj.span,
-                            "E0303",
                             format!("missing required field `{fname}` in object literal"),
-                        ));
-                        return None;
+                        );
                     }
                 }
                 Some(LoweredExpr::with_reactive(
@@ -746,29 +780,23 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                             is_type_assignable(inner.ty, expected)
                         };
                         if !inner_matches {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                            return self.err(
+                                diagnostics,
                                 ts_as.span,
-                                "E0303",
                                 format!(
                                     "incompatible type assertion: cannot assert `{}` as `{}`",
                                     self.ctx.schemas.display_type(inner.ty),
                                     self.ctx.schemas.display_type(expected),
                                 ),
-                            ));
-                            return None;
+                            );
                         }
                         Some(inner)
                     }
-                    AsTargetKind::Unsupported => {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
-                            ts_as.span,
-                            "E0303",
-                            "unsupported non-primitive `as` type assertion in synchronous view or `@pure` expression",
-                        ));
-                        None
-                    }
+                    AsTargetKind::Unsupported => self.err(
+                        diagnostics,
+                        ts_as.span,
+                        "unsupported non-primitive `as` type assertion in synchronous view or `@pure` expression",
+                    ),
                 }
             }
             Expression::TSSatisfiesExpression(sat) => {
@@ -792,35 +820,17 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     if prop_name == "value"
                         && let Some(sig) = self.signals.get(&sym)
                     {
-                        let mut reactive = BTreeSet::new();
-                        reactive.insert(sig.slot);
-                        return Some(LoweredExpr {
-                            expr: IrExpr::Local(sig.val_local),
-                            ty: sig.ty,
-                            signal: Some(sig.slot),
-                            reactive_signals: reactive,
-                            is_live_signal_value: false,
-                        });
+                        return Some(Self::signal_read(sig, false));
                     }
                     if let Some(store_fields) = self.stores.get(&sym) {
                         if let Some(sig) = store_fields.get(prop_name) {
-                            let mut reactive = BTreeSet::new();
-                            reactive.insert(sig.slot);
-                            return Some(LoweredExpr {
-                                expr: IrExpr::Local(sig.val_local),
-                                ty: sig.ty,
-                                signal: Some(sig.slot),
-                                reactive_signals: reactive,
-                                is_live_signal_value: true,
-                            });
+                            return Some(Self::signal_read(sig, true));
                         }
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
+                        return self.err(
+                            diagnostics,
                             member.span,
-                            "E0303",
                             format!("unknown field `{prop_name}` on store `{}`", id.name),
-                        ));
-                        return None;
+                        );
                     }
                 }
 
@@ -844,21 +854,17 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 let inner = self.lower_expr(&un.argument, diagnostics)?;
                 match un.operator {
                     UnaryOperator::LogicalNot => {
-                        let expr = if inner.ty == IrType::Bool {
-                            IrExpr::UnaryOp {
-                                op: UnaryOpKind::Not,
-                                expr: Box::new(inner.expr),
-                                ty: IrType::Bool,
-                            }
+                        let arg = if inner.ty == IrType::Bool {
+                            inner.expr
                         } else {
-                            IrExpr::UnaryOp {
-                                op: UnaryOpKind::Not,
-                                expr: Box::new(IrExpr::ToBool(Box::new(inner.expr))),
-                                ty: IrType::Bool,
-                            }
+                            IrExpr::ToBool(Box::new(inner.expr))
                         };
                         Some(LoweredExpr::with_reactive(
-                            expr,
+                            IrExpr::UnaryOp {
+                                op: UnaryOpKind::Not,
+                                expr: Box::new(arg),
+                                ty: IrType::Bool,
+                            },
                             IrType::Bool,
                             inner.reactive_signals,
                         ))
@@ -891,15 +897,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         IrType::F64,
                         inner.reactive_signals,
                     )),
-                    _ => {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
-                            un.span,
-                            "E0303",
-                            "unsupported unary operator in view or `@pure` expression",
-                        ));
-                        None
-                    }
+                    _ => self.err(
+                        diagnostics,
+                        un.span,
+                        "unsupported unary operator in view or `@pure` expression",
+                    ),
                 }
             }
             Expression::BinaryExpression(bin) => self.lower_binary_expr(bin, diagnostics),
@@ -979,15 +981,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 }
             }
             Expression::CallExpression(call) => self.lower_call_expr(call, diagnostics),
-            other => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
-                    other.span(),
-                    "E0303",
-                    "expression is not allowed in synchronous view or `@pure` subset",
-                ));
-                None
-            }
+            other => self.err(
+                diagnostics,
+                other.span(),
+                "expression is not allowed in synchronous view or `@pure` subset",
+            ),
         }
     }
 
@@ -1058,13 +1056,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     ));
                 }
             }
-            diagnostics.push(FrontendDiagnostic::from_span(
-                self.src,
+            return self.err(
+                diagnostics,
                 bin.span,
-                "E0303",
                 "`in` operator requires a string literal key and struct target in view expressions",
-            ));
-            return None;
+            );
         }
 
         if bin.operator == BinaryOperator::Instanceof {
@@ -1084,13 +1080,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     lhs.reactive_signals,
                 ));
             }
-            diagnostics.push(FrontendDiagnostic::from_span(
-                self.src,
+            return self.err(
+                diagnostics,
                 bin.span,
-                "E0303",
                 "`instanceof` requires a known built-in constructor name in view expressions",
-            ));
-            return None;
+            );
         }
 
         let lhs = self.lower_expr(&bin.left, diagnostics)?;
@@ -1098,14 +1092,20 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
         let mut reactive_signals = lhs.reactive_signals;
         reactive_signals.extend(rhs.reactive_signals);
 
-        if bin.operator == BinaryOperator::Exponential {
-            let lhs_f64 = promote_to_f64(lhs.expr, lhs.ty);
-            let rhs_f64 = promote_to_f64(rhs.expr, rhs.ty);
+        if matches!(
+            bin.operator,
+            BinaryOperator::Exponential | BinaryOperator::Division
+        ) {
+            let op = if bin.operator == BinaryOperator::Exponential {
+                BinOpKind::Pow
+            } else {
+                BinOpKind::Div
+            };
             return Some(LoweredExpr::with_reactive(
                 IrExpr::BinOp {
-                    op: BinOpKind::Pow,
-                    lhs: Box::new(lhs_f64),
-                    rhs: Box::new(rhs_f64),
+                    op,
+                    lhs: Box::new(promote_to_f64(lhs.expr, lhs.ty)),
+                    rhs: Box::new(promote_to_f64(rhs.expr, rhs.ty)),
                     ty: IrType::F64,
                 },
                 IrType::F64,
@@ -1119,21 +1119,6 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     op: BinOpKind::UShr,
                     lhs: Box::new(lhs.expr),
                     rhs: Box::new(rhs.expr),
-                    ty: IrType::F64,
-                },
-                IrType::F64,
-                reactive_signals,
-            ));
-        }
-
-        if bin.operator == BinaryOperator::Division {
-            let lhs_f64 = promote_to_f64(lhs.expr, lhs.ty);
-            let rhs_f64 = promote_to_f64(rhs.expr, rhs.ty);
-            return Some(LoweredExpr::with_reactive(
-                IrExpr::BinOp {
-                    op: BinOpKind::Div,
-                    lhs: Box::new(lhs_f64),
-                    rhs: Box::new(rhs_f64),
                     ty: IrType::F64,
                 },
                 IrType::F64,
@@ -1168,13 +1153,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
             BinaryOperator::GreaterThan => BinOpKind::Gt,
             BinaryOperator::GreaterEqualThan => BinOpKind::Ge,
             _ => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
+                return self.err(
+                    diagnostics,
                     bin.span,
-                    "E0303",
                     "unsupported binary operator in view or `@pure` expression",
-                ));
-                return None;
+                );
             }
         };
 
@@ -1248,22 +1231,18 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 {
                     if method == "trunc" {
                         let Some(first_arg) = call.arguments.first() else {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                            return self.err(
+                                diagnostics,
                                 call.span,
-                                "E0303",
                                 "`Math.trunc()` requires an argument",
-                            ));
-                            return None;
+                            );
                         };
                         let Some(arg) = first_arg.as_expression() else {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                            return self.err(
+                                diagnostics,
                                 first_arg.span(),
-                                "E0303",
                                 "`Math.trunc()` does not support spread arguments",
-                            ));
-                            return None;
+                            );
                         };
                         if let Expression::BinaryExpression(div) = unwrap_parens(arg)
                             && div.operator == BinaryOperator::Division
@@ -1295,13 +1274,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         let mut reactive = BTreeSet::new();
                         for a in &call.arguments {
                             let Some(e) = a.as_expression() else {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.src,
+                                return self.err(
+                                    diagnostics,
                                     a.span(),
-                                    "E0303",
                                     format!("`Math.{method}()` does not support spread arguments"),
-                                ));
-                                return None;
+                                );
                             };
                             let lowered = self.lower_expr(e, diagnostics)?;
                             reactive.extend(lowered.reactive_signals);
@@ -1343,39 +1320,15 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         _ => None,
                     };
                     if let Some((op, ret_ty)) = str_builtin {
-                        let recv_guard = is_opt_recv.then(|| recv.expr.clone());
-                        let mut args = Vec::with_capacity(call.arguments.len() + 1);
-                        let mut reactive = recv.reactive_signals;
-                        args.push(recv.expr);
-                        for a in &call.arguments {
-                            let Some(e) = a.as_expression() else {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.src,
-                                    a.span(),
-                                    "E0303",
-                                    format!("`.{method}()` does not support spread arguments"),
-                                ));
-                                return None;
-                            };
-                            let lowered = self.lower_expr(e, diagnostics)?;
-                            reactive.extend(lowered.reactive_signals);
-                            args.push(lowered.expr);
-                        }
-                        let call_expr = IrExpr::CallBuiltin { op, args, ret_ty };
-                        if let Some(guard_expr) = recv_guard {
-                            let opt_ret_ty = self.option_of(ret_ty);
-                            return Some(LoweredExpr::with_reactive(
-                                IrExpr::Ternary {
-                                    cond: Box::new(IrExpr::IsSome(Box::new(guard_expr))),
-                                    then_expr: Box::new(call_expr),
-                                    else_expr: Box::new(IrExpr::ConstNull),
-                                    ty: opt_ret_ty,
-                                },
-                                opt_ret_ty,
-                                reactive,
-                            ));
-                        }
-                        return Some(LoweredExpr::with_reactive(call_expr, ret_ty, reactive));
+                        return self.lower_method_builtin(
+                            recv,
+                            is_opt_recv,
+                            method,
+                            &call.arguments,
+                            op,
+                            ret_ty,
+                            diagnostics,
+                        );
                     }
                 }
                 if let IrType::List(elem_id) = inner_recv_ty {
@@ -1387,63 +1340,35 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         _ => None,
                     };
                     if let Some((op, ret_ty)) = arr_builtin {
-                        let recv_guard = is_opt_recv.then(|| recv.expr.clone());
-                        let mut args = Vec::with_capacity(call.arguments.len() + 1);
-                        let mut reactive = recv.reactive_signals;
-                        args.push(recv.expr);
-                        for a in &call.arguments {
-                            let Some(e) = a.as_expression() else {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.src,
-                                    a.span(),
-                                    "E0303",
-                                    format!("`.{method}()` does not support spread arguments"),
-                                ));
-                                return None;
-                            };
-                            let lowered = self.lower_expr(e, diagnostics)?;
-                            reactive.extend(lowered.reactive_signals);
-                            args.push(lowered.expr);
-                        }
-                        let call_expr = IrExpr::CallBuiltin { op, args, ret_ty };
-                        if let Some(guard_expr) = recv_guard {
-                            let opt_ret_ty = self.option_of(ret_ty);
-                            return Some(LoweredExpr::with_reactive(
-                                IrExpr::Ternary {
-                                    cond: Box::new(IrExpr::IsSome(Box::new(guard_expr))),
-                                    then_expr: Box::new(call_expr),
-                                    else_expr: Box::new(IrExpr::ConstNull),
-                                    ty: opt_ret_ty,
-                                },
-                                opt_ret_ty,
-                                reactive,
-                            ));
-                        }
-                        return Some(LoweredExpr::with_reactive(call_expr, ret_ty, reactive));
+                        return self.lower_method_builtin(
+                            recv,
+                            is_opt_recv,
+                            method,
+                            &call.arguments,
+                            op,
+                            ret_ty,
+                            diagnostics,
+                        );
                     }
                 }
                 if method == "toFixed" {
                     if !inner_recv_ty.is_numeric() {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
+                        return self.err(
+                            diagnostics,
                             call.span,
-                            "E0303",
                             format!(
                                 "`.toFixed()` requires a numeric receiver, got `{}`",
                                 self.ctx.schemas.display_type(recv.ty)
                             ),
-                        ));
-                        return None;
+                        );
                     }
                     let digits = if let Some(first_arg) = call.arguments.first() {
                         let Some(arg_expr) = first_arg.as_expression() else {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                            return self.err(
+                                diagnostics,
                                 first_arg.span(),
-                                "E0303",
                                 "`.toFixed()` does not support spread arguments",
-                            ));
-                            return None;
+                            );
                         };
                         match unwrap_parens(arg_expr) {
                             Expression::NumericLiteral(n)
@@ -1452,63 +1377,44 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                                 n.value as u8
                             }
                             _ => {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.src,
+                                return self.err(
+                                    diagnostics,
                                     arg_expr.span(),
-                                    "E0303",
                                     "`.toFixed()` requires a constant integer digit count between 0 and 20",
-                                ));
-                                return None;
+                                );
                             }
                         }
                     } else {
                         0
                     };
                     let recv_guard = is_opt_recv.then(|| recv.expr.clone());
-                    let val_f64 = promote_to_f64(recv.expr, inner_recv_ty);
                     let fmt_expr = IrExpr::FormatFixed {
-                        val: Box::new(val_f64),
+                        val: Box::new(promote_to_f64(recv.expr, inner_recv_ty)),
                         digits,
                     };
-                    if let Some(guard_expr) = recv_guard {
-                        let opt_str = self.option_of(IrType::Utf8Str);
-                        return Some(LoweredExpr::with_reactive(
-                            IrExpr::Ternary {
-                                cond: Box::new(IrExpr::IsSome(Box::new(guard_expr))),
-                                then_expr: Box::new(fmt_expr),
-                                else_expr: Box::new(IrExpr::ConstNull),
-                                ty: opt_str,
-                            },
-                            opt_str,
-                            recv.reactive_signals,
-                        ));
-                    }
-                    return Some(LoweredExpr::with_reactive(
+                    return Some(self.wrap_opt_guard(
+                        recv_guard,
                         fmt_expr,
                         IrType::Utf8Str,
                         recv.reactive_signals,
                     ));
                 }
 
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
+                self.err(
+                    diagnostics,
                     call.span,
-                    "E0303",
                     format!(
                         "method call `.{method}()` is not allowed in synchronous view or `@pure` paths"
                     ),
-                ));
-                None
+                )
             }
             Expression::Identifier(id) => {
                 if call.optional {
-                    diagnostics.push(FrontendDiagnostic::from_span(
-                        self.src,
+                    return self.err(
+                        diagnostics,
                         call.span,
-                        "E0303",
                         "optional function calls are not supported in synchronous view or `@pure` paths",
-                    ));
-                    return None;
+                    );
                 }
                 if let Some((op, ret_ty)) = match id.name.as_str() {
                     "Number" => Some((BuiltinOp::ToNumber, IrType::F64)),
@@ -1521,13 +1427,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     let mut reactive = BTreeSet::new();
                     if let Some(first_arg) = call.arguments.first() {
                         let Some(first) = first_arg.as_expression() else {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                            return self.err(
+                                diagnostics,
                                 first_arg.span(),
-                                "E0303",
                                 format!("`{}()` does not support spread arguments", id.name),
-                            ));
-                            return None;
+                            );
                         };
                         let lowered = self.lower_expr(first, diagnostics)?;
                         reactive.extend(lowered.reactive_signals);
@@ -1542,46 +1446,40 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 if let Some(fn_id) = self.lookup_pure_fn(id.name.as_str()) {
                     let pure = &self.ctx.pure_entries[fn_id.0 as usize];
                     if call.arguments.len() != pure.params.len() {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.src,
+                        return self.err(
+                            diagnostics,
                             call.span,
-                            "E0303",
                             format!(
                                 "`@pure` function `{}` expects {} argument(s), got {}",
                                 pure.name,
                                 pure.params.len(),
                                 call.arguments.len()
                             ),
-                        ));
-                        return None;
+                        );
                     }
                     let mut args = Vec::with_capacity(call.arguments.len());
                     let mut reactive_signals = BTreeSet::new();
                     for (idx, arg) in call.arguments.iter().enumerate() {
                         let Some(e) = arg.as_expression() else {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                            return self.err(
+                                diagnostics,
                                 arg.span(),
-                                "E0303",
                                 "spread arguments are not supported in `@pure` function calls",
-                            ));
-                            return None;
+                            );
                         };
                         let target_ty = pure.params[idx].ty;
                         if is_nullish_literal(unwrap_ts_wrappers(e)) {
                             if !matches!(target_ty, IrType::Option(_)) {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.src,
+                                return self.err(
+                                    diagnostics,
                                     e.span(),
-                                    "E0303",
                                     format!(
                                         "argument `{}` of `@pure` function `{}` is not nullable (expected `{}`)",
                                         pure.params[idx].name,
                                         pure.name,
                                         self.ctx.schemas.display_type(target_ty),
                                     ),
-                                ));
-                                return None;
+                                );
                             }
                             args.push(IrExpr::ConstNull);
                             continue;
@@ -1589,20 +1487,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         let lowered =
                             self.lower_expr_with_expected(e, Some(target_ty), diagnostics)?;
                         reactive_signals.extend(lowered.reactive_signals);
-                        let (expected_inner, compatible) = if let IrType::Option(inner_id) =
-                            target_ty
-                            && !matches!(lowered.ty, IrType::Option(_))
-                            && let Some(inner_ty) = self.ctx.schemas.resolve_type_id(inner_id)
-                        {
-                            (inner_ty, is_type_assignable(lowered.ty, inner_ty))
-                        } else {
-                            (target_ty, is_type_assignable(lowered.ty, target_ty))
-                        };
-                        if !compatible {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.src,
+                        let expected_inner = self.resolve_target_type(lowered.ty, target_ty);
+                        if !is_type_assignable(lowered.ty, expected_inner) {
+                            return self.err(
+                                diagnostics,
                                 e.span(),
-                                "E0303",
                                 format!(
                                     "argument `{}` of `@pure` function `{}` expected `{}`, got `{}`",
                                     pure.params[idx].name,
@@ -1610,8 +1499,7 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                                     self.ctx.schemas.display_type(target_ty),
                                     self.ctx.schemas.display_type(lowered.ty),
                                 ),
-                            ));
-                            return None;
+                            );
                         }
                         args.push(coerce_expr_to_type(
                             lowered.expr,
@@ -1630,26 +1518,20 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     ));
                 }
 
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
+                self.err(
+                    diagnostics,
                     call.span,
-                    "E0303",
                     format!(
                         "function `{}` is not marked `@pure` and cannot be called in synchronous view paths",
                         id.name
                     ),
-                ));
-                None
+                )
             }
-            _ => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
-                    call.span,
-                    "E0303",
-                    "unsupported call expression in synchronous view or `@pure` path",
-                ));
-                None
-            }
+            _ => self.err(
+                diagnostics,
+                call.span,
+                "unsupported call expression in synchronous view or `@pure` path",
+            ),
         }
     }
 
@@ -1658,7 +1540,7 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
         obj: LoweredExpr,
         prop_name: &str,
         optional: bool,
-        span: oxc_span::Span,
+        span: Span,
         diagnostics: &mut Vec<FrontendDiagnostic>,
     ) -> Option<LoweredExpr> {
         let (is_opt_obj, inner_ty) = match obj.ty {
@@ -1673,25 +1555,13 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 || (matches!(inner_ty, IrType::Map(_, _) | IrType::Set(_))
                     && prop_name == "size") =>
             {
-                if is_opt_obj {
-                    let opt_i32 = self.option_of(IrType::I32);
-                    Some(LoweredExpr::with_reactive(
-                        IrExpr::Ternary {
-                            cond: Box::new(IrExpr::IsSome(Box::new(obj.expr.clone()))),
-                            then_expr: Box::new(IrExpr::CollectionLen(Box::new(obj.expr))),
-                            else_expr: Box::new(IrExpr::ConstNull),
-                            ty: opt_i32,
-                        },
-                        opt_i32,
-                        obj.reactive_signals,
-                    ))
-                } else {
-                    Some(LoweredExpr::with_reactive(
-                        IrExpr::CollectionLen(Box::new(obj.expr)),
-                        IrType::I32,
-                        obj.reactive_signals,
-                    ))
-                }
+                let guard = is_opt_obj.then(|| obj.expr.clone());
+                Some(self.wrap_opt_guard(
+                    guard,
+                    IrExpr::CollectionLen(Box::new(obj.expr)),
+                    IrType::I32,
+                    obj.reactive_signals,
+                ))
             }
             IrType::Struct(sid) => {
                 if let Some(schema) = self.ctx.schemas.get_struct(sid) {
@@ -1701,56 +1571,48 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                         .enumerate()
                         .find(|(_, f)| f.name == prop_name)
                     {
-                        if is_opt_obj {
+                        let (expr, ty) = if is_opt_obj {
                             let res_ty = self.option_of(field.ty);
-                            return Some(LoweredExpr::with_reactive(
+                            (
                                 IrExpr::OptionalField {
                                     base: Box::new(obj.expr),
                                     field_idx: f_idx as u16,
                                     ty: res_ty,
                                 },
                                 res_ty,
-                                obj.reactive_signals,
-                            ));
-                        }
-                        return Some(LoweredExpr::with_reactive(
-                            IrExpr::Field {
-                                base: Box::new(obj.expr),
-                                field_idx: f_idx as u16,
-                                ty: field.ty,
-                            },
-                            field.ty,
-                            obj.reactive_signals,
-                        ));
+                            )
+                        } else {
+                            (
+                                IrExpr::Field {
+                                    base: Box::new(obj.expr),
+                                    field_idx: f_idx as u16,
+                                    ty: field.ty,
+                                },
+                                field.ty,
+                            )
+                        };
+                        return Some(LoweredExpr::with_reactive(expr, ty, obj.reactive_signals));
                     }
-                    diagnostics.push(FrontendDiagnostic::from_span(
-                        self.src,
+                    return self.err(
+                        diagnostics,
                         span,
-                        "E0303",
                         format!("unknown field `{prop_name}` on struct `{}`", schema.name),
-                    ));
-                    return None;
+                    );
                 }
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
+                self.err(
+                    diagnostics,
                     span,
-                    "E0303",
                     format!("unknown field `{prop_name}` on struct schema #{sid}"),
-                ));
-                None
+                )
             }
-            other => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
-                    span,
-                    "E0303",
-                    format!(
-                        "property `.{prop_name}` is not supported on type `{}` in view expression",
-                        self.ctx.schemas.display_type(other),
-                    ),
-                ));
-                None
-            }
+            other => self.err(
+                diagnostics,
+                span,
+                format!(
+                    "property `.{prop_name}` is not supported on type `{}` in view expression",
+                    self.ctx.schemas.display_type(other),
+                ),
+            ),
         }
     }
 
@@ -1759,7 +1621,7 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
         object: &Expression<'_>,
         index_expr: &Expression<'_>,
         optional: bool,
-        span: oxc_span::Span,
+        span: Span,
         diagnostics: &mut Vec<FrontendDiagnostic>,
     ) -> Option<LoweredExpr> {
         let base = self.lower_expr(object, diagnostics)?;
@@ -1781,13 +1643,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     _ => None,
                 };
                 let Some(i) = const_i else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
-                        self.src,
+                    return self.err(
+                        diagnostics,
                         span,
-                        "E0303",
                         "tuple indexing requires a constant non-negative integer index",
-                    ));
-                    return None;
+                    );
                 };
                 let elem_ty = self
                     .ctx
@@ -1796,13 +1656,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                     .and_then(|t| t.elements.get(i).copied())
                     .and_then(|tid| self.ctx.schemas.resolve_type_id(tid));
                 let Some(elem_ty) = elem_ty else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
-                        self.src,
+                    return self.err(
+                        diagnostics,
                         span,
-                        "E0303",
                         format!("tuple index `{i}` is out of bounds"),
-                    ));
-                    return None;
+                    );
                 };
                 if is_opt_base {
                     self.option_of(elem_ty)
@@ -1814,16 +1672,14 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
             IrType::Map(_, val_id) => IrType::Option(val_id),
             IrType::Utf8Str | IrType::TrustedHtml => self.option_of(IrType::Utf8Str),
             other => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
+                return self.err(
+                    diagnostics,
                     span,
-                    "E0303",
                     format!(
                         "indexing is not supported on type `{}` in view expression",
                         self.ctx.schemas.display_type(other),
                     ),
-                ));
-                return None;
+                );
             }
         };
 
@@ -1879,15 +1735,11 @@ impl<'a, 'b> ExprLowerCtx<'a, 'b> {
                 };
                 Some(LoweredExpr { ty, ..inner })
             }
-            ChainElement::PrivateFieldExpression(pf) => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.src,
-                    pf.span,
-                    "E0303",
-                    "private field access is not supported in view expressions",
-                ));
-                None
-            }
+            ChainElement::PrivateFieldExpression(pf) => self.err(
+                diagnostics,
+                pf.span,
+                "private field access is not supported in view expressions",
+            ),
         }
     }
 
@@ -1924,6 +1776,16 @@ enum AsTargetKind {
     Const,
     Compatible { expected: IrType, nullable: bool },
     Unsupported,
+}
+
+fn widen_numeric(a: IrType, b: IrType) -> IrType {
+    if a == IrType::F64 || b == IrType::F64 {
+        IrType::F64
+    } else if a == IrType::I64 || b == IrType::I64 {
+        IrType::I64
+    } else {
+        IrType::I32
+    }
 }
 
 fn classify_non_simple_as_target(module: &ParsedModule<'_>, ts_ty: &TSType<'_>) -> AsTargetKind {

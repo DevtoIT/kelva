@@ -561,23 +561,12 @@ async fn try_render_via_interp(
         .body(Bytes::new())
         .ok()?;
 
-    for (name, val) in req.headers() {
-        if *name == CONNECTION
-            || *name == ACCEPT_ENCODING
-            || name.as_str().eq_ignore_ascii_case(HEADER_DEV_PROPS)
-        {
-            continue;
-        }
-        backend_req.headers_mut().append(name.clone(), val.clone());
-    }
-    if !backend_req.headers().contains_key(HOST)
-        && let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{}", state.backend_port))
-    {
-        backend_req.headers_mut().insert(HOST, host);
-    }
-    backend_req
-        .headers_mut()
-        .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    copy_forward_headers(
+        req.headers(),
+        backend_req.headers_mut(),
+        state.backend_port,
+        true,
+    );
     backend_req.headers_mut().insert(
         HeaderName::from_static(HEADER_DEV_PROPS),
         HeaderValue::from_static("1"),
@@ -644,39 +633,38 @@ async fn try_render_via_interp(
     let wrap_view_root = !is_stream || swap_depth < layout_chain.len();
     let page_only_events = is_stream && swap_depth >= layout_chain.len();
 
+    let async_slots_opt =
+        (!payload.async_slot_props.is_empty()).then_some(&payload.async_slot_props);
     let (render_result, events_csv) = {
         let guard = state.interp.read().ok()?;
         let interp = guard.as_ref()?;
-        let rendered = interp
-            .render_route_at_depth(
-                &path,
+        let render_for = |route: &str| {
+            interp.render_route_at_depth_with_async(
+                route,
                 &payload.props,
                 &payload.layout_props,
+                async_slots_opt,
                 skip_layouts,
                 wrap_view_root,
                 frame_id,
                 effective_hash,
                 payload.layout_header.as_deref(),
             )
-            .or_else(|_| {
-                interp.render_route_at_depth(
+        };
+        let rendered = render_for(&path).or_else(|_| render_for(&payload.route_path));
+        let evs = interp
+            .route_events_csv_with_async(&path, page_only_events, async_slots_opt)
+            .or_else(|| {
+                interp.route_events_csv_with_async(
                     &payload.route_path,
-                    &payload.props,
-                    &payload.layout_props,
-                    skip_layouts,
-                    wrap_view_root,
-                    frame_id,
-                    effective_hash,
-                    payload.layout_header.as_deref(),
+                    page_only_events,
+                    async_slots_opt,
                 )
             });
-        let evs = interp
-            .route_events_csv(&path, page_only_events)
-            .or_else(|| interp.route_events_csv(&payload.route_path, page_only_events));
         (rendered, evs)
     };
 
-    let (rendered_html, kbp_frame) = match render_result {
+    let (rendered_html, kbp_frame, extra_frames) = match render_result {
         Ok(res) => res,
         Err(err) => {
             eprintln!("warning: dev IR interpreter failed for {path}: {err}");
@@ -702,6 +690,15 @@ async fn try_render_via_interp(
             frame_id,
             &kbp_frame,
         );
+        for (extra_fid, extra_kbp) in &extra_frames {
+            write_chunk(
+                &mut stream_body,
+                StreamChunkKind::KbpFrame,
+                0,
+                *extra_fid,
+                extra_kbp,
+            );
+        }
         write_chunk(&mut stream_body, StreamChunkKind::StreamEnd, 0, 0, &[]);
 
         let mut resp = Response::new(ChannelBody::full(stream_body));
@@ -762,6 +759,18 @@ async fn try_render_via_interp(
     doc.push_str("=\"0\">");
     doc.push_str(&b85);
     doc.push_str("</script><!--/kv-->");
+    for (extra_fid, extra_kbp) in &extra_frames {
+        let extra_b85 = encode_b85(extra_kbp);
+        doc.push_str("<script type=\"");
+        doc.push_str(KBP_SCRIPT_TYPE);
+        doc.push_str("\" ");
+        doc.push_str(ATTR_DELTA);
+        doc.push_str("=\"");
+        doc.push_str(&extra_fid.to_string());
+        doc.push_str("\">");
+        doc.push_str(&extra_b85);
+        doc.push_str("</script><!--/kv-->");
+    }
     doc.push_str(DEV_CLIENT_TAG);
     doc.push_str("</body></html>");
 
@@ -866,6 +875,29 @@ fn write_ascii_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+fn copy_forward_headers(
+    src: &http::HeaderMap,
+    dst: &mut http::HeaderMap,
+    backend_port: u16,
+    skip_dev_props: bool,
+) {
+    for (name, val) in src {
+        if *name == CONNECTION
+            || *name == ACCEPT_ENCODING
+            || (skip_dev_props && name.as_str().eq_ignore_ascii_case(HEADER_DEV_PROPS))
+        {
+            continue;
+        }
+        dst.append(name.clone(), val.clone());
+    }
+    if !dst.contains_key(HOST)
+        && let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{backend_port}"))
+    {
+        dst.insert(HOST, host);
+    }
+    dst.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+}
+
 async fn proxy_to_backend(req: Request<Incoming>, state: Arc<DevState>) -> Response<ChannelBody> {
     let method = req.method().clone();
     let is_head = method == Method::HEAD;
@@ -890,20 +922,12 @@ async fn proxy_to_backend(req: Request<Incoming>, state: Arc<DevState>) -> Respo
         return backend_unavailable_response(state.backend_port);
     };
 
-    for (name, val) in &orig_headers {
-        if *name == CONNECTION || *name == ACCEPT_ENCODING {
-            continue;
-        }
-        backend_req.headers_mut().append(name.clone(), val.clone());
-    }
-    if !backend_req.headers().contains_key(HOST)
-        && let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{}", state.backend_port))
-    {
-        backend_req.headers_mut().insert(HOST, host);
-    }
-    backend_req
-        .headers_mut()
-        .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    copy_forward_headers(
+        &orig_headers,
+        backend_req.headers_mut(),
+        state.backend_port,
+        false,
+    );
 
     let Some(backend_resp) = send_backend_request(state.backend_port, backend_req).await else {
         return backend_unavailable_response(state.backend_port);

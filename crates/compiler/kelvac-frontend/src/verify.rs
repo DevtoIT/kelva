@@ -58,6 +58,16 @@ pub(crate) fn reject_signal_in_async_boundary(
     );
 }
 
+fn push_pure_err(
+    src: &ModuleSource<'_>,
+    span: Span,
+    msg: impl Into<String>,
+    diagnostics: &mut Vec<FrontendDiagnostic>,
+) -> bool {
+    diagnostics.push(FrontendDiagnostic::from_span(src, span, "E0303", msg));
+    false
+}
+
 pub(crate) fn verify_pure_body_statements(
     src: &ModuleSource<'_>,
     stmts: &[Statement<'_>],
@@ -140,13 +150,12 @@ pub(crate) fn verify_pure_body_statements(
             | Statement::ContinueStatement(_)
             | Statement::EmptyStatement(_) => {}
             other => {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                ok &= push_pure_err(
                     src,
                     other.span(),
-                    "E0303",
                     "statement is not allowed in `@pure` function",
-                ));
-                ok = false;
+                    diagnostics,
+                );
             }
         }
     }
@@ -172,57 +181,44 @@ pub(crate) fn verify_pure_expr_constraints(
     diagnostics: &mut Vec<FrontendDiagnostic>,
 ) -> bool {
     match expr {
-        Expression::AwaitExpression(e) => {
-            diagnostics.push(FrontendDiagnostic::from_span(
-                src,
-                e.span,
-                "E0303",
-                "`await` is not allowed inside `@pure` functions",
-            ));
-            false
-        }
+        Expression::AwaitExpression(e) => push_pure_err(
+            src,
+            e.span,
+            "`await` is not allowed inside `@pure` functions",
+            diagnostics,
+        ),
         Expression::AssignmentExpression(e) => {
             verify_pure_assignment_target(src, &e.left, diagnostics)
                 & verify_pure_expr_constraints(src, &e.right, diagnostics)
         }
-        Expression::NewExpression(e) => {
-            diagnostics.push(FrontendDiagnostic::from_span(
-                src,
-                e.span,
-                "E0303",
-                "`new` is not allowed inside `@pure` functions",
-            ));
-            false
-        }
-        Expression::YieldExpression(e) => {
-            diagnostics.push(FrontendDiagnostic::from_span(
-                src,
-                e.span,
-                "E0303",
-                "`yield` is not allowed inside `@pure` functions",
-            ));
-            false
-        }
-        Expression::ImportExpression(e) => {
-            diagnostics.push(FrontendDiagnostic::from_span(
-                src,
-                e.span,
-                "E0303",
-                "dynamic `import()` is not allowed inside `@pure` functions",
-            ));
-            false
-        }
+        Expression::NewExpression(e) => push_pure_err(
+            src,
+            e.span,
+            "`new` is not allowed inside `@pure` functions",
+            diagnostics,
+        ),
+        Expression::YieldExpression(e) => push_pure_err(
+            src,
+            e.span,
+            "`yield` is not allowed inside `@pure` functions",
+            diagnostics,
+        ),
+        Expression::ImportExpression(e) => push_pure_err(
+            src,
+            e.span,
+            "dynamic `import()` is not allowed inside `@pure` functions",
+            diagnostics,
+        ),
         Expression::Identifier(id) if FORBIDDEN_PURE_GLOBALS.contains(&id.name.as_str()) => {
-            diagnostics.push(FrontendDiagnostic::from_span(
+            push_pure_err(
                 src,
                 id.span,
-                "E0303",
                 format!(
                     "browser global `{}` is not allowed inside `@pure` functions",
                     id.name
                 ),
-            ));
-            false
+                diagnostics,
+            )
         }
         Expression::ParenthesizedExpression(p) => {
             verify_pure_expr_constraints(src, &p.expression, diagnostics)
@@ -316,13 +312,12 @@ pub(crate) fn verify_pure_expr_constraints(
                         }
                     }
                     ObjectPropertyKind::MethodProperty(_) => {
-                        diagnostics.push(FrontendDiagnostic::from_span(
+                        ok &= push_pure_err(
                             src,
                             prop.span(),
-                            "E0303",
                             "object methods are not allowed inside `@pure` functions",
-                        ));
-                        ok = false;
+                            diagnostics,
+                        );
                     }
                 }
             }
@@ -356,16 +351,13 @@ pub(crate) fn verify_pure_expr_constraints(
             ok
         }
         Expression::ArrowFunctionExpression(f) => {
-            let mut ok = true;
-            if f.r#async {
-                diagnostics.push(FrontendDiagnostic::from_span(
+            let mut ok = !f.r#async
+                || push_pure_err(
                     src,
                     f.span,
-                    "E0303",
                     "`async` functions are not allowed inside `@pure` functions",
-                ));
-                ok = false;
-            }
+                    diagnostics,
+                );
             match &f.body {
                 ArrowFunctionBody::FunctionBody(body) => {
                     ok &= verify_pure_body_statements(src, &body.statements, diagnostics);
@@ -379,16 +371,13 @@ pub(crate) fn verify_pure_expr_constraints(
             ok
         }
         Expression::FunctionExpression(f) => {
-            let mut ok = true;
-            if f.r#async {
-                diagnostics.push(FrontendDiagnostic::from_span(
+            let mut ok = !f.r#async
+                || push_pure_err(
                     src,
                     f.span,
-                    "E0303",
                     "`async` functions are not allowed inside `@pure` functions",
-                ));
-                ok = false;
-            }
+                    diagnostics,
+                );
             if let Some(body) = &f.body {
                 ok &= verify_pure_body_statements(src, &body.statements, diagnostics);
             }

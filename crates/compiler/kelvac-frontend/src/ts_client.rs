@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use kelvac_ir::{
-    DiscoverOutput, IrEnumSchema, IrStructSchema, IrTupleSchema, IrType, IrUnionSchema,
-    ManifestEnumSchema, ManifestStructSchema, TypeId,
+    DiscoverOutput, IrEnumSchema, IrEnumVariant, IrStructSchema, IrTupleSchema, IrType,
+    IrUnionSchema, ManifestEnumSchema, ManifestStructSchema, TypeId,
 };
 
 pub fn emit_ts_rpc_client(discover: &DiscoverOutput) -> String {
@@ -22,31 +22,20 @@ pub fn emit_ts_rpc_client(discover: &DiscoverOutput) -> String {
     let unions = &discover.unions;
     let handle_tags = &discover.handle_tags;
 
-    let formatter = TsTypeFormatter {
+    let mut formatter = TsTypeFormatter {
         type_pool,
         structs_by_id: structs.iter().map(|s| (s.schema_id, s)).collect(),
         enums_by_id: enums.iter().map(|e| (e.schema_id, e)).collect(),
         tuples_by_id: tuples.iter().map(|t| (t.schema_id, t)).collect(),
         unions_by_id: unions.iter().map(|u| (u.schema_id, u)).collect(),
         handle_tags,
+        struct_ts_names: HashMap::new(),
+        enum_ts_names: HashMap::new(),
     };
 
     let mut core_types: BTreeSet<&'static str> = BTreeSet::new();
     let mut rpc_helpers: BTreeSet<&'static str> = BTreeSet::new();
     rpc_helpers.insert("callRpc");
-
-    for s in structs {
-        for f in &s.fields {
-            formatter.collect_core_type_imports(f.ty, &mut core_types);
-        }
-    }
-    for e in enums {
-        for v in &e.variants {
-            for f in &v.fields {
-                formatter.collect_core_type_imports(f.ty, &mut core_types);
-            }
-        }
-    }
 
     let mut rpc_schemas: Vec<(BTreeSet<u16>, BTreeSet<u16>)> =
         Vec::with_capacity(discover.rpcs.len());
@@ -67,6 +56,28 @@ pub fn emit_ts_rpc_client(discover: &DiscoverOutput) -> String {
         used_struct_ids.extend(&s_ids);
         used_enum_ids.extend(&e_ids);
         rpc_schemas.push((s_ids, e_ids));
+    }
+
+    let mut used_type_names: HashSet<String> = HashSet::new();
+    for s in structs {
+        if used_struct_ids.contains(&s.schema_id) {
+            for f in &s.fields {
+                formatter.collect_core_type_imports(f.ty, &mut core_types);
+            }
+            let ts_type_name = unique_ident(s.name.clone(), &mut used_type_names);
+            formatter.struct_ts_names.insert(s.schema_id, ts_type_name);
+        }
+    }
+    for e in enums {
+        if used_enum_ids.contains(&e.schema_id) {
+            for v in &e.variants {
+                for f in &v.fields {
+                    formatter.collect_core_type_imports(f.ty, &mut core_types);
+                }
+            }
+            let ts_type_name = unique_ident(e.name.clone(), &mut used_type_names);
+            formatter.enum_ts_names.insert(e.schema_id, ts_type_name);
+        }
     }
 
     out.push('\n');
@@ -105,7 +116,10 @@ pub fn emit_ts_rpc_client(discover: &DiscoverOutput) -> String {
         }
         for &eid in &used_enum_ids {
             if let Some(&schema) = formatter.enums_by_id.get(&eid) {
-                let manifest = ManifestEnumSchema::from_ir(schema, type_pool);
+                let manifest =
+                    ManifestEnumSchema::try_from_ir(schema, type_pool).unwrap_or_else(|err| {
+                        panic!("invalid enum schema in RPC client emission: {err}")
+                    });
                 let json = serde_json::to_string(&manifest).unwrap_or_else(|_| "{}".to_owned());
                 let _ = writeln!(out, "const _E_{eid} = {json};");
             }
@@ -113,8 +127,11 @@ pub fn emit_ts_rpc_client(discover: &DiscoverOutput) -> String {
     }
 
     for s in structs {
+        let Some(ts_struct_name) = formatter.struct_ts_names.get(&s.schema_id) else {
+            continue;
+        };
         out.push('\n');
-        let _ = writeln!(out, "export interface {} {{", s.name);
+        let _ = writeln!(out, "export interface {ts_struct_name} {{");
         for f in &s.fields {
             let fty = formatter.format(f.ty);
             let _ = writeln!(out, "\t{}: {fty};", f.name);
@@ -123,6 +140,9 @@ pub fn emit_ts_rpc_client(discover: &DiscoverOutput) -> String {
     }
 
     for e in enums {
+        let Some(ts_enum_name) = formatter.enum_ts_names.get(&e.schema_id) else {
+            continue;
+        };
         out.push('\n');
         let variants: Vec<String> = e
             .variants
@@ -145,7 +165,7 @@ pub fn emit_ts_rpc_client(discover: &DiscoverOutput) -> String {
         } else {
             variants.join(" | ")
         };
-        let _ = writeln!(out, "export type {} = {rhs};", e.name);
+        let _ = writeln!(out, "export type {ts_enum_name} = {rhs};");
     }
 
     let mut used_const_names: HashSet<String> = HashSet::new();
@@ -247,12 +267,56 @@ pub fn emit_ts_rpc_client(discover: &DiscoverOutput) -> String {
             args_rendered.join(", ")
         );
         out.push_str("}\n");
+        let _ = writeln!(out, "{ts_name}.rpcId = 0x{:08x};", rpc.rpc_id);
+        let _ = writeln!(
+            out,
+            "{ts_name}.formPath = '/_kv/rpc?id={:08x}';",
+            rpc.rpc_id
+        );
+        if let Some(form_decoder) = formatter.emit_form_data_decoder(&rpc.params) {
+            let _ = writeln!(out, "{ts_name}.decodeFormData = {form_decoder};");
+        }
     }
 
     out
 }
 
-fn to_camel_case(input: &str) -> String {
+fn is_form_scalar(ty: IrType) -> bool {
+    matches!(
+        ty,
+        IrType::Utf8Str
+            | IrType::Bool
+            | IrType::I32
+            | IrType::I64
+            | IrType::F64
+            | IrType::Timestamp
+    )
+}
+
+fn can_decode_form_field(ty: IrType, resolve_type: &impl Fn(TypeId) -> Option<IrType>) -> bool {
+    match ty {
+        _ if is_form_scalar(ty) => true,
+        IrType::Option(tid) | IrType::List(tid) => resolve_type(tid).is_some_and(is_form_scalar),
+        _ => false,
+    }
+}
+
+pub(crate) fn can_decode_form_data<'a>(
+    params: &[(String, IrType)],
+    resolve_type: impl Fn(TypeId) -> Option<IrType>,
+    get_struct: impl Fn(u16) -> Option<&'a IrStructSchema>,
+) -> bool {
+    params.iter().all(|(_, ty)| match *ty {
+        IrType::Struct(sid) => get_struct(sid).is_some_and(|s| {
+            s.fields
+                .iter()
+                .all(|f| can_decode_form_field(f.ty, &resolve_type))
+        }),
+        other => can_decode_form_field(other, &resolve_type),
+    })
+}
+
+pub(crate) fn to_camel_case(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut upper_next = false;
     for ch in input.chars() {
@@ -407,6 +471,8 @@ struct TsTypeFormatter<'a> {
     tuples_by_id: HashMap<u16, &'a IrTupleSchema>,
     unions_by_id: HashMap<u16, &'a IrUnionSchema>,
     handle_tags: &'a BTreeMap<u16, String>,
+    struct_ts_names: HashMap<u16, String>,
+    enum_ts_names: HashMap<u16, String>,
 }
 
 impl TsTypeFormatter<'_> {
@@ -423,6 +489,7 @@ impl TsTypeFormatter<'_> {
 
     fn format_inner(&self, ty: IrType, guard: &mut VisitGuard) -> String {
         match ty {
+            IrType::Unit => "void".to_owned(),
             IrType::Bool => "boolean".to_owned(),
             IrType::I32 => "i32".to_owned(),
             IrType::I64 => "i64".to_owned(),
@@ -483,13 +550,17 @@ impl TsTypeFormatter<'_> {
                 }
             }
             IrType::Struct(sid) => self
-                .structs_by_id
+                .struct_ts_names
                 .get(&sid)
-                .map_or_else(|| "unknown".to_owned(), |s| s.name.clone()),
+                .cloned()
+                .or_else(|| self.structs_by_id.get(&sid).map(|s| s.name.clone()))
+                .unwrap_or_else(|| "unknown".to_owned()),
             IrType::TaggedEnum(sid) => self
-                .enums_by_id
+                .enum_ts_names
                 .get(&sid)
-                .map_or_else(|| "unknown".to_owned(), |e| e.name.clone()),
+                .cloned()
+                .or_else(|| self.enums_by_id.get(&sid).map(|e| e.name.clone()))
+                .unwrap_or_else(|| "unknown".to_owned()),
             IrType::ServerHandle { schema_id, .. } => {
                 if let Some(tag) = self.handle_tags.get(&schema_id) {
                     format!("ServerHandle<'{}'>", escape_ts_single_quoted(tag))
@@ -562,7 +633,8 @@ impl TsTypeFormatter<'_> {
                     }
                 }
             }
-            IrType::Bool
+            IrType::Unit
+            | IrType::Bool
             | IrType::Utf8Str
             | IrType::Bytes
             | IrType::Timestamp
@@ -655,7 +727,8 @@ impl TsTypeFormatter<'_> {
         guard: &mut VisitGuard,
     ) {
         match ty {
-            IrType::Bool
+            IrType::Unit
+            | IrType::Bool
             | IrType::I32
             | IrType::I64
             | IrType::F64
@@ -754,7 +827,8 @@ impl TsTypeFormatter<'_> {
 
     fn format_rpc_field_value(&self, expr: &str, ty: IrType, guard: &mut VisitGuard) -> String {
         match ty {
-            IrType::Bool
+            IrType::Unit
+            | IrType::Bool
             | IrType::I32
             | IrType::I64
             | IrType::F64
@@ -885,7 +959,7 @@ impl TsTypeFormatter<'_> {
                 if !guard.unions.insert(sid) {
                     return name.to_owned();
                 }
-                let mut branches: Vec<(String, String)> = Vec::new();
+                let mut branches: Vec<((u8, usize, u8), String, String)> = Vec::new();
                 for &tid in &schema.variants {
                     let Some(&vt) = self.type_pool.get(tid.0 as usize) else {
                         continue;
@@ -894,16 +968,36 @@ impl TsTypeFormatter<'_> {
                     if wrapped == name {
                         continue;
                     }
-                    if let Some(cond) = self.union_variant_guard(name, vt) {
-                        branches.push((cond, wrapped));
+                    if let IrType::TaggedEnum(eid) = vt
+                        && let Some(e) = self.enums_by_id.get(&eid)
+                        && !e.variants.is_empty()
+                    {
+                        let tag_key = escape_ts_single_quoted(&e.tag_field);
+                        for v in &e.variants {
+                            let req_count = 1 + v
+                                .fields
+                                .iter()
+                                .filter(|f| !matches!(f.ty, IrType::Option(_)))
+                                .count();
+                            let mut parts = Self::shallow_plain_object_checks(name);
+                            parts.push(self.shallow_enum_variant_guard(name, &tag_key, v, 0));
+                            branches.push((
+                                (4, usize::MAX - req_count, 0),
+                                parts.join(" && "),
+                                wrapped.clone(),
+                            ));
+                        }
+                    } else if let Some(cond) = self.union_variant_guard(name, vt) {
+                        branches.push((self.union_variant_specificity_rank(vt), cond, wrapped));
                     }
                 }
                 guard.unions.remove(&sid);
                 if branches.is_empty() {
                     return name.to_owned();
                 }
+                branches.sort_by_key(|(rank, _, _)| *rank);
                 let mut expr = name.to_owned();
-                for (cond, wrapped) in branches.into_iter().rev() {
+                for (_, cond, wrapped) in branches.into_iter().rev() {
                     expr = format!("{cond} ? {wrapped} : {expr}");
                 }
                 expr
@@ -912,21 +1006,264 @@ impl TsTypeFormatter<'_> {
         }
     }
 
-    fn union_variant_guard(&self, name: &str, ty: IrType) -> Option<String> {
+    fn union_variant_specificity_rank(&self, ty: IrType) -> (u8, usize, u8) {
         match ty {
-            IrType::I32 | IrType::F64 => Some(format!("typeof {name} === 'number'")),
-            IrType::I64 => Some(format!("typeof {name} === 'bigint'")),
-            IrType::List(_) | IrType::Tuple(_) => Some(format!("Array.isArray({name})")),
-            IrType::Map(_, _) => Some(format!("{name} instanceof Map")),
-            IrType::Set(_) => Some(format!("{name} instanceof Set")),
-            IrType::TaggedEnum(eid) => self.enums_by_id.get(&eid).map(|e| {
-                format!(
-                    "typeof {name} === 'object' && {name} !== null && '{}' in {name}",
-                    escape_ts_single_quoted(&e.tag_field)
-                )
-            }),
-            IrType::Struct(_) => Some(format!(
-                "typeof {name} === 'object' && {name} !== null && !Array.isArray({name}) && !({name} instanceof Map) && !({name} instanceof Set) && !({name} instanceof Date) && !({name} instanceof Uint8Array)"
+            IrType::Bool
+            | IrType::I32
+            | IrType::F64
+            | IrType::I64
+            | IrType::Utf8Str
+            | IrType::TrustedHtml
+            | IrType::Timestamp
+            | IrType::Bytes
+            | IrType::ServerHandle { .. }
+            | IrType::Unit => (0, 0, 0),
+            IrType::Tuple(sid) => {
+                let arity = self.tuples_by_id.get(&sid).map_or(0, |t| t.elements.len());
+                (1, usize::MAX - arity, 0)
+            }
+            IrType::List(_) => (2, 0, 0),
+            IrType::Map(_, _) | IrType::Set(_) => (3, 0, 0),
+            IrType::TaggedEnum(eid) => {
+                let min_req = self.enums_by_id.get(&eid).map_or(1, |e| {
+                    e.variants
+                        .iter()
+                        .map(|v| {
+                            1 + v
+                                .fields
+                                .iter()
+                                .filter(|f| !matches!(f.ty, IrType::Option(_)))
+                                .count()
+                        })
+                        .min()
+                        .unwrap_or(1)
+                });
+                (4, usize::MAX - min_req, 0)
+            }
+            IrType::Struct(sid) => {
+                let req_count = self.structs_by_id.get(&sid).map_or(0, |s| {
+                    s.fields
+                        .iter()
+                        .filter(|f| !matches!(f.ty, IrType::Option(_)))
+                        .count()
+                });
+                (4, usize::MAX - req_count, 1)
+            }
+            IrType::Option(_) | IrType::Union(_) => (5, 0, 0),
+        }
+    }
+
+    fn shallow_plain_object_checks(expr: &str) -> Vec<String> {
+        vec![
+            format!("typeof {expr} === 'object'"),
+            format!("{expr} !== null"),
+            format!("!Array.isArray({expr})"),
+            format!("!({expr} instanceof Map)"),
+            format!("!({expr} instanceof Set)"),
+            format!("!({expr} instanceof Date)"),
+            format!("!({expr} instanceof Uint8Array)"),
+            format!("Object.getOwnPropertySymbols({expr}).length === 0"),
+        ]
+    }
+
+    fn shallow_enum_variant_guard(
+        &self,
+        expr: &str,
+        tag_key: &str,
+        variant: &IrEnumVariant,
+        depth: usize,
+    ) -> String {
+        let mut checks = vec![format!(
+            "({expr} as Record<string, unknown>)['{tag_key}'] === '{}'",
+            escape_ts_single_quoted(&variant.tag_value)
+        )];
+        for f in &variant.fields {
+            if matches!(f.ty, IrType::Option(_)) {
+                continue;
+            }
+            let key = escape_ts_single_quoted(&f.name);
+            checks.push(format!("'{key}' in {expr}"));
+            let fexpr = format!("({expr} as Record<string, unknown>)['{key}']");
+            if let Some(fg) = self.shallow_runtime_guard(&fexpr, f.ty, depth + 1) {
+                checks.push(format!("({fg})"));
+            }
+        }
+        if checks.len() == 1 {
+            checks.pop().unwrap()
+        } else {
+            format!("({})", checks.join(" && "))
+        }
+    }
+
+    fn shallow_runtime_guard(&self, expr: &str, ty: IrType, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        match ty {
+            IrType::Bool => Some(format!("typeof {expr} === 'boolean'")),
+            IrType::I32 | IrType::F64 => Some(format!("typeof {expr} === 'number'")),
+            IrType::I64 => Some(format!("typeof {expr} === 'bigint'")),
+            IrType::Utf8Str => Some(format!("typeof {expr} === 'string'")),
+            IrType::Timestamp => Some(format!("{expr} instanceof Date")),
+            IrType::Bytes => Some(format!("{expr} instanceof Uint8Array")),
+            IrType::Map(_, _) => Some(format!("{expr} instanceof Map")),
+            IrType::Set(_) => Some(format!("{expr} instanceof Set")),
+            IrType::Option(tid) => {
+                let inner = *self.type_pool.get(tid.0 as usize)?;
+                let ig = self.shallow_runtime_guard(expr, inner, depth + 1)?;
+                Some(format!(
+                    "({expr} === null || {expr} === undefined || ({ig}))"
+                ))
+            }
+            IrType::Tuple(sid) => {
+                let schema = self.tuples_by_id.get(&sid)?;
+                let mut parts = vec![
+                    format!("Array.isArray({expr})"),
+                    format!("{expr}.length === {}", schema.elements.len()),
+                ];
+                for (idx, &etid) in schema.elements.iter().enumerate() {
+                    if let Some(&ety) = self.type_pool.get(etid.0 as usize) {
+                        let elem_expr = format!("{expr}[{idx}]");
+                        if let Some(eg) = self.shallow_runtime_guard(&elem_expr, ety, depth + 1) {
+                            parts.push(eg);
+                        }
+                    }
+                }
+                Some(parts.join(" && "))
+            }
+            IrType::List(tid) => {
+                let elem_ty = self.type_pool.get(tid.0 as usize).copied();
+                if let Some(ety) = elem_ty
+                    && let Some(eg) = self.shallow_runtime_guard("_el", ety, depth + 1)
+                {
+                    Some(format!(
+                        "Array.isArray({expr}) && {expr}.every((_el) => {eg})"
+                    ))
+                } else {
+                    Some(format!("Array.isArray({expr})"))
+                }
+            }
+            IrType::TaggedEnum(eid) => {
+                let e = self.enums_by_id.get(&eid)?;
+                let tag_key = escape_ts_single_quoted(&e.tag_field);
+                let mut parts = Self::shallow_plain_object_checks(expr);
+                if e.variants.is_empty() {
+                    parts.push(format!("'{tag_key}' in {expr}"));
+                } else {
+                    let variant_checks: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| self.shallow_enum_variant_guard(expr, &tag_key, v, depth))
+                        .collect();
+                    parts.push(format!("({})", variant_checks.join(" || ")));
+                }
+                Some(parts.join(" && "))
+            }
+            IrType::Struct(sid) => {
+                let schema = self.structs_by_id.get(&sid)?;
+                let mut parts = Self::shallow_plain_object_checks(expr);
+                for f in &schema.fields {
+                    if matches!(f.ty, IrType::Option(_)) {
+                        continue;
+                    }
+                    let key = escape_ts_single_quoted(&f.name);
+                    parts.push(format!("'{key}' in {expr}"));
+                    let fexpr = format!("({expr} as Record<string, unknown>)['{key}']");
+                    if let Some(fg) = self.shallow_runtime_guard(&fexpr, f.ty, depth + 1) {
+                        parts.push(format!("({fg})"));
+                    }
+                }
+                Some(parts.join(" && "))
+            }
+            _ => None,
+        }
+    }
+
+    fn union_variant_guard(&self, name: &str, ty: IrType) -> Option<String> {
+        self.shallow_runtime_guard(name, ty, 0)
+    }
+
+    fn emit_form_data_decoder(&self, params: &[(String, IrType)]) -> Option<String> {
+        if params.is_empty() {
+            return Some("(_fd: FormData): [] => []".to_owned());
+        }
+        let mut ts_types = Vec::with_capacity(params.len());
+        let mut decoders = Vec::with_capacity(params.len());
+        for (pname, pty) in params {
+            ts_types.push(self.format(*pty));
+            decoders.push(self.emit_param_form_decoder(pname, *pty)?);
+        }
+        Some(format!(
+            "(fd: FormData): [{}] => [{}]",
+            ts_types.join(", "),
+            decoders.join(", ")
+        ))
+    }
+
+    fn emit_param_form_decoder(&self, pname: &str, ty: IrType) -> Option<String> {
+        if let IrType::Struct(sid) = ty {
+            let schema = self.structs_by_id.get(&sid)?;
+            let mut field_parts = Vec::with_capacity(schema.fields.len());
+            for f in &schema.fields {
+                let f_dec = self.emit_form_field_decoder(&f.name, Some(pname), f.ty)?;
+                field_parts.push(format!("{}: {f_dec}", f.name));
+            }
+            return Some(if field_parts.is_empty() {
+                "{}".to_owned()
+            } else {
+                format!("{{ {} }}", field_parts.join(", "))
+            });
+        }
+        self.emit_form_field_decoder(pname, None, ty)
+    }
+
+    fn emit_form_field_decoder(
+        &self,
+        field_name: &str,
+        prefix: Option<&str>,
+        ty: IrType,
+    ) -> Option<String> {
+        match ty {
+            _ if is_form_scalar(ty) => {
+                let getter = form_get_single_expr(field_name, prefix);
+                let conv = Self::emit_scalar_form_conv("_v", ty)?;
+                Some(format!("((_v) => {conv})({getter})"))
+            }
+            IrType::Option(tid) => {
+                let inner = *self.type_pool.get(tid.0 as usize)?;
+                let getter = form_get_single_expr(field_name, prefix);
+                let conv = Self::emit_scalar_form_conv("_v", inner)?;
+                Some(format!(
+                    "((_v) => _v === null || _v === '' ? null : {conv})({getter})"
+                ))
+            }
+            IrType::List(tid) => {
+                let inner = *self.type_pool.get(tid.0 as usize)?;
+                let getter = form_get_all_expr(field_name, prefix);
+                let conv = Self::emit_scalar_form_conv("_v", inner)?;
+                Some(format!("{getter}.map((_v) => {conv})"))
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_scalar_form_conv(var: &str, ty: IrType) -> Option<String> {
+        match ty {
+            IrType::Utf8Str => Some(format!("typeof {var} === 'string' ? {var} : ''")),
+            IrType::Bool => Some(format!(
+                "{var} !== null && typeof {var} === 'string' && !['', 'false', '0', 'off'].includes({var}.trim())"
+            )),
+            IrType::I32 => Some(format!(
+                "((Number(typeof {var} === 'string' ? {var} : 0) | 0) as i32)"
+            )),
+            IrType::I64 => Some(format!(
+                "(BigInt(typeof {var} === 'string' && {var}.trim() !== '' ? {var} : 0) as i64)"
+            )),
+            IrType::F64 => Some(format!(
+                "(Number(typeof {var} === 'string' ? {var} : 0) as f64)"
+            )),
+            IrType::Timestamp => Some(format!(
+                "new Date(typeof {var} !== 'string' || {var}.trim() === '' ? 0 : (Number.isFinite(Number({var})) ? Number({var}) : {var}))"
             )),
             _ => None,
         }
@@ -1013,5 +1350,246 @@ const fn rpc_num_helper(ty: IrType) -> Option<&'static str> {
         IrType::I64 => Some("rpcI64"),
         IrType::F64 => Some("rpcF64"),
         _ => None,
+    }
+}
+
+fn camel_to_snake(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for (idx, ch) in input.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn candidate_form_keys(name: &str, prefix: Option<&str>) -> Vec<String> {
+    let mut keys = Vec::new();
+    let camel = to_camel_case(name);
+    let snake = camel_to_snake(&camel);
+    if let Some(p) = prefix {
+        let p_camel = to_camel_case(p);
+        for candidate in [
+            format!("{p}.{name}"),
+            format!("{p_camel}.{camel}"),
+            format!("{p}.{snake}"),
+        ] {
+            if !keys.contains(&candidate) {
+                keys.push(candidate);
+            }
+        }
+    }
+    for candidate in [name.to_owned(), camel, snake] {
+        if !keys.contains(&candidate) {
+            keys.push(candidate);
+        }
+    }
+    keys
+}
+
+fn form_get_single_expr(name: &str, prefix: Option<&str>) -> String {
+    let keys = candidate_form_keys(name, prefix);
+    let gets: Vec<String> = keys
+        .into_iter()
+        .map(|k| format!("fd.get('{}')", escape_ts_single_quoted(&k)))
+        .collect();
+    gets.join(" ?? ")
+}
+
+fn form_get_all_expr(name: &str, prefix: Option<&str>) -> String {
+    let keys = candidate_form_keys(name, prefix);
+    if keys.len() == 1 {
+        return format!("fd.getAll('{}')", escape_ts_single_quoted(&keys[0]));
+    }
+    let mut expr = format!(
+        "fd.getAll('{}')",
+        escape_ts_single_quoted(keys.last().unwrap())
+    );
+    for k in keys[..keys.len() - 1].iter().rev() {
+        let esc = escape_ts_single_quoted(k);
+        expr = format!("(fd.has('{esc}') ? fd.getAll('{esc}') : {expr})");
+    }
+    expr
+}
+
+#[cfg(test)]
+mod tests {
+    use kelvac_ir::{IrRpcEndpoint, IrStructField};
+
+    use super::*;
+
+    #[test]
+    fn tagged_enum_and_struct_union_guards_check_required_fields_and_rank_by_specificity() {
+        let discover = DiscoverOutput {
+            type_pool: vec![IrType::TaggedEnum(0), IrType::Struct(1)],
+            enums: vec![IrEnumSchema {
+                schema_id: 0,
+                name: "Action".to_owned(),
+                tag_field: "kind".to_owned(),
+                variants: vec![
+                    IrEnumVariant {
+                        name: "Reset".to_owned(),
+                        tag_value: "reset".to_owned(),
+                        byte_size: 0,
+                        align: 1,
+                        fields: vec![],
+                    },
+                    IrEnumVariant {
+                        name: "Move".to_owned(),
+                        tag_value: "move".to_owned(),
+                        byte_size: 8,
+                        align: 4,
+                        fields: vec![
+                            IrStructField {
+                                name: "a".to_owned(),
+                                ty: IrType::I32,
+                                byte_offset: 0,
+                            },
+                            IrStructField {
+                                name: "b".to_owned(),
+                                ty: IrType::I32,
+                                byte_offset: 4,
+                            },
+                        ],
+                    },
+                ],
+            }],
+            structs: vec![IrStructSchema {
+                schema_id: 1,
+                name: "Payload".to_owned(),
+                byte_size: 16,
+                align: 8,
+                fields: vec![
+                    IrStructField {
+                        name: "kind".to_owned(),
+                        ty: IrType::Utf8Str,
+                        byte_offset: 0,
+                    },
+                    IrStructField {
+                        name: "a".to_owned(),
+                        ty: IrType::I32,
+                        byte_offset: 8,
+                    },
+                ],
+            }],
+            unions: vec![IrUnionSchema {
+                schema_id: 2,
+                name: "ActionOrPayload".to_owned(),
+                variants: vec![TypeId(0), TypeId(1)],
+            }],
+            rpcs: vec![IrRpcEndpoint {
+                rpc_id: 1,
+                name: "send".to_owned(),
+                source_file: "src/main.rs".to_owned(),
+                source_symbol: None,
+                params: vec![("item".to_owned(), IrType::Union(2))],
+                ret_ty: IrType::Unit,
+            }],
+            ..DiscoverOutput::default()
+        };
+
+        let out = emit_ts_rpc_client(&discover);
+
+        // Move variant (3 required fields: kind, a, b) must check required fields and appear
+        // before Payload struct (2 required fields: kind, a), which must appear before Reset
+        // variant (1 required field: kind).
+        let move_pos = out
+            .find("(item as Record<string, unknown>)['kind'] === 'move'")
+            .expect("move variant guard");
+        let struct_pos = out.find("rpcStruct(1, item)").expect("struct branch");
+        let reset_pos = out
+            .find("(item as Record<string, unknown>)['kind'] === 'reset'")
+            .expect("reset variant guard");
+
+        assert!(
+            move_pos < struct_pos,
+            "3-field enum variant should precede 2-field struct:\n{out}"
+        );
+        assert!(
+            struct_pos < reset_pos,
+            "2-field struct should precede 1-field enum variant:\n{out}"
+        );
+
+        let move_guard = &out[move_pos..struct_pos];
+        assert!(
+            move_guard.contains("'a' in item"),
+            "enum variant guard must check required field a:\n{move_guard}"
+        );
+        assert!(
+            move_guard.contains("'b' in item"),
+            "enum variant guard must check required field b:\n{move_guard}"
+        );
+    }
+
+    #[test]
+    fn tagged_enum_wins_equal_required_field_tie_with_required_field_guard() {
+        let discover = DiscoverOutput {
+            type_pool: vec![IrType::TaggedEnum(0), IrType::Struct(1)],
+            enums: vec![IrEnumSchema {
+                schema_id: 0,
+                name: "Event".to_owned(),
+                tag_field: "kind".to_owned(),
+                variants: vec![IrEnumVariant {
+                    name: "Click".to_owned(),
+                    tag_value: "click".to_owned(),
+                    byte_size: 4,
+                    align: 4,
+                    fields: vec![IrStructField {
+                        name: "x".to_owned(),
+                        ty: IrType::I32,
+                        byte_offset: 0,
+                    }],
+                }],
+            }],
+            structs: vec![IrStructSchema {
+                schema_id: 1,
+                name: "Record".to_owned(),
+                byte_size: 16,
+                align: 8,
+                fields: vec![
+                    IrStructField {
+                        name: "kind".to_owned(),
+                        ty: IrType::Utf8Str,
+                        byte_offset: 0,
+                    },
+                    IrStructField {
+                        name: "y".to_owned(),
+                        ty: IrType::I32,
+                        byte_offset: 8,
+                    },
+                ],
+            }],
+            unions: vec![IrUnionSchema {
+                schema_id: 2,
+                name: "EventOrRecord".to_owned(),
+                variants: vec![TypeId(0), TypeId(1)],
+            }],
+            rpcs: vec![IrRpcEndpoint {
+                rpc_id: 2,
+                name: "log".to_owned(),
+                source_file: "src/main.rs".to_owned(),
+                source_symbol: None,
+                params: vec![("item".to_owned(), IrType::Union(2))],
+                ret_ty: IrType::Unit,
+            }],
+            ..DiscoverOutput::default()
+        };
+
+        let out = emit_ts_rpc_client(&discover);
+        let enum_pos = out.find("rpcEnum(0, item)").expect("enum branch");
+        let struct_pos = out.find("rpcStruct(1, item)").expect("struct branch");
+        assert!(
+            enum_pos < struct_pos,
+            "TaggedEnum should win ties over Struct:\n{out}"
+        );
+        assert!(
+            out[..enum_pos].contains("'x' in item"),
+            "TaggedEnum guard must verify required field x so Struct values with kind==='click' fall through:\n{out}"
+        );
     }
 }

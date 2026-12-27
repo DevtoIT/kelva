@@ -156,6 +156,156 @@ impl<'a> SchemaRegistry<'a> {
         }
     }
 
+    pub(crate) fn create_named_struct_schema(
+        &mut self,
+        name: String,
+        resolved_fields: &[(String, IrType)],
+    ) -> Option<u16> {
+        if self.next_schema_id == u16::MAX {
+            return None;
+        }
+        let schema_id = self.alloc_schema_id();
+        let (fields, byte_size, align) =
+            layout_struct_fields(resolved_fields, &self.type_pool.borrow());
+        self.structs.push(IrStructSchema {
+            schema_id,
+            name,
+            byte_size,
+            align,
+            fields,
+        });
+        Some(schema_id)
+    }
+
+    pub(crate) fn merge_async_component_props(
+        &mut self,
+        module_id: ModuleId,
+        comp_name: &str,
+        loaded_ts: Option<&'a TSType<'a>>,
+        input_ts: Option<&'a TSType<'a>>,
+        diagnostics: &mut Vec<FrontendDiagnostic>,
+    ) -> (u16, IrType, HashSet<String>) {
+        let loaded_hint = format!("{comp_name}LoadedProps");
+        let loaded_sid = if let Some(ts) = loaded_ts {
+            match self.resolve_ts_type(module_id, ts, Some(&loaded_hint), diagnostics) {
+                Some(IrType::Struct(sid)) => sid,
+                Some(other) => {
+                    self.push_error(
+                        module_id,
+                        ts.span(),
+                        "E0304",
+                        format!(
+                            "async component `{comp_name}` loaded props must be an object/interface type, found `{}`",
+                            self.display_type(other)
+                        ),
+                        diagnostics,
+                    );
+                    self.empty_props_schema()
+                }
+                None => self.empty_props_schema(),
+            }
+        } else {
+            self.empty_props_schema()
+        };
+
+        let is_empty_record = input_ts.is_some_and(is_record_never_type);
+        let input_sid = if is_empty_record {
+            None
+        } else if let Some(ts) = input_ts {
+            let input_hint = format!("{comp_name}Args");
+            match self.resolve_ts_type(module_id, ts, Some(&input_hint), diagnostics) {
+                Some(IrType::Struct(sid)) => Some(sid),
+                Some(other) => {
+                    self.push_error(
+                        module_id,
+                        ts.span(),
+                        "E0304",
+                        format!(
+                            "async component `{comp_name}` input props must be an object/interface type, found `{}`",
+                            self.display_type(other)
+                        ),
+                        diagnostics,
+                    );
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let Some(in_sid) = input_sid else {
+            return (loaded_sid, IrType::Struct(loaded_sid), HashSet::new());
+        };
+        let input_fields: Vec<(String, IrType)> = self
+            .get_struct(in_sid)
+            .map_or_default(|s| s.fields.iter().map(|f| (f.name.clone(), f.ty)).collect());
+        let input_slots = self.get_struct_slot_props(in_sid).to_vec();
+        let input_handlers = self.get_struct_handler_props(in_sid).to_vec();
+        let input_names: HashSet<String> = input_fields.iter().map(|(n, _)| n.clone()).collect();
+
+        if input_fields.is_empty() && input_slots.is_empty() && input_handlers.is_empty() {
+            return (loaded_sid, IrType::Struct(loaded_sid), input_names);
+        }
+
+        let mut merged_fields: Vec<(String, IrType)> = self
+            .get_struct(loaded_sid)
+            .map_or_default(|s| s.fields.iter().map(|f| (f.name.clone(), f.ty)).collect());
+        let mut slot_props = self.get_struct_slot_props(loaded_sid).to_vec();
+        let handler_props = {
+            let mut hp = self.get_struct_handler_props(loaded_sid).to_vec();
+            for h in input_handlers {
+                if !hp.contains(&h) {
+                    hp.push(h);
+                }
+            }
+            hp
+        };
+
+        for s in input_slots {
+            if !slot_props.contains(&s) {
+                slot_props.push(s);
+            }
+        }
+        let err_span = input_ts
+            .or(loaded_ts)
+            .map_or(Span::default(), GetSpan::span);
+        for (fname, fty) in input_fields {
+            if merged_fields.iter().any(|(n, _)| *n == fname) {
+                self.push_error(
+                    module_id,
+                    err_span,
+                    "E0304",
+                    format!(
+                        "async component `{comp_name}` prop `{fname}` cannot be declared in both loaded props and input props"
+                    ),
+                    diagnostics,
+                );
+            } else {
+                merged_fields.push((fname, fty));
+            }
+        }
+
+        let Some(merged_sid) =
+            self.create_named_struct_schema(format!("{comp_name}Props"), &merged_fields)
+        else {
+            self.push_error(
+                module_id,
+                err_span,
+                "E0201",
+                "schema ID limit exceeded (maximum 65,534 boundary schemas per build)".to_owned(),
+                diagnostics,
+            );
+            return (loaded_sid, IrType::Struct(loaded_sid), input_names);
+        };
+        self.set_struct_special_props(merged_sid, slot_props, handler_props);
+        (merged_sid, IrType::Struct(merged_sid), input_names)
+    }
+
+    pub(crate) fn get_enum(&self, schema_id: u16) -> Option<&IrEnumSchema> {
+        self.enums.iter().find(|e| e.schema_id == schema_id)
+    }
+
     pub(crate) fn get_tuple(&self, schema_id: u16) -> Option<&IrTupleSchema> {
         self.tuples.iter().find(|t| t.schema_id == schema_id)
     }
@@ -381,11 +531,23 @@ impl<'a> SchemaRegistry<'a> {
         ts_ty: &'a TSType<'a>,
         diagnostics: &mut Vec<FrontendDiagnostic>,
     ) -> Option<IrType> {
+        if matches!(
+            ts_ty,
+            TSType::TSVoidKeyword(_) | TSType::TSUndefinedKeyword(_)
+        ) {
+            return Some(IrType::Unit);
+        }
         if let TSType::TSTypeReference(tr) = ts_ty
             && type_name_ident(&tr.type_name) == Some("Promise")
             && let Some(args) = &tr.type_arguments
             && let Some(first) = args.params.first()
         {
+            if matches!(
+                first,
+                TSType::TSVoidKeyword(_) | TSType::TSUndefinedKeyword(_)
+            ) {
+                return Some(IrType::Unit);
+            }
             return self.resolve_ts_type(module_id, first, None, diagnostics);
         }
         self.resolve_ts_type(module_id, ts_ty, None, diagnostics)
@@ -509,9 +671,9 @@ impl<'a> SchemaRegistry<'a> {
             "Date" => return Some(IrType::Timestamp),
             "Uint8Array" => return Some(IrType::Bytes),
             "TrustedHtml" => return Some(IrType::TrustedHtml),
-            "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" => {
-                let Some(elem_ts) = tr.type_arguments.as_ref().and_then(|a| a.params.first())
-                else {
+            "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" | "Readonly" | "Partial"
+            | "Required" => {
+                let Some(arg_ts) = tr.type_arguments.as_ref().and_then(|a| a.params.first()) else {
                     self.push_error(
                         module_id,
                         tr.span,
@@ -521,94 +683,57 @@ impl<'a> SchemaRegistry<'a> {
                     );
                     return None;
                 };
-                let elem = self.resolve_ts_type(module_id, elem_ts, None, diagnostics)?;
-                let id = self.intern_type(elem);
-                return Some(if matches!(canonical, "Set" | "ReadonlySet") {
-                    IrType::Set(id)
+                return match canonical {
+                    "Readonly" => self.resolve_ts_type(module_id, arg_ts, hint_name, diagnostics),
+                    "Partial" | "Required" => self.resolve_partial_or_required(
+                        module_id,
+                        arg_ts,
+                        canonical == "Partial",
+                        tr.span,
+                        hint_name,
+                        diagnostics,
+                    ),
+                    _ => {
+                        let elem = self.resolve_ts_type(module_id, arg_ts, None, diagnostics)?;
+                        let id = self.intern_type(elem);
+                        Some(if matches!(canonical, "Set" | "ReadonlySet") {
+                            IrType::Set(id)
+                        } else {
+                            IrType::List(id)
+                        })
+                    }
+                };
+            }
+            "Map" | "ReadonlyMap" | "Record" | "Pick" | "Omit" => {
+                let args = tr.type_arguments.as_ref();
+                let (Some(a0), Some(a1)) = (
+                    args.and_then(|a| a.params.first()),
+                    args.and_then(|a| a.params.get(1)),
+                ) else {
+                    self.push_error(
+                        module_id,
+                        tr.span,
+                        "E0201",
+                        format!("`{canonical}` requires two type arguments"),
+                        diagnostics,
+                    );
+                    return None;
+                };
+                return if matches!(canonical, "Pick" | "Omit") {
+                    self.resolve_pick_or_omit(
+                        module_id,
+                        a0,
+                        a1,
+                        canonical == "Pick",
+                        tr.span,
+                        hint_name,
+                        diagnostics,
+                    )
                 } else {
-                    IrType::List(id)
-                });
-            }
-            "Map" | "ReadonlyMap" | "Record" => {
-                let args = tr.type_arguments.as_ref();
-                let (Some(k_ts), Some(v_ts)) = (
-                    args.and_then(|a| a.params.first()),
-                    args.and_then(|a| a.params.get(1)),
-                ) else {
-                    self.push_error(
-                        module_id,
-                        tr.span,
-                        "E0201",
-                        format!("`{canonical}` requires two type arguments"),
-                        diagnostics,
-                    );
-                    return None;
+                    let k = self.resolve_ts_type(module_id, a0, None, diagnostics)?;
+                    let v = self.resolve_ts_type(module_id, a1, None, diagnostics)?;
+                    Some(IrType::Map(self.intern_type(k), self.intern_type(v)))
                 };
-                let k = self.resolve_ts_type(module_id, k_ts, None, diagnostics)?;
-                let v = self.resolve_ts_type(module_id, v_ts, None, diagnostics)?;
-                let k_id = self.intern_type(k);
-                let v_id = self.intern_type(v);
-                return Some(IrType::Map(k_id, v_id));
-            }
-            "Readonly" => {
-                let Some(inner_ts) = tr.type_arguments.as_ref().and_then(|a| a.params.first())
-                else {
-                    self.push_error(
-                        module_id,
-                        tr.span,
-                        "E0201",
-                        "`Readonly` requires one type argument".to_owned(),
-                        diagnostics,
-                    );
-                    return None;
-                };
-                return self.resolve_ts_type(module_id, inner_ts, hint_name, diagnostics);
-            }
-            "Partial" | "Required" => {
-                let Some(inner_ts) = tr.type_arguments.as_ref().and_then(|a| a.params.first())
-                else {
-                    self.push_error(
-                        module_id,
-                        tr.span,
-                        "E0201",
-                        format!("`{canonical}` requires one type argument"),
-                        diagnostics,
-                    );
-                    return None;
-                };
-                return self.resolve_partial_or_required(
-                    module_id,
-                    inner_ts,
-                    canonical == "Partial",
-                    tr.span,
-                    hint_name,
-                    diagnostics,
-                );
-            }
-            "Pick" | "Omit" => {
-                let args = tr.type_arguments.as_ref();
-                let (Some(target_ts), Some(keys_ts)) = (
-                    args.and_then(|a| a.params.first()),
-                    args.and_then(|a| a.params.get(1)),
-                ) else {
-                    self.push_error(
-                        module_id,
-                        tr.span,
-                        "E0201",
-                        format!("`{canonical}` requires two type arguments"),
-                        diagnostics,
-                    );
-                    return None;
-                };
-                return self.resolve_pick_or_omit(
-                    module_id,
-                    target_ts,
-                    keys_ts,
-                    canonical == "Pick",
-                    tr.span,
-                    hint_name,
-                    diagnostics,
-                );
             }
             "ServerHandle" => {
                 let args = tr.type_arguments.as_ref();
@@ -996,6 +1121,7 @@ impl<'a> SchemaRegistry<'a> {
 
     fn short_type_tag(&self, ty: IrType) -> String {
         match ty {
+            IrType::Unit => "Void".to_owned(),
             IrType::Bool => "Bool".to_owned(),
             IrType::I32 => "I32".to_owned(),
             IrType::I64 => "I64".to_owned(),
@@ -1436,6 +1562,21 @@ impl<'a> SchemaRegistry<'a> {
                     .map(|(def_name, decl)| (mod_id, def_name.clone(), *decl))
             },
         )
+    }
+}
+
+fn is_record_never_type(ts_ty: &TSType<'_>) -> bool {
+    match ts_ty {
+        TSType::TSParenthesizedType(p) => is_record_never_type(&p.type_annotation),
+        TSType::TSTypeReference(tr) => {
+            type_name_ident(&tr.type_name) == Some("Record")
+                && tr
+                    .type_arguments
+                    .as_ref()
+                    .and_then(|a| a.params.get(1))
+                    .is_some_and(|v| matches!(v, TSType::TSNeverKeyword(_)))
+        }
+        _ => false,
     }
 }
 

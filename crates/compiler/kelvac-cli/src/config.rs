@@ -233,8 +233,17 @@ impl KelvaConfig {
         let (view, actions, actions_client_out) = if let Some(raw_view) = raw.view {
             let mut sources = Vec::with_capacity(raw_view.actions.len());
             for action_path in &raw_view.actions {
-                let resolved = resolve_path(base_dir, action_path);
-                if !sources.contains(&resolved) {
+                let resolved = normalize_lexical_dots(&resolve_path(base_dir, action_path));
+                if resolved.is_dir() {
+                    let mut dir_rs_files = Vec::new();
+                    collect_action_rs_files(&resolved, &mut dir_rs_files)?;
+                    dir_rs_files.sort();
+                    for rs_file in dir_rs_files {
+                        if !sources.contains(&rs_file) {
+                            sources.push(rs_file);
+                        }
+                    }
+                } else if !sources.contains(&resolved) {
                     sources.push(resolved);
                 }
             }
@@ -445,6 +454,56 @@ fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
     } else {
         base_dir.join(path)
     }
+}
+
+fn normalize_lexical_dots(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir if !out.as_os_str().is_empty() => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn collect_action_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ConfigError> {
+    let entries = fs::read_dir(dir).map_err(|source| ConfigError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| ConfigError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type().map_err(|source| ConfigError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        let path = entry.path();
+        if ft.is_dir() {
+            if name_str == "target" {
+                continue;
+            }
+            collect_action_rs_files(&path, out)?;
+        } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
+            && path.extension().is_some_and(|ext| ext == "rs")
+        {
+            out.push(normalize_lexical_dots(&path));
+        }
+    }
+    Ok(())
 }
 
 fn toml_to_json(value: toml::Value) -> serde_json::Value {

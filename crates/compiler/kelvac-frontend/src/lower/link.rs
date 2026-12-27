@@ -15,6 +15,8 @@ use crate::schema::property_key_name;
 use super::jsx::{HtmlElementExtra, JsxLowerCtx, PreparedAttr, jsx_attr_name};
 use super::{LoweredExpr, coalesce_str_parts, unwrap_ts_wrappers};
 
+type LinkKvEntries = Vec<(String, IrExpr, IrType, BTreeSet<SigSlotId>)>;
+
 fn encode_dynamic_uri_component(expr: IrExpr) -> IrExpr {
     match expr {
         IrExpr::ConstStr(s) => IrExpr::ConstStr(percent_encode_component(&s)),
@@ -27,6 +29,125 @@ fn encode_dynamic_uri_component(expr: IrExpr) -> IrExpr {
 }
 
 impl<'a> JsxLowerCtx<'a, '_, '_> {
+    fn extract_link_kv_attr(
+        &mut self,
+        attr: &'a JSXAttribute<'a>,
+        attr_name: &str,
+        bad_type_msg: &str,
+        bad_type_help: Option<&str>,
+        out: &mut Vec<SsrInstr>,
+        diagnostics: &mut Vec<FrontendDiagnostic>,
+    ) -> Option<LinkKvEntries> {
+        let mut entries = Vec::new();
+        let mut ok = true;
+        if let Some(obj) = extract_attr_object_expr(attr) {
+            for prop in &obj.properties {
+                match prop {
+                    ObjectPropertyKind::ObjectProperty(p) => {
+                        let Some(key) = property_key_name(&p.key) else {
+                            self.expr_ctx.push_err(
+                                diagnostics,
+                                p.span,
+                                "E0303",
+                                format!("`<Link {attr_name}={{...}}>` keys must be static identifiers or string literals"),
+                            );
+                            ok = false;
+                            continue;
+                        };
+                        if let Some(lowered) = self.expr_ctx.lower_expr(&p.value, diagnostics) {
+                            entries.push((key, lowered.expr, lowered.ty, lowered.reactive_signals));
+                        }
+                    }
+                    other => {
+                        self.expr_ctx.push_err(
+                            diagnostics,
+                            other.span(),
+                            "E0303",
+                            format!("`<Link {attr_name}={{...}}>` does not support spread or computed properties"),
+                        );
+                        ok = false;
+                    }
+                }
+            }
+            return ok.then_some(entries);
+        }
+        if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &attr.value
+            && let Some(e) = ec.expression.as_expression()
+        {
+            let lowered = self.expr_ctx.lower_expr(e, diagnostics)?;
+            if let Some(fields) = self.expr_ctx.struct_fields(lowered.ty) {
+                let base_ref = self
+                    .expr_ctx
+                    .materialize_base(lowered.expr, lowered.ty, out);
+                for (f_idx, (fname, fty)) in fields.into_iter().enumerate() {
+                    entries.push((
+                        fname,
+                        IrExpr::Field {
+                            base: Box::new(base_ref.clone()),
+                            field_idx: f_idx as u16,
+                            ty: fty,
+                        },
+                        fty,
+                        lowered.reactive_signals.clone(),
+                    ));
+                }
+                return Some(entries);
+            }
+        }
+        if let Some(help) = bad_type_help {
+            self.expr_ctx
+                .push_err_help(diagnostics, attr.span, "E0303", bad_type_msg, help);
+        } else {
+            self.expr_ctx
+                .push_err(diagnostics, attr.span, "E0303", bad_type_msg);
+        }
+        None
+    }
+
+    fn lower_link_string_attr(
+        &mut self,
+        attr: &'a JSXAttribute<'a>,
+        data_attr_name: &str,
+        validate: impl FnOnce(&str) -> Option<String>,
+        link_attrs: &mut Vec<PreparedAttr>,
+        link_needs_node_id: &mut bool,
+        diagnostics: &mut Vec<FrontendDiagnostic>,
+    ) {
+        let Some(val) = &attr.value else {
+            return;
+        };
+        if let Some(static_val) = extract_static_string_attr_value(val) {
+            if let Some(help) = validate(&static_val) {
+                self.expr_ctx.push_err_help(
+                    diagnostics,
+                    attr.span,
+                    "E0303",
+                    format!(
+                        "invalid `<Link {}=\"{static_val}\">` value",
+                        jsx_attr_name(&attr.name)
+                    ),
+                    help,
+                );
+            }
+            link_attrs.push(PreparedAttr::Static {
+                name: data_attr_name.to_owned(),
+                value: Some(static_val),
+            });
+        } else if let JSXAttributeValue::ExpressionContainer(ec) = val
+            && let Some(e) = ec.expression.as_expression()
+            && let Some(lowered) = self.expr_ctx.lower_expr(e, diagnostics)
+        {
+            if !lowered.reactive_signals.is_empty() {
+                *link_needs_node_id = true;
+            }
+            link_attrs.push(PreparedAttr::Dynamic {
+                name: data_attr_name.to_owned(),
+                val: lowered,
+                kind: AttrBindKind::Attr,
+            });
+        }
+    }
+
     pub(super) fn lower_link_element(
         &mut self,
         el: &'a JSXElement<'a>,
@@ -35,14 +156,16 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         out: &mut Vec<SsrInstr>,
         diagnostics: &mut Vec<FrontendDiagnostic>,
     ) {
-        let mut to_attr: Option<&'a JSXAttribute<'a>> = None;
-        let mut href_attr: Option<&'a JSXAttribute<'a>> = None;
-        let mut params_attr: Option<&'a JSXAttribute<'a>> = None;
-        let mut search_attr: Option<&'a JSXAttribute<'a>> = None;
-        let mut prefetch_attr: Option<&'a JSXAttribute<'a>> = None;
-        let mut active_class_attr: Option<&'a JSXAttribute<'a>> = None;
-        let mut exact_attr: Option<&'a JSXAttribute<'a>> = None;
-        let mut replace_attr: Option<&'a JSXAttribute<'a>> = None;
+        let (
+            mut to_attr,
+            mut href_attr,
+            mut params_attr,
+            mut search_attr,
+            mut prefetch_attr,
+            mut active_class_attr,
+            mut exact_attr,
+            mut replace_attr,
+        ) = (None, None, None, None, None, None, None, None);
 
         for attr in &el.opening_element.attributes {
             let JSXAttributeItem::Attribute(a) = attr else {
@@ -63,110 +186,23 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
 
         let mut link_attrs: Vec<PreparedAttr> = Vec::new();
         let mut link_needs_node_id = false;
-
-        let target_attr = to_attr.or(href_attr);
         let mut href_parts: Option<(Vec<IrExpr>, BTreeSet<SigSlotId>)> = None;
 
-        if let Some(target) = target_attr {
+        if let Some(target) = to_attr.or(href_attr) {
             if let Some(p_attr) = params_attr {
-                let mut param_vals: BTreeMap<String, (IrExpr, IrType, BTreeSet<SigSlotId>)> =
-                    BTreeMap::new();
-                let mut params_ok = true;
-                if let Some(obj) = extract_attr_object_expr(p_attr) {
-                    for prop in &obj.properties {
-                        match prop {
-                            ObjectPropertyKind::ObjectProperty(p) => {
-                                if let Some(key) = property_key_name(&p.key) {
-                                    if let Some(lowered) =
-                                        self.expr_ctx.lower_expr(&p.value, diagnostics)
-                                    {
-                                        param_vals.insert(
-                                            key,
-                                            (lowered.expr, lowered.ty, lowered.reactive_signals),
-                                        );
-                                    }
-                                } else {
-                                    diagnostics.push(FrontendDiagnostic::from_span(
-                                        self.expr_ctx.src,
-                                        p.span,
-                                        "E0303",
-                                        "`<Link params={...}>` keys must be static identifiers or string literals",
-                                    ));
-                                    params_ok = false;
-                                }
-                            }
-                            other => {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.expr_ctx.src,
-                                    other.span(),
-                                    "E0303",
-                                    "`<Link params={...}>` does not support spread or computed properties",
-                                ));
-                                params_ok = false;
-                            }
-                        }
-                    }
-                } else if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &p_attr.value
-                    && let Some(e) = ec.expression.as_expression()
-                {
-                    if let Some(lowered) = self.expr_ctx.lower_expr(e, diagnostics) {
-                        if let IrType::Struct(sid) = lowered.ty
-                            && let Some(schema) = self.ctx.schemas.get_struct(sid)
-                        {
-                            let fields: Vec<(String, IrType)> = schema
-                                .fields
-                                .iter()
-                                .map(|f| (f.name.clone(), f.ty))
-                                .collect();
-                            let base_ref =
-                                if matches!(lowered.expr, IrExpr::Props | IrExpr::Local(_)) {
-                                    lowered.expr
-                                } else {
-                                    let tmp = self.expr_ctx.alloc_local(lowered.ty);
-                                    out.push(SsrInstr::Let {
-                                        dst: tmp,
-                                        ty: lowered.ty,
-                                        expr: lowered.expr,
-                                    });
-                                    IrExpr::Local(tmp)
-                                };
-                            for (f_idx, (fname, fty)) in fields.into_iter().enumerate() {
-                                param_vals.insert(
-                                    fname,
-                                    (
-                                        IrExpr::Field {
-                                            base: Box::new(base_ref.clone()),
-                                            field_idx: f_idx as u16,
-                                            ty: fty,
-                                        },
-                                        fty,
-                                        lowered.reactive_signals.clone(),
-                                    ),
-                                );
-                            }
-                        } else {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.expr_ctx.src,
-                                p_attr.span,
-                                "E0303",
-                                "`<Link params={...}>` requires an object literal or typed struct value",
-                            ));
-                            params_ok = false;
-                        }
-                    } else {
-                        params_ok = false;
-                    }
-                } else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
-                        self.expr_ctx.src,
-                        p_attr.span,
-                        "E0303",
-                        "`<Link params={...}>` requires an object literal or typed struct value",
-                    ));
-                    params_ok = false;
-                }
-
-                if params_ok {
+                if let Some(entries) = self.extract_link_kv_attr(
+                    p_attr,
+                    "params",
+                    "`<Link params={...}>` requires an object literal or typed struct value",
+                    None,
+                    out,
+                    diagnostics,
+                ) {
+                    let param_vals: BTreeMap<String, (IrExpr, IrType, BTreeSet<SigSlotId>)> =
+                        entries
+                            .into_iter()
+                            .map(|(k, e, t, s)| (k, (e, t, s)))
+                            .collect();
                     let static_pattern = target
                         .value
                         .as_ref()
@@ -193,16 +229,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                     };
                                     parts.push(encoded);
                                 } else {
-                                    diagnostics.push(
-                                        FrontendDiagnostic::from_span(
-                                            self.expr_ctx.src,
-                                            p_attr.span,
-                                            "E0303",
-                                            format!(
-                                                "missing route parameter `{param_name}` in `<Link params={{...}}>`"
-                                            ),
-                                        )
-                                        .with_help(format!("add `{param_name}: ...` to `params`")),
+                                    self.expr_ctx.push_err_help(
+                                        diagnostics,
+                                        p_attr.span,
+                                        "E0303",
+                                        format!("missing route parameter `{param_name}` in `<Link params={{...}}>`"),
+                                        format!("add `{param_name}: ...` to `params`"),
                                     );
                                 }
                             } else if !seg.is_empty() {
@@ -218,65 +250,30 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                         let mut reactive_signals = lowered.reactive_signals;
                         for (key, (val_expr, val_ty, sigs)) in param_vals {
                             reactive_signals.extend(sigs);
-                            let val_ref = if matches!(
-                                val_expr,
-                                IrExpr::Props | IrExpr::Local(_) | IrExpr::ConstStr(_)
-                            ) {
+                            let val_ref = if matches!(val_expr, IrExpr::ConstStr(_)) {
                                 val_expr
                             } else {
-                                let tmp = self.expr_ctx.alloc_local(val_ty);
-                                out.push(SsrInstr::Let {
-                                    dst: tmp,
-                                    ty: val_ty,
-                                    expr: val_expr,
-                                });
-                                IrExpr::Local(tmp)
+                                self.expr_ctx.materialize_base(val_expr, val_ty, out)
                             };
                             let encoded_single = match encode_dynamic_uri_component(val_ref.clone())
                             {
                                 e @ IrExpr::ConstStr(_) => e,
                                 other => {
-                                    let tmp = self.expr_ctx.alloc_local(IrType::Utf8Str);
-                                    out.push(SsrInstr::Let {
-                                        dst: tmp,
-                                        ty: IrType::Utf8Str,
-                                        expr: other,
-                                    });
-                                    IrExpr::Local(tmp)
+                                    self.expr_ctx.materialize_base(other, IrType::Utf8Str, out)
                                 }
                             };
-                            acc = IrExpr::CallBuiltin {
-                                op: BuiltinOp::StrReplace,
-                                args: vec![
-                                    acc,
-                                    IrExpr::ConstStr(format!("[...{key}]")),
-                                    val_ref.clone(),
-                                ],
-                                ret_ty: IrType::Utf8Str,
-                            };
-                            acc = IrExpr::CallBuiltin {
-                                op: BuiltinOp::StrReplace,
-                                args: vec![
-                                    acc,
-                                    IrExpr::ConstStr(format!("[{key}]")),
-                                    encoded_single.clone(),
-                                ],
-                                ret_ty: IrType::Utf8Str,
-                            };
-                            acc = IrExpr::CallBuiltin {
-                                op: BuiltinOp::StrReplace,
-                                args: vec![acc, IrExpr::ConstStr(format!("*{key}")), val_ref],
-                                ret_ty: IrType::Utf8Str,
-                            };
-                            acc = IrExpr::CallBuiltin {
-                                op: BuiltinOp::StrReplace,
-                                args: vec![
-                                    acc,
-                                    IrExpr::ConstStr(format!(":{key}")),
-                                    encoded_single,
-                                ],
-                                ret_ty: IrType::Utf8Str,
-                            };
+                            for (pat, repl) in [
+                                (format!("[...{key}]"), val_ref.clone()),
+                                (format!("[{key}]"), encoded_single.clone()),
+                                (format!("*{key}"), val_ref),
+                                (format!(":{key}"), encoded_single),
+                            ] {
+                                acc = IrExpr::CallBuiltin {
+                                    op: BuiltinOp::StrReplace,
+                                    args: vec![acc, IrExpr::ConstStr(pat), repl],
+                                    ret_ty: IrType::Utf8Str,
+                                };
+                            }
                         }
                         href_parts = Some((vec![acc], reactive_signals));
                     }
@@ -292,113 +289,35 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 }
             }
         } else {
-            diagnostics.push(
-                FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
-                    el.opening_element.span,
-                    "E0303",
-                    "`<Link>` requires a `to` or `href` prop",
-                )
-                .with_help("add `to=\"/...\"` to `<Link>`"),
+            self.expr_ctx.push_err_help(
+                diagnostics,
+                el.opening_element.span,
+                "E0303",
+                "`<Link>` requires a `to` or `href` prop",
+                "add `to=\"/...\"` to `<Link>`",
             );
         }
 
-        if let (Some((parts, reactive_signals)), Some(s_attr)) = (&mut href_parts, search_attr) {
-            if let Some(obj) = extract_attr_object_expr(s_attr) {
-                let mut has_query = parts
-                    .iter()
-                    .any(|p| matches!(p, IrExpr::ConstStr(s) if s.contains('?')));
-                for prop in &obj.properties {
-                    match prop {
-                        ObjectPropertyKind::ObjectProperty(p) => {
-                            let Some(key) = property_key_name(&p.key) else {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.expr_ctx.src,
-                                    p.span,
-                                    "E0303",
-                                    "`<Link search={...}>` keys must be static identifiers or string literals",
-                                ));
-                                continue;
-                            };
-                            if let Some(lowered) = self.expr_ctx.lower_expr(&p.value, diagnostics) {
-                                let sep = if has_query { '&' } else { '?' };
-                                has_query = true;
-                                let encoded_key = percent_encode_component(&key);
-                                parts.push(IrExpr::ConstStr(format!("{sep}{encoded_key}=")));
-                                reactive_signals.extend(lowered.reactive_signals);
-                                parts.push(encode_dynamic_uri_component(lowered.expr));
-                            }
-                        }
-                        other => {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.expr_ctx.src,
-                                other.span(),
-                                "E0303",
-                                "`<Link search={...}>` does not support spread or computed properties",
-                            ));
-                        }
-                    }
-                }
-            } else if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &s_attr.value
-                && let Some(e) = ec.expression.as_expression()
-            {
-                if let Some(lowered) = self.expr_ctx.lower_expr(e, diagnostics) {
-                    if let IrType::Struct(sid) = lowered.ty
-                        && let Some(schema) = self.ctx.schemas.get_struct(sid)
-                    {
-                        let fields: Vec<(String, IrType)> = schema
-                            .fields
-                            .iter()
-                            .map(|f| (f.name.clone(), f.ty))
-                            .collect();
-                        let base_ref = if matches!(lowered.expr, IrExpr::Props | IrExpr::Local(_)) {
-                            lowered.expr
-                        } else {
-                            let tmp = self.expr_ctx.alloc_local(lowered.ty);
-                            out.push(SsrInstr::Let {
-                                dst: tmp,
-                                ty: lowered.ty,
-                                expr: lowered.expr,
-                            });
-                            IrExpr::Local(tmp)
-                        };
-                        let mut has_query = parts
-                            .iter()
-                            .any(|p| matches!(p, IrExpr::ConstStr(s) if s.contains('?')));
-                        for (f_idx, (key, fty)) in fields.into_iter().enumerate() {
-                            let sep = if has_query { '&' } else { '?' };
-                            has_query = true;
-                            let encoded_key = percent_encode_component(&key);
-                            parts.push(IrExpr::ConstStr(format!("{sep}{encoded_key}=")));
-                            reactive_signals.extend(lowered.reactive_signals.iter().copied());
-                            parts.push(encode_dynamic_uri_component(IrExpr::Field {
-                                base: Box::new(base_ref.clone()),
-                                field_idx: f_idx as u16,
-                                ty: fty,
-                            }));
-                        }
-                    } else {
-                        diagnostics.push(
-                            FrontendDiagnostic::from_span(
-                                self.expr_ctx.src,
-                                s_attr.span,
-                                "E0303",
-                                "`<Link search={...}>` requires an inline object literal or typed struct value",
-                            )
-                            .with_help("pass an object literal such as `search={{ tab: \"all\" }}`"),
-                        );
-                    }
-                }
-            } else {
-                diagnostics.push(
-                    FrontendDiagnostic::from_span(
-                        self.expr_ctx.src,
-                        s_attr.span,
-                        "E0303",
-                        "`<Link search={...}>` requires an inline object literal or typed struct value",
-                    )
-                    .with_help("pass an object literal such as `search={{ tab: \"all\" }}`"),
-                );
+        if let (Some((parts, reactive_signals)), Some(s_attr)) = (&mut href_parts, search_attr)
+            && let Some(entries) = self.extract_link_kv_attr(
+                s_attr,
+                "search",
+                "`<Link search={...}>` requires an inline object literal or typed struct value",
+                Some("pass an object literal such as `search={{ tab: \"all\" }}`"),
+                out,
+                diagnostics,
+            )
+        {
+            let mut has_query = parts
+                .iter()
+                .any(|p| matches!(p, IrExpr::ConstStr(s) if s.contains('?')));
+            for (key, expr, _, sigs) in entries {
+                let sep = if has_query { '&' } else { '?' };
+                has_query = true;
+                let encoded_key = percent_encode_component(&key);
+                parts.push(IrExpr::ConstStr(format!("{sep}{encoded_key}=")));
+                reactive_signals.extend(sigs);
+                parts.push(encode_dynamic_uri_component(expr));
             }
         }
 
@@ -435,39 +354,18 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         });
 
         if let Some(p_attr) = prefetch_attr {
-            if let Some(val) = &p_attr.value {
-                if let Some(static_prefetch) = extract_static_string_attr_value(val) {
-                    if !matches!(static_prefetch.as_str(), "hover" | "visible" | "none") {
-                        diagnostics.push(
-                            FrontendDiagnostic::from_span(
-                                self.expr_ctx.src,
-                                p_attr.span,
-                                "E0303",
-                                format!("invalid `<Link prefetch=\"{static_prefetch}\">` value"),
-                            )
-                            .with_help(
-                                "valid `prefetch` values are \"hover\", \"visible\", or \"none\"",
-                            ),
-                        );
-                    }
-                    link_attrs.push(PreparedAttr::Static {
-                        name: ATTR_PREFETCH.to_owned(),
-                        value: Some(static_prefetch),
-                    });
-                } else if let JSXAttributeValue::ExpressionContainer(ec) = val
-                    && let Some(e) = ec.expression.as_expression()
-                    && let Some(lowered) = self.expr_ctx.lower_expr(e, diagnostics)
-                {
-                    if !lowered.reactive_signals.is_empty() {
-                        link_needs_node_id = true;
-                    }
-                    link_attrs.push(PreparedAttr::Dynamic {
-                        name: ATTR_PREFETCH.to_owned(),
-                        val: lowered,
-                        kind: AttrBindKind::Attr,
-                    });
-                }
-            }
+            self.lower_link_string_attr(
+                p_attr,
+                ATTR_PREFETCH,
+                |s| {
+                    (!matches!(s, "hover" | "visible" | "none")).then(|| {
+                        "valid `prefetch` values are \"hover\", \"visible\", or \"none\"".to_owned()
+                    })
+                },
+                &mut link_attrs,
+                &mut link_needs_node_id,
+                diagnostics,
+            );
         } else {
             link_attrs.push(PreparedAttr::Static {
                 name: ATTR_PREFETCH.to_owned(),
@@ -475,47 +373,27 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             });
         }
 
-        if let Some(ac_attr) = active_class_attr
-            && let Some(val) = &ac_attr.value
-        {
-            if let Some(static_ac) = extract_static_string_attr_value(val) {
-                link_attrs.push(PreparedAttr::Static {
-                    name: ATTR_ACTIVE_CLASS.to_owned(),
-                    value: Some(static_ac),
-                });
-            } else if let JSXAttributeValue::ExpressionContainer(ec) = val
-                && let Some(e) = ec.expression.as_expression()
-                && let Some(lowered) = self.expr_ctx.lower_expr(e, diagnostics)
-            {
-                if !lowered.reactive_signals.is_empty() {
-                    link_needs_node_id = true;
-                }
-                link_attrs.push(PreparedAttr::Dynamic {
-                    name: ATTR_ACTIVE_CLASS.to_owned(),
-                    val: lowered,
-                    kind: AttrBindKind::Attr,
-                });
+        if let Some(ac_attr) = active_class_attr {
+            self.lower_link_string_attr(
+                ac_attr,
+                ATTR_ACTIVE_CLASS,
+                |_| None,
+                &mut link_attrs,
+                &mut link_needs_node_id,
+                diagnostics,
+            );
+        }
+
+        for (attr_opt, data_name) in [(exact_attr, ATTR_EXACT), (replace_attr, ATTR_REPLACE)] {
+            if let Some(a) = attr_opt {
+                self.lower_link_bool_attr(
+                    a,
+                    data_name,
+                    &mut link_attrs,
+                    &mut link_needs_node_id,
+                    diagnostics,
+                );
             }
-        }
-
-        if let Some(ex_attr) = exact_attr {
-            self.lower_link_bool_attr(
-                ex_attr,
-                ATTR_EXACT,
-                &mut link_attrs,
-                &mut link_needs_node_id,
-                diagnostics,
-            );
-        }
-
-        if let Some(rep_attr) = replace_attr {
-            self.lower_link_bool_attr(
-                rep_attr,
-                ATTR_REPLACE,
-                &mut link_attrs,
-                &mut link_needs_node_id,
-                diagnostics,
-            );
         }
 
         self.lower_html_element(
@@ -525,8 +403,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 initial_attrs: link_attrs,
                 initial_needs_node_id: link_needs_node_id,
                 skip_link_props: true,
-                is_root,
-                dynamic_tag: None,
+                ..HtmlElementExtra::plain(is_root)
             },
             current_scope,
             out,

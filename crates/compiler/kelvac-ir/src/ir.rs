@@ -428,6 +428,69 @@ pub enum IrHeadMode {
     Dynamic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrCacheScope {
+    Public,
+    Private,
+    NoStore,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IrRouteCache {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s_max_age: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_while_revalidate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ttl: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<IrCacheScope>,
+}
+
+impl IrRouteCache {
+    pub const fn is_empty(&self) -> bool {
+        self.max_age.is_none()
+            && self.s_max_age.is_none()
+            && self.stale_while_revalidate.is_none()
+            && self.client_ttl.is_none()
+            && self.scope.is_none()
+    }
+
+    pub fn format_cache_control(&self) -> Option<String> {
+        if self.scope == Some(IrCacheScope::NoStore) {
+            return Some("no-store".to_owned());
+        }
+        let has_http_ttl = self.max_age.is_some()
+            || self.s_max_age.is_some()
+            || self.stale_while_revalidate.is_some();
+        let mut parts = Vec::new();
+        match self.scope {
+            Some(IrCacheScope::Public) => parts.push("public".to_owned()),
+            Some(IrCacheScope::Private) => parts.push("private".to_owned()),
+            Some(IrCacheScope::NoStore) => unreachable!(),
+            None if has_http_ttl => parts.push("public".to_owned()),
+            None => {}
+        }
+        if let Some(ma) = self.max_age {
+            parts.push(format!("max-age={ma}"));
+        }
+        if let Some(sma) = self.s_max_age {
+            parts.push(format!("s-maxage={sma}"));
+        }
+        if let Some(swr) = self.stale_while_revalidate {
+            parts.push(format!("stale-while-revalidate={swr}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IrRoute {
     pub path: String,
@@ -441,10 +504,14 @@ pub struct IrRoute {
     pub layout_head: Option<IrStaticHead>,
     #[serde(default)]
     pub params: Vec<IrRouteParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout_params: Vec<Vec<IrRouteParam>>,
     #[serde(default)]
     pub page_async_task_ids: Vec<u32>,
     #[serde(default)]
     pub layout_async_task_ids: Vec<u32>,
+    #[serde(default)]
+    pub layout_async_task_ids_by_depth: Vec<Vec<u32>>,
     #[serde(default)]
     pub events: Vec<String>,
     #[serde(default)]
@@ -453,6 +520,8 @@ pub struct IrRoute {
     pub layout_events: Vec<Vec<String>>,
     #[serde(default)]
     pub stylesheets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<IrRouteCache>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,6 +531,10 @@ pub struct IrAsyncTask {
     pub name: String,
     pub component_idx: u32,
     pub props_type: IrType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_props_type: Option<IrType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_props_type: Option<IrType>,
     #[serde(default)]
     pub events: Vec<String>,
 }
@@ -479,6 +552,7 @@ pub struct IrRpcEndpoint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IrType {
+    Unit,
     Bool,
     I32,
     I64,
@@ -802,6 +876,8 @@ pub struct IrHandlerProp {
     pub chunk_sym: String,
     pub scope: ScopeSlotId,
     pub mount_node: Option<NodeSlotId>,
+    #[serde(default)]
+    pub modifiers: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -875,10 +951,14 @@ pub enum SsrInstr {
         chunk_sym: String,
         scope: ScopeSlotId,
         mount_node: Option<NodeSlotId>,
+        #[serde(default)]
+        modifiers: u8,
     },
     WriteForwardedActionAttr {
         event: String,
         prop_name: String,
+        #[serde(default)]
+        modifiers: u8,
     },
     WriteNumber {
         expr: IrExpr,
@@ -931,6 +1011,8 @@ pub enum SsrInstr {
         slot_id: u16,
         fallback_body: Vec<Self>,
         task_id: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        input_args: Vec<(String, IrExpr)>,
     },
 }
 

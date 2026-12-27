@@ -15,8 +15,8 @@ use kelvac_ir::{
 };
 
 use crate::capture::{
-    TrackedLocal, TrackedSignal, classify_closure_captures, classify_kbp_type_needs,
-    compute_shared_mount_locals, detect_kbp_runtime_usage, signal_referenced_in_span,
+    TrackedLocal, TrackedSignal, classify_closure_captures, compute_shared_mount_locals,
+    compute_signals_kbp_needs, detect_kbp_runtime_usage, signal_referenced_in_span,
     symbol_referenced_in_span, topo_sort_computed,
 };
 use crate::diag::FrontendDiagnostic;
@@ -31,6 +31,25 @@ use super::{
     SignalInfo, build_signal_chunk_meta, coerce_expr_to_type, collect_binding_symbols,
     is_expr_async, is_nullish_literal, unwrap_parens, unwrap_ts_wrappers,
 };
+
+fn push_e0303(
+    diags: &mut Vec<FrontendDiagnostic>,
+    src: &ModuleSource<'_>,
+    span: Span,
+    msg: impl Into<String>,
+) {
+    diags.push(FrontendDiagnostic::from_span(src, span, "E0303", msg));
+}
+
+fn push_e0303_help(
+    diags: &mut Vec<FrontendDiagnostic>,
+    src: &ModuleSource<'_>,
+    span: Span,
+    msg: impl Into<String>,
+    help: impl Into<String>,
+) {
+    diags.push(FrontendDiagnostic::from_span(src, span, "E0303", msg).with_help(help));
+}
 
 pub(super) fn lower_pure_function(
     entry_idx: usize,
@@ -54,45 +73,12 @@ pub(super) fn lower_pure_function(
     let src = &ctx.graph.modules[entry.module_id.0];
     let expected_ret = (!entry.ret_ty_inferred).then_some(entry.ret_ty);
 
+    let is_expr_body = entry.fn_ast.arrow_expr_body().is_some();
     if let Some(expr_body) = entry.fn_ast.arrow_expr_body() {
         if !verify_pure_expr_constraints(src, expr_body, diagnostics) {
             return None;
         }
-        let mut expr_ctx = ExprLowerCtx::new_pure(ctx, entry);
-        let mut body = Vec::new();
-        for &(pat, local_id, ty) in &entry.param_patterns {
-            bind_pattern(
-                &mut expr_ctx,
-                pat,
-                IrExpr::Local(local_id),
-                ty,
-                &param_rest_sids,
-                None,
-                &mut |dst, lty, expr| {
-                    body.push(IrPureStmt::Let { dst, ty: lty, expr });
-                },
-                diagnostics,
-            );
-        }
-        let expr = expr_ctx.lower_expr_with_expected(expr_body, expected_ret, diagnostics)?;
-        let ret_ty = if entry.ret_ty_inferred {
-            expr.ty
-        } else {
-            entry.ret_ty
-        };
-        body.push(IrPureStmt::Return(expr.expr));
-        return Some(IrFunction {
-            id: entry.id,
-            name: entry.name.clone(),
-            params: entry.params.clone(),
-            ret_ty,
-            locals: expr_ctx.locals,
-            body,
-        });
-    }
-
-    let stmts = entry.fn_ast.body_stmts()?;
-    if !verify_pure_body_statements(src, stmts, diagnostics) {
+    } else if !verify_pure_body_statements(src, entry.fn_ast.body_stmts()?, diagnostics) {
         return None;
     }
 
@@ -106,26 +92,35 @@ pub(super) fn lower_pure_function(
             ty,
             &param_rest_sids,
             None,
-            &mut |dst, lty, expr| {
-                body.push(IrPureStmt::Let { dst, ty: lty, expr });
-            },
+            &mut |dst, lty, expr| body.push(IrPureStmt::Let { dst, ty: lty, expr }),
             diagnostics,
         );
     }
-    let mut inferred_ret: Option<IrType> = None;
-    body.extend(lower_pure_stmts(
-        &mut expr_ctx,
-        stmts,
-        expected_ret,
-        &mut inferred_ret,
-        &param_rest_sids,
-        diagnostics,
-    ));
 
-    let ret_ty = if entry.ret_ty_inferred {
-        inferred_ret.unwrap_or(IrType::Utf8Str)
+    let ret_ty = if is_expr_body {
+        let expr_body = entry.fn_ast.arrow_expr_body()?;
+        let expr = expr_ctx.lower_expr_with_expected(expr_body, expected_ret, diagnostics)?;
+        body.push(IrPureStmt::Return(expr.expr));
+        if entry.ret_ty_inferred {
+            expr.ty
+        } else {
+            entry.ret_ty
+        }
     } else {
-        entry.ret_ty
+        let mut inferred_ret: Option<IrType> = None;
+        body.extend(lower_pure_stmts(
+            &mut expr_ctx,
+            entry.fn_ast.body_stmts()?,
+            expected_ret,
+            &mut inferred_ret,
+            &param_rest_sids,
+            diagnostics,
+        ));
+        if entry.ret_ty_inferred {
+            inferred_ret.unwrap_or(IrType::Utf8Str)
+        } else {
+            entry.ret_ty
+        }
     };
 
     Some(IrFunction {
@@ -423,20 +418,20 @@ fn lower_switch_to_ifs<'a: 'b, 'b, C, S>(
     for (case_idx, case) in sw.cases.iter().enumerate() {
         if !case.consequent.is_empty() {
             if case_idx < last_case_idx && !stmts_terminate_switch_case(&case.consequent) {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                push_e0303(
+                    diagnostics,
                     expr_ctx_of(ctx).src,
                     case.span,
-                    "E0303",
                     "switch case fallthrough with statements is not supported; add `break` or `return`",
-                ));
+                );
             }
             if let Some(break_span) = find_nested_switch_break(&case.consequent, true) {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                push_e0303(
+                    diagnostics,
                     expr_ctx_of(ctx).src,
                     break_span,
-                    "E0303",
                     "nested `break` inside `switch` case is not supported",
-                ));
+                );
             }
         }
         if let Some(test) = &case.test {
@@ -609,15 +604,15 @@ pub(super) fn bind_pattern<'a>(
                 _ => None,
             };
             let Some(sid) = sid else {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                push_e0303(
+                    diagnostics,
                     ctx.src,
                     obj.span,
-                    "E0303",
                     format!(
                         "cannot destructure non-struct type `{}`",
                         ctx.ctx.schemas.display_type(base_ty),
                     ),
-                ));
+                );
                 return;
             };
             let base_ref = if matches!(base_expr, IrExpr::Props | IrExpr::Local(_)) {
@@ -704,12 +699,12 @@ pub(super) fn bind_pattern<'a>(
                         diagnostics,
                     );
                 } else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
+                    push_e0303(
+                        diagnostics,
                         ctx.src,
                         rest.span,
-                        "E0303",
                         "object rest destructuring is only supported on component or `@pure` function parameters",
-                    ));
+                    );
                 }
             }
         }
@@ -718,15 +713,15 @@ pub(super) fn bind_pattern<'a>(
                 base_ty,
                 IrType::Tuple(_) | IrType::List(_) | IrType::Utf8Str | IrType::TrustedHtml
             ) {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                push_e0303(
+                    diagnostics,
                     ctx.src,
                     arr.span,
-                    "E0303",
                     format!(
                         "cannot array-destructure non-sequence type `{}`",
                         ctx.ctx.schemas.display_type(base_ty),
                     ),
-                ));
+                );
                 return;
             }
             let base_ref = if matches!(base_expr, IrExpr::Props | IrExpr::Local(_)) {
@@ -770,15 +765,15 @@ pub(super) fn bind_pattern<'a>(
                         diagnostics,
                     );
                 } else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
+                    push_e0303(
+                        diagnostics,
                         ctx.src,
                         pat.span(),
-                        "E0303",
                         format!(
                             "destructuring index {idx} is out of bounds for type `{}`",
                             ctx.ctx.schemas.display_type(base_ty),
                         ),
-                    ));
+                    );
                 }
             }
             if let Some(rest) = &arr.rest {
@@ -799,15 +794,15 @@ pub(super) fn bind_pattern<'a>(
                         diagnostics,
                     );
                 } else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
+                    push_e0303(
+                        diagnostics,
                         ctx.src,
                         rest.span,
-                        "E0303",
                         format!(
                             "array rest destructuring is not supported for type `{}`",
                             ctx.ctx.schemas.display_type(base_ty),
                         ),
-                    ));
+                    );
                 }
             }
         }
@@ -822,25 +817,25 @@ fn lower_assign_or_update(
     match unwrap_parens(expr) {
         Expression::AssignmentExpression(assign) => {
             let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left else {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                push_e0303(
+                    diagnostics,
                     ctx.src,
                     assign.span,
-                    "E0303",
                     "only simple identifier assignment targets are supported in SSR / `@pure`",
-                ));
+                );
                 return None;
             };
             let sym = ctx.resolve_ident_symbol(id)?;
             let Some(&(dst, dst_ty)) = ctx.local_symbols.get(&sym) else {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                push_e0303(
+                    diagnostics,
                     ctx.src,
                     assign.span,
-                    "E0303",
                     format!(
                         "cannot assign to `{}` in synchronous view or `@pure`",
                         id.name
                     ),
-                ));
+                );
                 return None;
             };
             let rhs = ctx.lower_expr_with_expected(&assign.right, Some(dst_ty), diagnostics)?;
@@ -864,12 +859,12 @@ fn lower_assign_or_update(
                         AssignmentOperator::ShiftRight => BinOpKind::Shr,
                         AssignmentOperator::ShiftRightZeroFill => BinOpKind::UShr,
                         _ => {
-                            diagnostics.push(FrontendDiagnostic::from_span(
+                            push_e0303(
+                                diagnostics,
                                 ctx.src,
                                 assign.span,
-                                "E0303",
                                 "unsupported compound assignment operator",
-                            ));
+                            );
                             return None;
                         }
                     };
@@ -885,22 +880,22 @@ fn lower_assign_or_update(
         }
         Expression::UpdateExpression(upd) => {
             let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &upd.argument else {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                push_e0303(
+                    diagnostics,
                     ctx.src,
                     upd.span,
-                    "E0303",
                     "only simple identifier update targets are supported in SSR / `@pure`",
-                ));
+                );
                 return None;
             };
             let sym = ctx.resolve_ident_symbol(id)?;
             let Some(&(dst, dst_ty)) = ctx.local_symbols.get(&sym) else {
-                diagnostics.push(FrontendDiagnostic::from_span(
+                push_e0303(
+                    diagnostics,
                     ctx.src,
                     upd.span,
-                    "E0303",
                     format!("cannot update `{}` in synchronous view or `@pure`", id.name),
-                ));
+                );
                 return None;
             };
             let op = match upd.operator {
@@ -949,6 +944,7 @@ struct PendingLazy {
     symbol_id: SymbolId,
     span: Span,
     is_async: bool,
+    modifiers: u8,
 }
 
 struct PendingHook {
@@ -979,18 +975,39 @@ pub(super) fn lower_component(
 ) -> IrComponent {
     let comp_chunks_start = emit.chunks.entries.len();
 
-    if let Some(expr_body) = ctx.components[comp_idx].fn_ast.arrow_expr_body() {
-        let mut rest_sids: HashMap<Span, u16> = HashMap::new();
-        {
-            let comp = &ctx.components[comp_idx];
-            if let Some(first_param) = comp.fn_ast.params().items.first() {
-                let props_ty = comp.props_type;
-                let pat = &first_param.pattern;
-                prealloc_rest_schemas(pat, props_ty, &mut ctx.schemas, &mut rest_sids);
-            }
-        }
+    let mut rest_sids: HashMap<Span, u16> = HashMap::new();
+    {
         let comp = &ctx.components[comp_idx];
-        let module = &ctx.parsed[comp.module_id.0];
+        if let Some(first_param) = comp.fn_ast.params().items.first() {
+            prealloc_rest_schemas(
+                &first_param.pattern,
+                comp.props_type,
+                &mut ctx.schemas,
+                &mut rest_sids,
+            );
+        }
+    }
+
+    let is_expr_body = ctx.components[comp_idx].fn_ast.arrow_expr_body().is_some();
+    let module_id = ctx.components[comp_idx].module_id;
+    let module = &ctx.parsed[module_id.0];
+    let src = &ctx.graph.modules[module_id.0];
+
+    let (
+        mut decls,
+        shared_mount_locals,
+        handled_syms,
+        tracked_signals,
+        signal_types,
+        computed_deps,
+        all_sig_slots,
+        mount_syms,
+        mount_trigger,
+        lazy_handlers,
+        mut expr_ctx,
+        mut body,
+    ) = if is_expr_body {
+        let comp = &ctx.components[comp_idx];
         let mut expr_ctx = ExprLowerCtx::new_component(ctx, comp);
         let mut tracked_locals = Vec::new();
         let mut body = Vec::new();
@@ -1002,130 +1019,100 @@ pub(super) fn lower_component(
             &mut tracked_locals,
             diagnostics,
         );
-        let root_scope = ScopeSlotId(0);
-        body.push(SsrInstr::EncodeScope {
-            dst_scope: root_scope,
-            parent_scope: None,
-            schema_id: Some(comp.schema_id),
-            captures: vec![IrExpr::Props],
-            signals: Vec::new(),
-        });
-        let mut jsx_ctx = JsxLowerCtx::new(
-            ctx,
-            comp,
-            &mut expr_ctx,
-            emit,
-            JsxLowerInit {
-                next_node: 0,
-                next_scope: 1,
-                next_sig: 0,
-                root_scope,
-                mount_syms: Vec::new(),
-                mount_trigger: None,
-                mount_node: None,
-                tracked_signals: Vec::new(),
-                signal_types: HashMap::new(),
+        (
+            ComponentBodyDecls {
+                pending_signals: Vec::new(),
+                pending_computeds: Vec::new(),
+                pending_lazies: Vec::new(),
+                pending_hooks: Vec::new(),
+                decl_tracked_signals: Vec::new(),
                 tracked_locals,
-                shared_mount_locals: HashSet::new(),
-                lazy_handlers: HashMap::new(),
+                pure_const_stmts: Vec::new(),
+                deferred_pattern_syms: Vec::new(),
+                deferred_const_types: HashMap::new(),
+                next_decl_idx: 0,
             },
-        );
-        jsx_ctx.lower_return_expr(expr_body, root_scope, &mut body, diagnostics);
-        let has_slot = jsx_ctx.slot_count > 0;
-        let named_slots: Vec<String> = jsx_ctx.named_slots.into_iter().collect();
-        let prop_sig_fields: Vec<u16> = jsx_ctx.reactive_prop_fields.into_iter().collect();
-        let handler_props: Vec<String> = jsx_ctx.handler_props.into_iter().collect();
-        let bound_refs = std::mem::take(&mut jsx_ctx.bound_refs);
-        attach_ref_bindings(
-            &mut emit.chunks.entries[comp_chunks_start..],
-            &bound_refs,
-            &module.semantic,
-        );
-        emit.chunks
-            .finalize_component_chunks(comp_chunks_start, &mut body);
-        return IrComponent {
-            name: comp.name.clone(),
-            schema_id: comp.schema_id,
-            props_type: comp.props_type,
-            locals: expr_ctx.locals,
+            HashSet::new(),
+            HashSet::new(),
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            HashMap::new(),
+            expr_ctx,
             body,
-            has_slot,
-            named_slots,
-            prop_sig_fields,
-            handler_props,
-        };
-    }
-
-    let module_id = ctx.components[comp_idx].module_id;
-    let stmts = ctx.components[comp_idx].fn_ast.body_stmts().unwrap_or(&[]);
-    let module = &ctx.parsed[module_id.0];
-    let src = &ctx.graph.modules[module_id.0];
-    let mut decls = collect_component_body(module, src, stmts, &mut ctx.schemas, diagnostics);
-
-    let mut rest_sids: HashMap<Span, u16> = HashMap::new();
-    {
+        )
+    } else {
+        let stmts = ctx.components[comp_idx].fn_ast.body_stmts().unwrap_or(&[]);
+        let mut decls = collect_component_body(module, src, stmts, &mut ctx.schemas, diagnostics);
         let comp = &ctx.components[comp_idx];
-        if let Some(first_param) = comp.fn_ast.params().items.first() {
-            let props_ty = comp.props_type;
-            let pat = &first_param.pattern;
-            prealloc_rest_schemas(pat, props_ty, &mut ctx.schemas, &mut rest_sids);
-        }
-    }
-
-    let comp = &ctx.components[comp_idx];
-    let mut expr_ctx = ExprLowerCtx::new_component(ctx, comp);
-    let mut body: Vec<SsrInstr> = Vec::new();
-    bind_component_props_param(
-        comp,
-        &mut expr_ctx,
-        &rest_sids,
-        &mut body,
-        &mut decls.tracked_locals,
-        diagnostics,
-    );
-
-    let shared_mount_locals = compute_component_shared_mount_locals(module, stmts, &decls);
-
-    let mut handled_syms: HashSet<SymbolId> = HashSet::new();
-    for s in &decls.pending_signals {
-        handled_syms.insert(s.symbol_id);
-    }
-    for c in &decls.pending_computeds {
-        handled_syms.insert(c.symbol_id);
-    }
-    for l in &decls.pending_lazies {
-        handled_syms.insert(l.symbol_id);
-    }
-    for t in &decls.tracked_locals {
-        if t.is_ref {
-            handled_syms.insert(t.symbol_id);
-        }
-    }
-
-    let (tracked_signals, signal_types, all_sig_slots, hoisted_const_syms) =
-        lower_signals_and_computeds(
+        let mut expr_ctx = ExprLowerCtx::new_component(ctx, comp);
+        let mut body: Vec<SsrInstr> = Vec::new();
+        bind_component_props_param(
             comp,
-            &mut decls,
-            &shared_mount_locals,
             &mut expr_ctx,
-            emit,
+            &rest_sids,
             &mut body,
+            &mut decls.tracked_locals,
             diagnostics,
         );
-    handled_syms.extend(hoisted_const_syms);
+        let shared_mount_locals = compute_component_shared_mount_locals(module, stmts, &decls);
+        let mut handled_syms: HashSet<SymbolId> = decls
+            .pending_signals
+            .iter()
+            .map(|s| s.symbol_id)
+            .chain(decls.pending_computeds.iter().map(|c| c.symbol_id))
+            .chain(decls.pending_lazies.iter().map(|l| l.symbol_id))
+            .chain(
+                decls
+                    .tracked_locals
+                    .iter()
+                    .filter(|t| t.is_ref)
+                    .map(|t| t.symbol_id),
+            )
+            .collect();
+        let (tracked_signals, signal_types, computed_deps, all_sig_slots, hoisted_const_syms) =
+            lower_signals_and_computeds(
+                comp,
+                &mut decls,
+                &shared_mount_locals,
+                &mut expr_ctx,
+                emit,
+                &mut body,
+                diagnostics,
+            );
+        handled_syms.extend(hoisted_const_syms);
+        let (mount_syms, mount_trigger, lazy_handlers) = lower_hooks_and_lazies(
+            comp,
+            ctx,
+            module,
+            src,
+            &decls,
+            &tracked_signals,
+            &signal_types,
+            &computed_deps,
+            &shared_mount_locals,
+            emit,
+        );
+        (
+            decls,
+            shared_mount_locals,
+            handled_syms,
+            tracked_signals,
+            signal_types,
+            computed_deps,
+            all_sig_slots,
+            mount_syms,
+            mount_trigger,
+            lazy_handlers,
+            expr_ctx,
+            body,
+        )
+    };
 
-    let (mount_syms, mount_trigger, lazy_handlers) = lower_hooks_and_lazies(
-        comp,
-        ctx,
-        module,
-        src,
-        &decls,
-        &tracked_signals,
-        &signal_types,
-        &shared_mount_locals,
-        emit,
-    );
-
+    let comp = &ctx.components[comp_idx];
     let next_sig = all_sig_slots.len() as u32;
     let root_scope = ScopeSlotId(0);
     body.push(SsrInstr::EncodeScope {
@@ -1150,7 +1137,6 @@ pub(super) fn lower_component(
         .map(|h| h.span)
         .chain(decls.pending_lazies.iter().map(|l| l.span))
         .collect();
-
     let deferred_const_types = std::mem::take(&mut decls.deferred_const_types);
 
     let mut jsx_ctx = JsxLowerCtx::new(
@@ -1168,21 +1154,27 @@ pub(super) fn lower_component(
             mount_node: prealloc_mount_node,
             tracked_signals,
             signal_types,
+            computed_deps,
             tracked_locals: decls.tracked_locals,
             shared_mount_locals,
             lazy_handlers,
         },
     );
-    ComponentStmtCtx {
-        jsx_ctx: &mut jsx_ctx,
-        current_scope: root_scope,
-        handled_syms: &handled_syms,
-        deferred_const_types: &deferred_const_types,
-        client_hook_spans: &client_hook_spans,
-        rest_sids: &rest_sids,
+    if let Some(expr_body) = comp.fn_ast.arrow_expr_body() {
+        jsx_ctx.lower_return_expr(expr_body, root_scope, &mut body, diagnostics);
+    } else {
+        let stmts = comp.fn_ast.body_stmts().unwrap_or(&[]);
+        ComponentStmtCtx {
+            jsx_ctx: &mut jsx_ctx,
+            current_scope: root_scope,
+            handled_syms: &handled_syms,
+            deferred_const_types: &deferred_const_types,
+            client_hook_spans: &client_hook_spans,
+            rest_sids: &rest_sids,
+        }
+        .lower_stmts(stmts, &mut body, diagnostics);
+        jsx_ctx.ensure_mount_anchor(&mut body);
     }
-    .lower_stmts(stmts, &mut body, diagnostics);
-    jsx_ctx.ensure_mount_anchor(&mut body);
 
     let has_slot = jsx_ctx.slot_count > 0;
     let named_slots: Vec<String> = jsx_ctx.named_slots.into_iter().collect();
@@ -1314,12 +1306,12 @@ fn collect_component_body<'a>(
                                         explicit_ty,
                                     });
                                 } else {
-                                    diagnostics.push(FrontendDiagnostic::from_span(
+                                    push_e0303(
+                                        diagnostics,
                                         src,
                                         call.span,
-                                        "E0303",
                                         "`signal()` requires an initial value argument",
-                                    ));
+                                    );
                                 }
                             }
                             KelvaCallKind::Store(call) => {
@@ -1343,26 +1335,22 @@ fn collect_component_body<'a>(
                                 let Some(arg) =
                                     call.arguments.first().and_then(Argument::as_expression)
                                 else {
-                                    diagnostics.push(FrontendDiagnostic::from_span(
+                                    push_e0303(
+                                        diagnostics,
                                         src,
                                         call.span,
-                                        "E0303",
                                         "`store()` requires an initial object literal argument",
-                                    ));
+                                    );
                                     continue;
                                 };
                                 let Expression::ObjectExpression(obj) = unwrap_ts_wrappers(arg)
                                 else {
-                                    diagnostics.push(
-                                        FrontendDiagnostic::from_span(
-                                            src,
-                                            arg.span(),
-                                            "E0303",
-                                            "`store()` initializer must be an inline object literal",
-                                        )
-                                        .with_help(
-                                            "pass an object literal such as `store({ count: 0, label: \"\" })`",
-                                        ),
+                                    push_e0303_help(
+                                        diagnostics,
+                                        src,
+                                        arg.span(),
+                                        "`store()` initializer must be an inline object literal",
+                                        "pass an object literal such as `store({ count: 0, label: \"\" })`",
                                     );
                                     continue;
                                 };
@@ -1371,12 +1359,12 @@ fn collect_component_body<'a>(
                                     match prop {
                                         ObjectPropertyKind::ObjectProperty(p) => {
                                             let Some(field_name) = property_key_name(&p.key) else {
-                                                diagnostics.push(FrontendDiagnostic::from_span(
+                                                push_e0303(
+                                                    diagnostics,
                                                     src,
                                                     p.span,
-                                                    "E0303",
                                                     "`store()` property key must be a static identifier or string literal",
-                                                ));
+                                                );
                                                 continue;
                                             };
                                             let decl_idx = next_decl_idx;
@@ -1413,14 +1401,12 @@ fn collect_component_body<'a>(
                                                 explicit_ty,
                                             });
                                         }
-                                        other => {
-                                            diagnostics.push(FrontendDiagnostic::from_span(
-                                                src,
-                                                other.span(),
-                                                "E0303",
-                                                "`store()` properties must be static key-value pairs without spreads or computed keys",
-                                            ));
-                                        }
+                                        other => push_e0303(
+                                            diagnostics,
+                                            src,
+                                            other.span(),
+                                            "`store()` properties must be static key-value pairs without spreads or computed keys",
+                                        ),
                                     }
                                 }
                             }
@@ -1447,12 +1433,12 @@ fn collect_component_body<'a>(
                                         is_fn_expr: true,
                                     });
                                 } else {
-                                    diagnostics.push(FrontendDiagnostic::from_span(
+                                    push_e0303(
+                                        diagnostics,
                                         src,
                                         call.span,
-                                        "E0303",
                                         "`computed()` requires a callback argument",
-                                    ));
+                                    );
                                 }
                             }
                             KelvaCallKind::Ref => {
@@ -1467,18 +1453,26 @@ fn collect_component_body<'a>(
                                 if let Some(arg) =
                                     call.arguments.first().and_then(Argument::as_expression)
                                 {
+                                    let modifiers = call
+                                        .arguments
+                                        .get(1)
+                                        .and_then(Argument::as_expression)
+                                        .map_or(0, |opt| {
+                                            extract_lazy_modifiers(src, opt, diagnostics)
+                                        });
                                     pending_lazies.push(PendingLazy {
                                         symbol_id: sym,
                                         span: arg.span(),
                                         is_async: is_expr_async(arg),
+                                        modifiers,
                                     });
                                 } else {
-                                    diagnostics.push(FrontendDiagnostic::from_span(
+                                    push_e0303(
+                                        diagnostics,
                                         src,
                                         call.span,
-                                        "E0303",
                                         "`lazy$()` requires a handler function argument",
-                                    ));
+                                    );
                                 }
                             }
                             KelvaCallKind::Mount(_) | KelvaCallKind::Effect(_) => {}
@@ -1538,27 +1532,23 @@ fn collect_component_body<'a>(
                         } else {
                             "effectClient"
                         };
-                        diagnostics.push(FrontendDiagnostic::from_span(
+                        push_e0303(
+                            diagnostics,
                             src,
                             call.span,
-                            "E0303",
                             format!("`{fn_name}()` requires a callback argument"),
-                        ));
+                        );
                     }
                 } else if !matches!(
                     unwrap_parens(&es.expression),
                     Expression::AssignmentExpression(_) | Expression::UpdateExpression(_)
                 ) {
-                    diagnostics.push(
-                        FrontendDiagnostic::from_span(
-                            src,
-                            es.span,
-                            "E0303",
-                            "expression statement is not supported at the top level of a component body",
-                        )
-                        .with_help(
-                            "move client side effects into `onMountClient(...)` or `effectClient(...)`",
-                        ),
+                    push_e0303_help(
+                        diagnostics,
+                        src,
+                        es.span,
+                        "expression statement is not supported at the top level of a component body",
+                        "move client side effects into `onMountClient(...)` or `effectClient(...)`",
                     );
                 }
             }
@@ -1569,14 +1559,12 @@ fn collect_component_body<'a>(
             | Statement::EmptyStatement(_)
             | Statement::TSTypeAliasDeclaration(_)
             | Statement::TSInterfaceDeclaration(_) => {}
-            other => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    src,
-                    other.span(),
-                    "E0303",
-                    "statement is not supported at the top level of a component body; use JSX conditionals or `@pure` helpers",
-                ));
-            }
+            other => push_e0303(
+                diagnostics,
+                src,
+                other.span(),
+                "statement is not supported at the top level of a component body; use JSX conditionals or `@pure` helpers",
+            ),
         }
     }
 
@@ -1628,6 +1616,14 @@ fn compute_component_shared_mount_locals(
     )
 }
 
+type LoweredSignalsTuple = (
+    Vec<TrackedSignal>,
+    HashMap<u16, IrType>,
+    HashMap<u16, Vec<u16>>,
+    Vec<SigSlotId>,
+    HashSet<SymbolId>,
+);
+
 fn lower_signals_and_computeds<'a>(
     comp: &DiscoveredComponent<'a>,
     decls: &mut ComponentBodyDecls<'a>,
@@ -1636,16 +1632,12 @@ fn lower_signals_and_computeds<'a>(
     emit: &mut LowerEmitState,
     body: &mut Vec<SsrInstr>,
     diagnostics: &mut Vec<FrontendDiagnostic>,
-) -> (
-    Vec<TrackedSignal>,
-    HashMap<u16, IrType>,
-    Vec<SigSlotId>,
-    HashSet<SymbolId>,
-) {
+) -> LoweredSignalsTuple {
     let module = expr_ctx.module;
     let src = expr_ctx.src;
     let mut all_sig_slots: Vec<SigSlotId> = Vec::new();
     let mut signal_types: HashMap<u16, IrType> = HashMap::new();
+    let mut computed_deps: HashMap<u16, Vec<u16>> = HashMap::new();
     let mut hoisted_const_syms: HashSet<SymbolId> = HashSet::new();
 
     let mutable_local_syms: Vec<SymbolId> = decls
@@ -1910,8 +1902,13 @@ fn lower_signals_and_computeds<'a>(
         let (imports, module_decls) = expr_ctx.ctx.collect_chunk_deps(module, src.source, pc.span);
 
         let uses_kbp_runtime = detect_kbp_runtime_usage(src.source, pc.span, &captured_dep_indices);
-        let (needs_complex_kbp, needs_schemas) =
-            compute_signals_kbp_needs(&captured_dep_indices, &signal_types, &expr_ctx.ctx.schemas);
+        let (needs_complex_kbp, needs_schemas) = compute_signals_kbp_needs(
+            &captured_dep_indices,
+            &signal_types,
+            &computed_deps,
+            &expr_ctx.ctx.schemas,
+        );
+        computed_deps.insert(slot.0 as u16, captured_dep_indices.clone());
 
         let spec = ChunkSpec {
             source_file: &src.display_path,
@@ -1960,26 +1957,71 @@ fn lower_signals_and_computeds<'a>(
     (
         tracked_signals,
         signal_types,
+        computed_deps,
         all_sig_slots,
         hoisted_const_syms,
     )
 }
 
-fn compute_signals_kbp_needs(
-    captured_signals: &[u16],
-    signal_types: &HashMap<u16, IrType>,
-    schemas: &SchemaRegistry<'_>,
-) -> (bool, bool) {
-    let mut complex = false;
-    let mut needs_schemas = false;
-    for &sig_idx in captured_signals {
-        if let Some(&ty) = signal_types.get(&sig_idx) {
-            let (c, s) = classify_kbp_type_needs(ty, schemas);
-            complex |= c;
-            needs_schemas |= s;
+pub(super) fn extract_lazy_modifiers(
+    src: &ModuleSource<'_>,
+    expr: &Expression<'_>,
+    diagnostics: &mut Vec<FrontendDiagnostic>,
+) -> u8 {
+    let Expression::ObjectExpression(obj) = unwrap_ts_wrappers(expr) else {
+        push_e0303(
+            diagnostics,
+            src,
+            expr.span(),
+            "`lazy$()` options argument must be an object literal",
+        );
+        return 0;
+    };
+    let mut mods = 0u8;
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            push_e0303(
+                diagnostics,
+                src,
+                prop.span(),
+                "spread properties in `lazy$()` options are not supported",
+            );
+            continue;
+        };
+        let Some(key) = property_key_name(&p.key) else {
+            continue;
+        };
+        let bit = match key.as_str() {
+            "preventDefault" => 0x01,
+            "stopPropagation" => 0x02,
+            "self" => 0x04,
+            other => {
+                push_e0303(
+                    diagnostics,
+                    src,
+                    p.span,
+                    format!(
+                        "unrecognized `lazy$()` option `{other}`; valid options are `preventDefault`, `stopPropagation`, and `self`"
+                    ),
+                );
+                continue;
+            }
+        };
+        match unwrap_ts_wrappers(&p.value) {
+            Expression::BooleanLiteral(b) => {
+                if b.value {
+                    mods |= bit;
+                }
+            }
+            _ => push_e0303(
+                diagnostics,
+                src,
+                p.value.span(),
+                format!("`lazy$()` option `{key}` must be a static boolean literal"),
+            ),
         }
     }
-    (complex, needs_schemas)
+    mods
 }
 
 fn extract_mount_trigger(
@@ -2018,16 +2060,12 @@ fn extract_mount_trigger(
             }
             _ => {}
         }
-        diagnostics.push(
-            FrontendDiagnostic::from_span(
-                src,
-                p.value.span(),
-                "E0303",
-                "unrecognized `onMountClient` trigger value",
-            )
-            .with_help(
-                "valid triggers are \"visible\", \"idle\", \"interaction\", or `{ media: \"...\" }`",
-            ),
+        push_e0303_help(
+            diagnostics,
+            src,
+            p.value.span(),
+            "unrecognized `onMountClient` trigger value",
+            "valid triggers are \"visible\", \"idle\", \"interaction\", or `{ media: \"...\" }`",
         );
         return None;
     }
@@ -2043,6 +2081,7 @@ fn lower_hooks_and_lazies(
     decls: &ComponentBodyDecls<'_>,
     tracked_signals: &[TrackedSignal],
     signal_types: &HashMap<u16, IrType>,
+    computed_deps: &HashMap<u16, Vec<u16>>,
     shared_mount_locals: &HashSet<SymbolId>,
     emit: &mut LowerEmitState,
 ) -> (
@@ -2050,6 +2089,51 @@ fn lower_hooks_and_lazies(
     Option<String>,
     HashMap<SymbolId, LazyHandlerInfo>,
 ) {
+    let mut push_captured_chunk =
+        |kind: ClientChunkKind, span: Span, is_async: bool, is_mount: bool| {
+            let caps = classify_closure_captures(
+                &module.semantic,
+                span,
+                tracked_signals,
+                &decls.tracked_locals,
+                shared_mount_locals,
+                &[],
+                is_mount,
+            );
+            let (signal_names, store_bindings) =
+                build_signal_chunk_meta(&caps.captured_signals, tracked_signals);
+            let (imports, module_decls) = ctx.collect_chunk_deps(module, src.source, span);
+            let uses_kbp_runtime =
+                detect_kbp_runtime_usage(src.source, span, &caps.captured_signals);
+            let (needs_complex_kbp, needs_schemas) = compute_signals_kbp_needs(
+                &caps.captured_signals,
+                signal_types,
+                computed_deps,
+                &ctx.schemas,
+            );
+            let sym = emit.chunks.push(
+                ChunkSpec {
+                    source_file: &src.display_path,
+                    component_name: &comp.name,
+                    kind,
+                    span,
+                    captured_signals: caps.captured_signals,
+                    captured_locals: caps.captured_locals,
+                    signal_names,
+                    store_bindings,
+                    imports,
+                    module_decls,
+                    uses_mount_scope: caps.uses_mount_scope,
+                    is_async,
+                    uses_kbp_runtime,
+                    needs_complex_kbp,
+                    needs_schemas,
+                },
+                src.source,
+            );
+            (sym, caps.uses_mount_scope)
+        };
+
     let mut hook_syms: Vec<String> = Vec::with_capacity(decls.pending_hooks.len());
     let mut mount_trigger: Option<String> = None;
     let mut saw_eager_hook = false;
@@ -2061,90 +2145,30 @@ fn lower_hooks_and_lazies(
         } else if !saw_eager_hook && mount_trigger.is_none() {
             mount_trigger.clone_from(&hook.trigger);
         }
-        let is_mount = hook.kind == ClientChunkKind::MountHook;
-        let caps = classify_closure_captures(
-            &module.semantic,
+        let (sym, _) = push_captured_chunk(
+            hook.kind,
             hook.span,
-            tracked_signals,
-            &decls.tracked_locals,
-            shared_mount_locals,
-            &[],
-            is_mount,
-        );
-        let (signal_names, store_bindings) =
-            build_signal_chunk_meta(&caps.captured_signals, tracked_signals);
-        let (imports, module_decls) = ctx.collect_chunk_deps(module, src.source, hook.span);
-        let uses_kbp_runtime =
-            detect_kbp_runtime_usage(src.source, hook.span, &caps.captured_signals);
-        let (needs_complex_kbp, needs_schemas) =
-            compute_signals_kbp_needs(&caps.captured_signals, signal_types, &ctx.schemas);
-        let sym = emit.chunks.push(
-            ChunkSpec {
-                source_file: &src.display_path,
-                component_name: &comp.name,
-                kind: hook.kind,
-                span: hook.span,
-                captured_signals: caps.captured_signals,
-                captured_locals: caps.captured_locals,
-                signal_names,
-                store_bindings,
-                imports,
-                module_decls,
-                uses_mount_scope: caps.uses_mount_scope,
-                is_async: hook.is_async,
-                uses_kbp_runtime,
-                needs_complex_kbp,
-                needs_schemas,
-            },
-            src.source,
+            hook.is_async,
+            hook.kind == ClientChunkKind::MountHook,
         );
         hook_syms.push(sym);
     }
 
     let mut lazy_handlers: HashMap<SymbolId, LazyHandlerInfo> = HashMap::new();
     for lazy in &decls.pending_lazies {
-        let caps = classify_closure_captures(
-            &module.semantic,
+        let (chunk_sym, uses_mount_scope) = push_captured_chunk(
+            ClientChunkKind::LazyHandler,
             lazy.span,
-            tracked_signals,
-            &decls.tracked_locals,
-            shared_mount_locals,
-            &[],
+            lazy.is_async,
             false,
-        );
-        let (signal_names, store_bindings) =
-            build_signal_chunk_meta(&caps.captured_signals, tracked_signals);
-        let (imports, module_decls) = ctx.collect_chunk_deps(module, src.source, lazy.span);
-        let uses_kbp_runtime =
-            detect_kbp_runtime_usage(src.source, lazy.span, &caps.captured_signals);
-        let (needs_complex_kbp, needs_schemas) =
-            compute_signals_kbp_needs(&caps.captured_signals, signal_types, &ctx.schemas);
-        let chunk_sym = emit.chunks.push(
-            ChunkSpec {
-                source_file: &src.display_path,
-                component_name: &comp.name,
-                kind: ClientChunkKind::LazyHandler,
-                span: lazy.span,
-                captured_signals: caps.captured_signals,
-                captured_locals: caps.captured_locals,
-                signal_names,
-                store_bindings,
-                imports,
-                module_decls,
-                uses_mount_scope: caps.uses_mount_scope,
-                is_async: lazy.is_async,
-                uses_kbp_runtime,
-                needs_complex_kbp,
-                needs_schemas,
-            },
-            src.source,
         );
         lazy_handlers.insert(
             lazy.symbol_id,
             LazyHandlerInfo {
                 chunk_sym,
-                uses_mount_scope: caps.uses_mount_scope,
+                uses_mount_scope,
                 span: lazy.span,
+                modifiers: lazy.modifiers,
             },
         );
     }
@@ -2567,25 +2591,23 @@ fn lower_computed_stmts_inner<'a>(
         match stmt {
             Statement::VariableDeclaration(var_decl) => {
                 if in_conditional {
-                    diagnostics.push(
-                        FrontendDiagnostic::from_span(
-                            ctx.src,
-                            var_decl.span,
-                            "E0303",
-                            "variable declarations inside conditional branches of `computed()` are not supported",
-                        )
-                        .with_help("extract conditional logic into a `@pure` helper function"),
+                    push_e0303_help(
+                        diagnostics,
+                        ctx.src,
+                        var_decl.span,
+                        "variable declarations inside conditional branches of `computed()` are not supported",
+                        "extract conditional logic into a `@pure` helper function",
                     );
                     return None;
                 }
                 for d in &var_decl.declarations {
                     let BindingPattern::BindingIdentifier(id) = &d.id else {
-                        diagnostics.push(FrontendDiagnostic::from_span(
+                        push_e0303(
+                            diagnostics,
                             ctx.src,
                             d.span,
-                            "E0303",
                             "destructuring declarations are not supported inside `computed()`",
-                        ));
+                        );
                         continue;
                     };
                     let Some(init) = &d.init else {
@@ -2665,14 +2687,12 @@ fn lower_computed_stmts_inner<'a>(
                     ));
                 }
                 if diagnostics.len() == diags_before {
-                    diagnostics.push(
-                        FrontendDiagnostic::from_span(
-                            ctx.src,
-                            if_s.span,
-                            "E0303",
-                            "conditional `if` inside `computed()` must return a value on all branches",
-                        )
-                        .with_help("add an explicit `else` or trailing `return`"),
+                    push_e0303_help(
+                        diagnostics,
+                        ctx.src,
+                        if_s.span,
+                        "conditional `if` inside `computed()` must return a value on all branches",
+                        "add an explicit `else` or trailing `return`",
                     );
                 }
                 return None;
@@ -2681,14 +2701,12 @@ fn lower_computed_stmts_inner<'a>(
             | Statement::TSTypeAliasDeclaration(_)
             | Statement::TSInterfaceDeclaration(_) => {}
             other => {
-                diagnostics.push(
-                    FrontendDiagnostic::from_span(
-                        ctx.src,
-                        other.span(),
-                        "E0303",
-                        "statement is not supported inside `computed()`",
-                    )
-                    .with_help("extract complex logic into a `@pure` helper function"),
+                push_e0303_help(
+                    diagnostics,
+                    ctx.src,
+                    other.span(),
+                    "statement is not supported inside `computed()`",
+                    "extract complex logic into a `@pure` helper function",
                 );
                 return None;
             }

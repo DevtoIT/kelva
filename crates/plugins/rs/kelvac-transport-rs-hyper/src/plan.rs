@@ -1,7 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use kelvac_ir::{
-    IrAsyncTask, IrHeadMode, IrRoute, IrRpcEndpoint, IrStaticHead, IrType, SsrInstr, wire,
+    IrAsyncTask, IrHeadMode, IrRoute, IrRouteParam, IrRpcEndpoint, IrStaticHead, IrType, SsrInstr,
+    wire,
 };
 use kelvac_rs_common::{
     ActionSourceMeta, claim_unique, escape_rust_ident, to_pascal_ident, to_snake_raw,
@@ -9,6 +10,7 @@ use kelvac_rs_common::{
 
 use crate::emit::HyperTransportEmitter;
 
+#[derive(Clone)]
 pub(crate) struct RouteParamsPlan {
     pub(crate) struct_name: String,
     pub(crate) fields: Vec<(String, String)>,
@@ -20,12 +22,14 @@ pub(crate) struct RouteLayoutStep {
     pub(crate) props_ir_ty: IrType,
     pub(crate) loader_method: Option<String>,
     pub(crate) loader_slot_idx: Option<usize>,
+    pub(crate) layout_params: Option<(String, Vec<(String, String)>)>,
     pub(crate) empty_props_expr: Option<String>,
 }
 
 pub(crate) struct LayoutLoaderPlan {
     pub(crate) method_name: String,
     pub(crate) props_ty: String,
+    pub(crate) params: Option<RouteParamsPlan>,
 }
 
 pub(crate) struct AsyncTaskPlan<'a> {
@@ -34,6 +38,11 @@ pub(crate) struct AsyncTaskPlan<'a> {
     pub(crate) comp_snake: String,
     pub(crate) comp_has_slot: bool,
     pub(crate) props_ty: String,
+    pub(crate) full_props_sid: Option<u16>,
+    pub(crate) input_args_sid: Option<u16>,
+    pub(crate) input_args_ty: Option<String>,
+    pub(crate) loaded_props_sid: Option<u16>,
+    pub(crate) loaded_props_ty: Option<String>,
     pub(crate) events_csv: String,
     pub(crate) child_async_tasks: Vec<usize>,
 }
@@ -55,6 +64,7 @@ pub(crate) struct RoutePlan<'a> {
     pub(crate) layout_header_key: Option<String>,
     pub(crate) page_async_tasks: Vec<usize>,
     pub(crate) layout_async_tasks: Vec<usize>,
+    pub(crate) layout_async_tasks_by_depth: Vec<Vec<usize>>,
     pub(crate) route_events_csv: String,
     pub(crate) uses_handles: bool,
 }
@@ -100,16 +110,24 @@ impl<'a> HyperTransportEmitter<'a> {
         let not_found_method_names = claim_route_methods(&not_found, &mut used_methods);
 
         let mut referenced_layouts = BTreeSet::new();
+        let mut layout_raw_params: HashMap<u32, Vec<IrRouteParam>> = HashMap::new();
         for route in regular.iter().chain(not_found.iter()) {
-            for &layout_idx in &route.layout_indices {
+            for (depth, &layout_idx) in route.layout_indices.iter().enumerate() {
                 if (layout_idx as usize) < self.ir.components.len() {
                     referenced_layouts.insert(layout_idx);
+                    if !layout_raw_params.contains_key(&layout_idx)
+                        && let Some(lparams) = route.layout_params.get(depth)
+                        && !lparams.is_empty()
+                    {
+                        layout_raw_params.insert(layout_idx, lparams.clone());
+                    }
                 }
             }
         }
 
         let mut layout_loaders = Vec::new();
-        let mut layout_loader_by_comp: HashMap<u32, String> = HashMap::new();
+        let mut layout_loader_by_comp: HashMap<u32, (String, Option<RouteParamsPlan>)> =
+            HashMap::new();
         for layout_idx in referenced_layouts {
             let comp = &self.ir.components[layout_idx as usize];
             if self.empty_props_expr(comp.props_type).is_none() {
@@ -119,10 +137,20 @@ impl<'a> HyperTransportEmitter<'a> {
                     format!("layout_{snake}"),
                     layout_idx as usize,
                 ));
-                layout_loader_by_comp.insert(layout_idx, method_name.clone());
+                let params = layout_raw_params.get(&layout_idx).map(|raw_list| {
+                    build_params_plan(
+                        snake,
+                        "Layout",
+                        layout_idx as usize,
+                        raw_list,
+                        &mut used_param_structs,
+                    )
+                });
+                layout_loader_by_comp.insert(layout_idx, (method_name.clone(), params.clone()));
                 layout_loaders.push(LayoutLoaderPlan {
                     method_name,
                     props_ty: self.views_type(comp.props_type),
+                    params,
                 });
             }
         }
@@ -137,12 +165,26 @@ impl<'a> HyperTransportEmitter<'a> {
             let method_name = escape_rust_ident(&claim_unique(&mut used_methods, snake, idx));
             let plan_idx = async_tasks.len();
             async_task_idx_by_id.insert(task.task_id, plan_idx);
+            let struct_sid = |ty: IrType| match ty {
+                IrType::Struct(sid) => Some(sid),
+                _ => None,
+            };
+            let full_props_sid = struct_sid(task.props_type);
+            let input_args_sid = task.input_props_type.and_then(struct_sid);
+            let input_args_ty = input_args_sid.map(|sid| self.views_type(IrType::Struct(sid)));
+            let loaded_props_sid = task.loaded_props_type.and_then(struct_sid);
+            let loaded_props_ty = loaded_props_sid.map(|sid| self.views_type(IrType::Struct(sid)));
             async_tasks.push(AsyncTaskPlan {
                 task,
                 method_name,
                 comp_snake: self.names.comp_snake[task.component_idx as usize].clone(),
                 comp_has_slot: comp.has_slot,
                 props_ty: self.views_type(task.props_type),
+                full_props_sid,
+                input_args_sid,
+                input_args_ty,
+                loaded_props_sid,
+                loaded_props_ty,
                 events_csv: task.events.join(","),
                 child_async_tasks: Vec::new(),
             });
@@ -197,7 +239,7 @@ impl<'a> HyperTransportEmitter<'a> {
         routes: Vec<&'a IrRoute>,
         method_names: Vec<String>,
         used_param_structs: &mut HashSet<String>,
-        layout_loader_by_comp: &HashMap<u32, String>,
+        layout_loader_by_comp: &HashMap<u32, (String, Option<RouteParamsPlan>)>,
         async_task_idx_by_id: &HashMap<u32, usize>,
     ) -> Vec<RoutePlan<'a>> {
         routes
@@ -223,7 +265,7 @@ impl<'a> HyperTransportEmitter<'a> {
         idx: usize,
         method_name: String,
         used_param_structs: &mut HashSet<String>,
-        layout_loader_by_comp: &HashMap<u32, String>,
+        layout_loader_by_comp: &HashMap<u32, (String, Option<RouteParamsPlan>)>,
         async_task_idx_by_id: &HashMap<u32, usize>,
     ) -> Option<RoutePlan<'a>> {
         let comp = self.ir.components.get(route.component_idx as usize)?;
@@ -233,23 +275,9 @@ impl<'a> HyperTransportEmitter<'a> {
 
         let base_slug = route_method_slug(&route.path, route.not_found);
 
-        let params = if route.params.is_empty() {
-            None
-        } else {
-            let base_pascal = to_pascal_ident(&base_slug, "Route");
-            let struct_name = claim_unique(used_param_structs, format!("{base_pascal}Params"), idx);
-            let mut used_fields = HashSet::new();
-            let mut fields = Vec::with_capacity(route.params.len());
-            for (p_idx, p) in route.params.iter().enumerate() {
-                let raw = to_snake_raw(&p.name, "param");
-                let unique = claim_unique(&mut used_fields, raw, p_idx);
-                fields.push((escape_rust_ident(&unique), p.name.clone()));
-            }
-            Some(RouteParamsPlan {
-                struct_name,
-                fields,
-            })
-        };
+        let params = (!route.params.is_empty()).then(|| {
+            build_params_plan(&base_slug, "Route", idx, &route.params, used_param_structs)
+        });
 
         let (dynamic_head, static_head) = match &route.head {
             IrHeadMode::None => (false, None),
@@ -281,7 +309,28 @@ impl<'a> HyperTransportEmitter<'a> {
                 continue;
             };
             let empty_expr = self.empty_props_expr(lcomp.props_type);
-            let loader_method = layout_loader_by_comp.get(&layout_idx).cloned();
+            let loader_entry = layout_loader_by_comp.get(&layout_idx);
+            let loader_method = loader_entry.map(|(m, _)| m.clone());
+            let layout_params = loader_entry.and_then(|(_, lp_opt)| {
+                let lp = lp_opt.as_ref()?;
+                let mapped: Vec<(String, String)> = lp
+                    .fields
+                    .iter()
+                    .map(|(lp_field_ident, raw_name)| {
+                        let route_field_ident = params
+                            .as_ref()
+                            .and_then(|rp| {
+                                rp.fields
+                                    .iter()
+                                    .find(|(_, r_raw)| r_raw == raw_name)
+                                    .map(|(r_ident, _)| r_ident.clone())
+                            })
+                            .unwrap_or_default();
+                        (lp_field_ident.clone(), route_field_ident)
+                    })
+                    .collect();
+                Some((lp.struct_name.clone(), mapped))
+            });
             let loader_slot_idx = loader_method.as_ref().map(|_| {
                 let slot = loaded_layout_count;
                 loaded_layout_count += 1;
@@ -293,6 +342,7 @@ impl<'a> HyperTransportEmitter<'a> {
                 props_ir_ty: lcomp.props_type,
                 loader_method,
                 loader_slot_idx,
+                layout_params,
                 empty_props_expr: empty_expr,
             });
         }
@@ -321,6 +371,41 @@ impl<'a> HyperTransportEmitter<'a> {
             .filter_map(|id| async_task_idx_by_id.get(id).copied())
             .collect();
 
+        let layout_async_tasks_by_depth: Vec<Vec<usize>> =
+            if !route.layout_async_task_ids_by_depth.is_empty() {
+                route
+                    .layout_async_task_ids_by_depth
+                    .iter()
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|id| async_task_idx_by_id.get(id).copied())
+                            .collect()
+                    })
+                    .collect()
+            } else if !layout_async_tasks.is_empty() {
+                let allowed: HashSet<usize> = layout_async_tasks.iter().copied().collect();
+                route
+                    .layout_indices
+                    .iter()
+                    .map(|&l_idx| {
+                        let mut tids = Vec::new();
+                        let mut visited = HashSet::new();
+                        collect_component_async_task_ids(
+                            &self.ir.components,
+                            l_idx,
+                            &mut visited,
+                            &mut tids,
+                        );
+                        tids.into_iter()
+                            .filter_map(|id| async_task_idx_by_id.get(&id).copied())
+                            .filter(|idx| allowed.contains(idx))
+                            .collect()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
         let route_events_csv = route.events.join(",");
         let uses_handles = self.route_uses_server_handles(route);
 
@@ -341,6 +426,7 @@ impl<'a> HyperTransportEmitter<'a> {
             layout_header_key,
             page_async_tasks,
             layout_async_tasks,
+            layout_async_tasks_by_depth,
             route_events_csv,
             uses_handles,
         })
@@ -432,7 +518,11 @@ impl<'a> HyperTransportEmitter<'a> {
                 escape_rust_ident(&claim_unique(used_methods, base, idx))
             };
 
-            let mut used_params = HashSet::new();
+            let mut used_params = HashSet::from([
+                "rpc".to_owned(),
+                "handlers".to_owned(),
+                "actor_hash".to_owned(),
+            ]);
             let mut param_names = Vec::with_capacity(rpc.params.len());
             for (p_idx, (pname, _)) in rpc.params.iter().enumerate() {
                 let raw = to_snake_raw(pname, "arg");
@@ -449,6 +539,33 @@ impl<'a> HyperTransportEmitter<'a> {
             });
         }
         plans
+    }
+}
+
+fn build_params_plan(
+    slug: &str,
+    fallback: &str,
+    id: usize,
+    raw_list: &[IrRouteParam],
+    used_param_structs: &mut HashSet<String>,
+) -> RouteParamsPlan {
+    let base_pascal = to_pascal_ident(slug, fallback);
+    let struct_name = claim_unique(used_param_structs, format!("{base_pascal}Params"), id);
+    let mut used_fields = HashSet::new();
+    let fields = raw_list
+        .iter()
+        .enumerate()
+        .map(|(p_idx, p)| {
+            let raw = to_snake_raw(&p.name, "param");
+            (
+                escape_rust_ident(&claim_unique(&mut used_fields, raw, p_idx)),
+                p.name.clone(),
+            )
+        })
+        .collect();
+    RouteParamsPlan {
+        struct_name,
+        fields,
     }
 }
 

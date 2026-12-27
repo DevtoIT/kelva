@@ -159,6 +159,17 @@ impl<'a> RustViewEmitter<'a> {
         w.line("use props::*;");
         w.blank();
 
+        for task in &self.ir.async_tasks {
+            if let Some(IrType::Struct(args_sid)) = task.input_props_type
+                && let Some(args_name) = self.names.struct_names.get(&args_sid)
+            {
+                let tid = task.task_id;
+                w.lines(&format!(
+                    "thread_local! {{\n    static __ASYNC_ARGS_{tid}: std::cell::RefCell<std::collections::VecDeque<props::{args_name}>> = const {{ std::cell::RefCell::new(std::collections::VecDeque::new()) }};\n}}\n#[doc(hidden)]\npub fn __clear_async_args_{tid}() {{\n    __ASYNC_ARGS_{tid}.with(|q| q.borrow_mut().clear());\n}}\n#[doc(hidden)]\npub fn __push_async_args_{tid}(args: props::{args_name}) {{\n    __ASYNC_ARGS_{tid}.with(|q| q.borrow_mut().push_back(args));\n}}\n#[doc(hidden)]\npub fn __take_async_args_{tid}() -> Option<props::{args_name}> {{\n    __ASYNC_ARGS_{tid}.with(|q| q.borrow_mut().pop_front())\n}}\n"
+                ));
+            }
+        }
+
         for s in &self.ir.structs {
             self.emit_struct_encoder(&mut w, s);
         }

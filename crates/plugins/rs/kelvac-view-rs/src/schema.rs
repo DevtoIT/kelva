@@ -1,78 +1,41 @@
 use kelvac_ir::{IrComponent, IrEnumSchema, IrStructField, IrStructSchema, IrType, IrUnionSchema};
-use kelvac_rs_common::CodeWriter;
+use kelvac_rs_common::{CodeWriter, emit_enum_type_def, emit_struct_type_def, emit_union_type_def};
 
 use crate::emit::RustViewEmitter;
 
 impl RustViewEmitter<'_> {
     pub(crate) fn emit_struct_def(&self, w: &mut CodeWriter, s: &IrStructSchema) {
-        let name = &self.names.struct_names[&s.schema_id];
-        let fnames = &self.names.struct_fields[&s.schema_id];
-
-        if s.fields.is_empty() {
-            w.line("#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]");
-            w.line_fmt(format_args!("pub struct {name} {{}}"));
-            w.blank();
-            return;
-        }
-
-        w.line("#[derive(Debug, Clone, PartialEq)]");
-        w.block(&format!("pub struct {name}"), |w| {
-            for (idx, field) in s.fields.iter().enumerate() {
-                let fname = &fnames[idx];
-                let boxed = self.cyclic_struct_set.contains(&(s.schema_id, idx));
-                let fty = self.rust_field_type(field.ty, boxed);
-                w.line_fmt(format_args!("pub {fname}: {fty},"));
-            }
-        });
-        w.blank();
+        emit_struct_type_def(
+            w,
+            s,
+            &self.names.struct_names[&s.schema_id],
+            &self.names.struct_fields[&s.schema_id],
+            &self.cyclic_struct_set,
+            |ty, boxed| self.rust_field_type(ty, boxed),
+        );
     }
 
     pub(crate) fn emit_enum_def(&self, w: &mut CodeWriter, e: &IrEnumSchema) {
-        let name = &self.names.enum_names[&e.schema_id];
-        let vnames = &self.names.enum_variants[&e.schema_id];
-
-        w.line("#[derive(Debug, Clone, PartialEq)]");
-        w.block(&format!("pub enum {name}"), |w| {
-            for (v_idx, variant) in e.variants.iter().enumerate() {
-                let vname = &vnames[v_idx];
-                if variant.fields.is_empty() {
-                    w.line_fmt(format_args!("{vname},"));
-                } else {
-                    let vfnames = self
-                        .names
-                        .enum_variant_fields(e.schema_id, v_idx)
-                        .unwrap_or(&[]);
-                    w.block_suffix(vname, ",", |w| {
-                        for (f_idx, field) in variant.fields.iter().enumerate() {
-                            let fname = &vfnames[f_idx];
-                            let boxed = self.cyclic_enum_set.contains(&(e.schema_id, v_idx, f_idx));
-                            let fty = self.rust_field_type(field.ty, boxed);
-                            w.line_fmt(format_args!("{fname}: {fty},"));
-                        }
-                    });
-                }
-            }
-        });
-        w.blank();
+        emit_enum_type_def(
+            w,
+            e,
+            &self.names.enum_names[&e.schema_id],
+            &self.names,
+            &self.cyclic_enum_set,
+            |ty, boxed| self.rust_field_type(ty, boxed),
+        );
     }
 
     pub(crate) fn emit_union_def(&self, w: &mut CodeWriter, u: &IrUnionSchema) {
-        let name = &self.names.union_names[&u.schema_id];
-        let vnames = &self.names.union_variants[&u.schema_id];
-
-        w.line("#[derive(Debug, Clone, PartialEq)]");
-        w.block(&format!("pub enum {name}"), |w| {
-            for (v_idx, &tid) in u.variants.iter().enumerate() {
-                let vname = &vnames[v_idx];
-                let boxed = self.cyclic_union_set.contains(&(u.schema_id, v_idx));
-                let vty = self
-                    .ir
-                    .resolve_type(tid)
-                    .map_or_else(|| "()".to_owned(), |t| self.rust_field_type(t, boxed));
-                w.line_fmt(format_args!("{vname}({vty}),"));
-            }
-        });
-        w.blank();
+        emit_union_type_def(
+            w,
+            self.ir,
+            u,
+            &self.names.union_names[&u.schema_id],
+            &self.names.union_variants[&u.schema_id],
+            &self.cyclic_union_set,
+            |ty, boxed| self.rust_field_type(ty, boxed),
+        );
     }
 
     pub(crate) fn emit_struct_encoder(&self, w: &mut CodeWriter, s: &IrStructSchema) {

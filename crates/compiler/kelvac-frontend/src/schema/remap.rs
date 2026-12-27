@@ -2,8 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use kelvac_ir::{
     IrEnumSchema, IrEnumVariant, IrRpcEndpoint, IrStructField, IrStructSchema, IrTupleSchema,
-    IrType, IrUnionSchema, TypeId,
+    IrType, IrUnionSchema, MAX_ENUM_VARIANTS, TypeId,
 };
+
+use crate::diag::FrontendDiagnostic;
 
 use super::SchemaRegistry;
 
@@ -16,6 +18,8 @@ pub(super) struct SchemaRemapper<'r, 'a> {
     pub(super) union_id_map: HashMap<u16, u16>,
     pub(super) type_id_map: HashMap<TypeId, TypeId>,
     pub(super) visiting: HashSet<TypeId>,
+    pub(super) source_file: String,
+    pub(super) diagnostics: &'r mut Vec<FrontendDiagnostic>,
 }
 
 impl SchemaRemapper<'_, '_> {
@@ -32,7 +36,8 @@ impl SchemaRemapper<'_, '_> {
 
     fn remap_type(&mut self, ty: IrType) -> IrType {
         match ty {
-            IrType::Bool
+            IrType::Unit
+            | IrType::Bool
             | IrType::I32
             | IrType::I64
             | IrType::F64
@@ -63,13 +68,29 @@ impl SchemaRemapper<'_, '_> {
             return mapped;
         }
         if !self.visiting.insert(old_id) {
-            return self.registry.intern_type(IrType::Utf8Str);
+            self.diagnostics.push(FrontendDiagnostic::file_error(
+                self.source_file.clone(),
+                "E0201",
+                format!(
+                    "cyclic type reference (type pool index {}) is not supported in discovered boundary schemas",
+                    old_id.0
+                ),
+            ));
+            return self.registry.intern_type(IrType::Unit);
         }
-        let remapped = self
-            .src_type_pool
-            .get(old_id.0 as usize)
-            .copied()
-            .map_or(IrType::Utf8Str, |inner| self.remap_type(inner));
+        let remapped = if let Some(&inner) = self.src_type_pool.get(old_id.0 as usize) {
+            self.remap_type(inner)
+        } else {
+            self.diagnostics.push(FrontendDiagnostic::file_error(
+                self.source_file.clone(),
+                "E0201",
+                format!(
+                    "out-of-bounds type pool index {} in discovered boundary schema",
+                    old_id.0
+                ),
+            ));
+            IrType::Unit
+        };
         self.visiting.remove(&old_id);
         let new_id = self.registry.intern_type(remapped);
         self.type_id_map.insert(old_id, new_id);
@@ -78,6 +99,7 @@ impl SchemaRemapper<'_, '_> {
 }
 
 impl SchemaRegistry<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn merge_discovered(
         &mut self,
         src_type_pool: &[IrType],
@@ -86,6 +108,7 @@ impl SchemaRegistry<'_> {
         src_tuples: &[IrTupleSchema],
         src_unions: &[IrUnionSchema],
         src_rpcs: &[IrRpcEndpoint],
+        diagnostics: &mut Vec<FrontendDiagnostic>,
     ) -> Vec<IrRpcEndpoint> {
         if src_rpcs.is_empty()
             && src_structs.is_empty()
@@ -96,15 +119,37 @@ impl SchemaRegistry<'_> {
             return Vec::new();
         }
 
+        let fallback_file = src_rpcs
+            .first()
+            .map_or_else(|| "<discovered>".to_owned(), |r| r.source_file.clone());
+
         let needed = src_structs
             .len()
             .saturating_add(src_enums.len())
             .saturating_add(src_tuples.len())
             .saturating_add(src_unions.len());
-        assert!(
-            needed <= self.remaining_schema_ids(),
-            "schema ID limit exceeded while merging discovered schemas (maximum 65,534 boundary schemas per build)"
-        );
+        if needed > self.remaining_schema_ids() {
+            diagnostics.push(FrontendDiagnostic::file_error(
+                fallback_file,
+                "E0201",
+                "schema ID limit exceeded while merging discovered schemas (maximum 65,534 boundary schemas per build)",
+            ));
+            return Vec::new();
+        }
+
+        for e in src_enums {
+            if e.variants.len() > MAX_ENUM_VARIANTS {
+                diagnostics.push(FrontendDiagnostic::file_error(
+                    fallback_file.clone(),
+                    "E0201",
+                    format!(
+                        "enum `{}` has {} variants, exceeding the maximum of {MAX_ENUM_VARIANTS} variants",
+                        e.name,
+                        e.variants.len()
+                    ),
+                ));
+            }
+        }
 
         let mut struct_id_map: HashMap<u16, u16> = HashMap::with_capacity(src_structs.len());
         for s in src_structs {
@@ -139,6 +184,8 @@ impl SchemaRegistry<'_> {
             union_id_map,
             type_id_map: HashMap::new(),
             visiting: HashSet::new(),
+            source_file: fallback_file.clone(),
+            diagnostics,
         };
 
         for s in src_structs {
@@ -158,6 +205,7 @@ impl SchemaRegistry<'_> {
             let variants = e
                 .variants
                 .iter()
+                .take(MAX_ENUM_VARIANTS)
                 .map(|v| IrEnumVariant {
                     name: v.name.clone(),
                     tag_value: v.tag_value.clone(),
@@ -192,6 +240,7 @@ impl SchemaRegistry<'_> {
             });
         }
 
+        let mut added_unions: Vec<(String, Vec<TypeId>)> = Vec::with_capacity(src_unions.len());
         for u in src_unions {
             let new_sid = remapper.union_id_map[&u.schema_id];
             let variants: Vec<TypeId> = u
@@ -204,6 +253,7 @@ impl SchemaRegistry<'_> {
                 .union_cache
                 .entry(variants.clone())
                 .or_insert(new_sid);
+            added_unions.push((u.name.clone(), variants.clone()));
             remapper.registry.unions.push(IrUnionSchema {
                 schema_id: new_sid,
                 name: u.name.clone(),
@@ -211,20 +261,39 @@ impl SchemaRegistry<'_> {
             });
         }
 
-        src_rpcs
+        let remapped_rpcs: Vec<IrRpcEndpoint> = src_rpcs
             .iter()
-            .map(|rpc| IrRpcEndpoint {
-                rpc_id: rpc.rpc_id,
-                name: rpc.name.clone(),
-                source_file: rpc.source_file.clone(),
-                source_symbol: rpc.source_symbol.clone(),
-                params: rpc
-                    .params
-                    .iter()
-                    .map(|(pname, pty)| (pname.clone(), remapper.remap_type(*pty)))
-                    .collect(),
-                ret_ty: remapper.remap_type(rpc.ret_ty),
+            .map(|rpc| {
+                remapper.source_file.clone_from(&rpc.source_file);
+                IrRpcEndpoint {
+                    rpc_id: rpc.rpc_id,
+                    name: rpc.name.clone(),
+                    source_file: rpc.source_file.clone(),
+                    source_symbol: rpc.source_symbol.clone(),
+                    params: rpc
+                        .params
+                        .iter()
+                        .map(|(pname, pty)| (pname.clone(), remapper.remap_type(*pty)))
+                        .collect(),
+                    ret_ty: remapper.remap_type(rpc.ret_ty),
+                }
             })
-            .collect()
+            .collect();
+
+        for (u_name, variants) in added_unions {
+            if let Some((lhs, rhs)) = self.find_ambiguous_union_pair(&variants) {
+                diagnostics.push(FrontendDiagnostic::file_error(
+                    fallback_file.clone(),
+                    "E0201",
+                    format!(
+                        "union `{u_name}` variants `{}` and `{}` are runtime-indistinguishable in unboxed JavaScript",
+                        self.display_type(lhs),
+                        self.display_type(rhs)
+                    ),
+                ));
+            }
+        }
+
+        remapped_rpcs
     }
 }

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub const DEV_PROTOCOL_VERSION: u32 = 1;
@@ -60,4 +62,6 @@ pub struct DevPropsPayload {
     pub props: IrValue,
     #[serde(default)]
     pub layout_props: Vec<IrValue>,
+    #[serde(default)]
+    pub async_slot_props: BTreeMap<u16, IrValue>,
 }

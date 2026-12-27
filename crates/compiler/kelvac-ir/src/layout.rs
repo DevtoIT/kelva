@@ -2,6 +2,7 @@ use crate::ir::{IrStructField, IrType};
 
 pub fn field_layout(ty: IrType, type_pool: &[IrType]) -> (u32, u32) {
     match ty {
+        IrType::Unit => (0, 1),
         IrType::Bool => (1, 1),
         IrType::I32 | IrType::Struct(_) => (4, 4),
         IrType::Option(inner_id) => {

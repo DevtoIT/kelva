@@ -5,10 +5,12 @@ use std::path::Path;
 use kelva_kbp::{compute_rpc_id, handle_schema_id};
 use kelvac_ir::{
     DiagnosticLevel, DiscoverContext, DiscoverOutput, IrEnumSchema, IrEnumVariant, IrRpcEndpoint,
-    IrStructField, IrStructSchema, IrTupleSchema, IrType, IrUnionSchema, PluginDiagnostic, TypeId,
-    layout_struct_fields,
+    IrStructField, IrStructSchema, IrTupleSchema, IrType, IrUnionSchema, MAX_ENUM_VARIANTS,
+    PluginDiagnostic, TypeId, layout_struct_fields,
 };
-use kelvac_rs_common::{ActionSourceMeta, validate_known_options};
+use kelvac_rs_common::{
+    ActionLocalTypeDef, ActionSourceMeta, ActionTypeSpec, escape_rust_ident, validate_known_options,
+};
 
 use crate::ALLOWED_VIEW_OPTIONS;
 
@@ -17,20 +19,25 @@ struct ParsedRustFile {
     ast: syn::File,
 }
 
+#[derive(Clone)]
 enum LocalTypeDecl<'a> {
     Struct {
         item: &'a syn::ItemStruct,
         source_file: String,
+        mod_path: Vec<String>,
     },
     Enum {
         item: &'a syn::ItemEnum,
         source_file: String,
+        mod_path: Vec<String>,
     },
 }
 
 struct DiscoverState<'a> {
-    local_decls: HashMap<String, LocalTypeDecl<'a>>,
-    duplicate_decls: HashSet<String>,
+    scoped_decls: HashMap<(Vec<String>, String), LocalTypeDecl<'a>>,
+    duplicate_scoped_decls: HashSet<(Vec<String>, String)>,
+    bare_decls: HashMap<String, LocalTypeDecl<'a>>,
+    duplicate_bare_decls: HashSet<String>,
     type_pool: Vec<IrType>,
     type_pool_map: HashMap<IrType, TypeId>,
     structs: Vec<IrStructSchema>,
@@ -38,7 +45,8 @@ struct DiscoverState<'a> {
     tuples: Vec<IrTupleSchema>,
     tuple_cache: HashMap<Vec<TypeId>, u16>,
     unions: Vec<IrUnionSchema>,
-    named_cache: HashMap<String, IrType>,
+    named_cache: HashMap<(Vec<String>, String), (IrType, String)>,
+    local_type_defs: BTreeMap<String, ActionLocalTypeDef>,
     handle_tags: BTreeMap<u16, String>,
     rpc_meta: BTreeMap<u32, serde_json::Value>,
     next_schema_id: u16,
@@ -47,12 +55,16 @@ struct DiscoverState<'a> {
 
 impl<'a> DiscoverState<'a> {
     fn new(
-        local_decls: HashMap<String, LocalTypeDecl<'a>>,
-        duplicate_decls: HashSet<String>,
+        scoped_decls: HashMap<(Vec<String>, String), LocalTypeDecl<'a>>,
+        duplicate_scoped_decls: HashSet<(Vec<String>, String)>,
+        bare_decls: HashMap<String, LocalTypeDecl<'a>>,
+        duplicate_bare_decls: HashSet<String>,
     ) -> Self {
         Self {
-            local_decls,
-            duplicate_decls,
+            scoped_decls,
+            duplicate_scoped_decls,
+            bare_decls,
+            duplicate_bare_decls,
             type_pool: Vec::new(),
             type_pool_map: HashMap::new(),
             structs: Vec::new(),
@@ -61,6 +73,7 @@ impl<'a> DiscoverState<'a> {
             tuple_cache: HashMap::new(),
             unions: Vec::new(),
             named_cache: HashMap::new(),
+            local_type_defs: BTreeMap::new(),
             handle_tags: BTreeMap::new(),
             rpc_meta: BTreeMap::new(),
             next_schema_id: 1,
@@ -109,26 +122,118 @@ impl<'a> DiscoverState<'a> {
         })
     }
 
-    fn lower_borrowed_or_type(&mut self, ty: &syn::Type, source_file: &str) -> Option<IrType> {
+    fn lower_borrowed_or_type(
+        &mut self,
+        ty: &syn::Type,
+        current_mod: &[String],
+        source_file: &str,
+    ) -> Option<(IrType, ActionTypeSpec)> {
         let inner = unwrap_type_wrappers(ty);
         if is_path_ident(inner, "str") {
-            return Some(IrType::Utf8Str);
+            return Some((IrType::Utf8Str, ActionTypeSpec::BorrowStr));
         }
         if let syn::Type::Slice(slice) = inner
             && is_path_ident(&slice.elem, "u8")
         {
-            return Some(IrType::Bytes);
+            return Some((IrType::Bytes, ActionTypeSpec::BorrowBytes));
         }
-        self.lower_type(inner, source_file)
+        let (ir_ty, inner_spec) =
+            self.lower_type_with_spec(inner, current_mod, source_file, false)?;
+        Some((ir_ty, ActionTypeSpec::Borrow(Box::new(inner_spec))))
     }
 
-    fn lower_type(&mut self, ty: &syn::Type, source_file: &str) -> Option<IrType> {
+    fn is_ir_type_ord(&self, ty: IrType) -> bool {
+        match ty {
+            IrType::Unit
+            | IrType::Bool
+            | IrType::I32
+            | IrType::I64
+            | IrType::Utf8Str
+            | IrType::TrustedHtml
+            | IrType::Bytes
+            | IrType::Timestamp => true,
+            IrType::F64
+            | IrType::Struct(_)
+            | IrType::TaggedEnum(_)
+            | IrType::Union(_)
+            | IrType::ServerHandle { .. } => false,
+            IrType::Option(id) | IrType::List(id) | IrType::Set(id) => self
+                .type_pool
+                .get(id.0 as usize)
+                .is_some_and(|inner| self.is_ir_type_ord(*inner)),
+            IrType::Map(k_id, v_id) => {
+                self.type_pool
+                    .get(k_id.0 as usize)
+                    .is_some_and(|k| self.is_ir_type_ord(*k))
+                    && self
+                        .type_pool
+                        .get(v_id.0 as usize)
+                        .is_some_and(|v| self.is_ir_type_ord(*v))
+            }
+            IrType::Tuple(sid) => {
+                self.tuples
+                    .iter()
+                    .find(|t| t.schema_id == sid)
+                    .is_some_and(|t| {
+                        t.elements.iter().all(|eid| {
+                            self.type_pool
+                                .get(eid.0 as usize)
+                                .is_some_and(|et| self.is_ir_type_ord(*et))
+                        })
+                    })
+            }
+        }
+    }
+
+    fn require_ord_type(&mut self, ty: IrType, ident: &str, role: &str, source_file: &str) -> bool {
+        if self.is_ir_type_ord(ty) {
+            return true;
+        }
+        self.push_error(
+            source_file,
+            format!(
+                "`{ident}` {role} type must lower to an `Ord` type in `#[kelva::action]` signatures (`f32`, `f64`, `u32`, structs, enums, unions, handles, and containers holding them do not implement `Ord`)"
+            ),
+        );
+        false
+    }
+
+    fn lower_type_with_spec(
+        &mut self,
+        ty: &syn::Type,
+        current_mod: &[String],
+        source_file: &str,
+        allow_borrow: bool,
+    ) -> Option<(IrType, ActionTypeSpec)> {
         let ty = unwrap_type_wrappers(ty);
         match ty {
             syn::Type::Reference(type_ref) => {
-                self.lower_borrowed_or_type(&type_ref.elem, source_file)
+                if type_ref.mutability.is_some() {
+                    self.push_error(
+                        source_file,
+                        "mutable reference parameters (`&mut T`) are not supported in `#[kelva::action]` signatures; use an owned type or `&T` instead (only `&mut RequestContext` is allowed)".to_owned(),
+                    );
+                    return None;
+                }
+                if !allow_borrow {
+                    self.push_error(
+                        source_file,
+                        "borrowed reference types (`&str`, `&[u8]`, `&T`) are only supported as top-level `#[kelva::action]` parameters; use owned types (`String`, `Vec<u8>`, `T`) inside containers, structs, enums, and return types".to_owned(),
+                    );
+                    return None;
+                }
+                self.lower_borrowed_or_type(&type_ref.elem, current_mod, source_file)
             }
-            syn::Type::Slice(slice) if is_path_ident(&slice.elem, "u8") => Some(IrType::Bytes),
+            syn::Type::Slice(slice) if is_path_ident(&slice.elem, "u8") => {
+                if !allow_borrow {
+                    self.push_error(
+                        source_file,
+                        "slice type `[u8]` is not supported here in `#[kelva::action]` signatures; use `Vec<u8>` instead".to_owned(),
+                    );
+                    return None;
+                }
+                Some((IrType::Bytes, ActionTypeSpec::BorrowBytes))
+            }
             syn::Type::Path(type_path) => {
                 if type_path.qself.is_some() {
                     self.push_error(
@@ -147,12 +252,21 @@ impl<'a> DiscoverState<'a> {
                 };
                 let ident = strip_raw_ident(&seg.ident.to_string()).to_owned();
                 match ident.as_str() {
-                    "bool" => Some(IrType::Bool),
-                    "i32" => Some(IrType::I32),
-                    "i64" => Some(IrType::I64),
-                    "f64" => Some(IrType::F64),
-                    "String" | "str" => Some(IrType::Utf8Str),
-                    "TrustedHtml" => Some(IrType::TrustedHtml),
+                    "bool" => Some((IrType::Bool, ActionTypeSpec::Identity)),
+                    "i32" => Some((IrType::I32, ActionTypeSpec::Identity)),
+                    "i64" => Some((IrType::I64, ActionTypeSpec::Identity)),
+                    "f64" => Some((IrType::F64, ActionTypeSpec::Identity)),
+                    "u8" | "u16" | "i8" | "i16" => {
+                        Some((IrType::I32, ActionTypeSpec::IntNarrow(ident)))
+                    }
+                    "u32" => Some((IrType::F64, ActionTypeSpec::U32)),
+                    "f32" => Some((IrType::F64, ActionTypeSpec::F32)),
+                    "u64" => Some((IrType::I64, ActionTypeSpec::U64)),
+                    "usize" => Some((IrType::I64, ActionTypeSpec::Usize)),
+                    "isize" => Some((IrType::I64, ActionTypeSpec::Isize)),
+                    "SystemTime" => Some((IrType::Timestamp, ActionTypeSpec::SystemTime)),
+                    "String" | "str" => Some((IrType::Utf8Str, ActionTypeSpec::Identity)),
+                    "TrustedHtml" => Some((IrType::TrustedHtml, ActionTypeSpec::Identity)),
                     "Box" => {
                         self.push_error(
                             source_file,
@@ -169,7 +283,8 @@ impl<'a> DiscoverState<'a> {
                     }
                     "Option" => {
                         let inner_ast = self.require_single_type_arg(seg, "Option", source_file)?;
-                        let inner = self.lower_type(inner_ast, source_file)?;
+                        let (inner, inner_spec) =
+                            self.lower_type_with_spec(inner_ast, current_mod, source_file, false)?;
                         if matches!(inner, IrType::Option(_)) {
                             self.push_error(
                                 source_file,
@@ -178,51 +293,59 @@ impl<'a> DiscoverState<'a> {
                             None
                         } else {
                             let tid = self.intern_type(inner);
-                            Some(IrType::Option(tid))
+                            Some((
+                                IrType::Option(tid),
+                                ActionTypeSpec::Option(Box::new(inner_spec)),
+                            ))
                         }
                     }
                     "Vec" => {
                         let elem_ast = self.require_single_type_arg(seg, "Vec", source_file)?;
                         if is_path_ident(elem_ast, "u8") {
-                            return Some(IrType::Bytes);
+                            return Some((IrType::Bytes, ActionTypeSpec::Identity));
                         }
-                        let elem = self.lower_type(elem_ast, source_file)?;
+                        let (elem, elem_spec) =
+                            self.lower_type_with_spec(elem_ast, current_mod, source_file, false)?;
                         let tid = self.intern_type(elem);
-                        Some(IrType::List(tid))
+                        Some((IrType::List(tid), ActionTypeSpec::Vec(Box::new(elem_spec))))
                     }
-                    "HashMap" => {
-                        self.push_error(
-                            source_file,
-                            "`HashMap` is not supported in `#[kelva::action]` signatures; use `BTreeMap` instead".to_owned(),
-                        );
-                        None
-                    }
-                    "BTreeMap" => {
+                    "HashMap" | "BTreeMap" => {
                         let (k_ast, v_ast) = two_type_args(seg).or_else(|| {
                             self.push_error(
                                 source_file,
-                                "`BTreeMap` requires two type arguments".to_owned(),
+                                format!("`{ident}` requires two type arguments"),
                             );
                             None
                         })?;
-                        let k = self.lower_type(k_ast, source_file)?;
-                        let v = self.lower_type(v_ast, source_file)?;
-                        let k_id = self.intern_type(k);
-                        let v_id = self.intern_type(v);
-                        Some(IrType::Map(k_id, v_id))
+                        let (k, k_spec) =
+                            self.lower_type_with_spec(k_ast, current_mod, source_file, false)?;
+                        if !self.require_ord_type(k, &ident, "key", source_file) {
+                            return None;
+                        }
+                        let (v, v_spec) =
+                            self.lower_type_with_spec(v_ast, current_mod, source_file, false)?;
+                        let (k_id, v_id) = (self.intern_type(k), self.intern_type(v));
+                        let spec = if ident == "HashMap" {
+                            ActionTypeSpec::HashMap(Box::new(k_spec), Box::new(v_spec))
+                        } else {
+                            ActionTypeSpec::BTreeMap(Box::new(k_spec), Box::new(v_spec))
+                        };
+                        Some((IrType::Map(k_id, v_id), spec))
                     }
-                    "HashSet" => {
-                        self.push_error(
-                            source_file,
-                            "`HashSet` is not supported in `#[kelva::action]` signatures; use `BTreeSet` instead".to_owned(),
-                        );
-                        None
-                    }
-                    "BTreeSet" => {
+                    "HashSet" | "BTreeSet" => {
                         let elem_ast = self.require_single_type_arg(seg, &ident, source_file)?;
-                        let elem = self.lower_type(elem_ast, source_file)?;
+                        let (elem, elem_spec) =
+                            self.lower_type_with_spec(elem_ast, current_mod, source_file, false)?;
+                        if !self.require_ord_type(elem, &ident, "element", source_file) {
+                            return None;
+                        }
                         let tid = self.intern_type(elem);
-                        Some(IrType::Set(tid))
+                        let spec = if ident == "HashSet" {
+                            ActionTypeSpec::HashSet(Box::new(elem_spec))
+                        } else {
+                            ActionTypeSpec::BTreeSet(Box::new(elem_spec))
+                        };
+                        Some((IrType::Set(tid), spec))
                     }
                     "ServerHandle" | "VaultHandle" => {
                         let stateless = ident == "ServerHandle";
@@ -244,29 +367,32 @@ impl<'a> DiscoverState<'a> {
                         };
                         let schema_id = handle_schema_id(&tag_name);
                         self.handle_tags.entry(schema_id).or_insert(tag_name);
-                        Some(IrType::ServerHandle {
-                            schema_id,
-                            stateless,
-                        })
+                        Some((
+                            IrType::ServerHandle {
+                                schema_id,
+                                stateless,
+                            },
+                            ActionTypeSpec::Handle,
+                        ))
                     }
-                    other => self.lower_local_named_type(other, source_file),
+                    _ => self.lower_local_path_type(&type_path.path, current_mod, source_file),
                 }
             }
             syn::Type::Tuple(tuple) if tuple.elems.is_empty() => {
-                self.push_error(
-                    source_file,
-                    "unit type `()` is not supported in Kelva RPC wire signatures; return `bool` or a serializable value".to_owned(),
-                );
-                None
+                Some((IrType::Unit, ActionTypeSpec::Identity))
             }
             syn::Type::Tuple(tuple) => {
                 let mut elements = Vec::with_capacity(tuple.elems.len());
+                let mut elem_specs = Vec::with_capacity(tuple.elems.len());
                 for elem in &tuple.elems {
-                    let ety = self.lower_type(elem, source_file)?;
+                    let (ety, espec) =
+                        self.lower_type_with_spec(elem, current_mod, source_file, false)?;
                     elements.push(self.intern_type(ety));
+                    elem_specs.push(espec);
                 }
+                let spec = ActionTypeSpec::Tuple(elem_specs);
                 if let Some(&schema_id) = self.tuple_cache.get(&elements) {
-                    return Some(IrType::Tuple(schema_id));
+                    return Some((IrType::Tuple(schema_id), spec));
                 }
                 let schema_id = self.alloc_schema_id();
                 self.tuple_cache.insert(elements.clone(), schema_id);
@@ -274,7 +400,7 @@ impl<'a> DiscoverState<'a> {
                     schema_id,
                     elements,
                 });
-                Some(IrType::Tuple(schema_id))
+                Some((IrType::Tuple(schema_id), spec))
             }
             _ => {
                 self.push_error(
@@ -286,77 +412,190 @@ impl<'a> DiscoverState<'a> {
         }
     }
 
-    fn lower_local_named_type(&mut self, name: &str, source_file: &str) -> Option<IrType> {
-        if let Some(&cached) = self.named_cache.get(name) {
-            return Some(cached);
-        }
-
-        if self.duplicate_decls.contains(name) {
-            self.push_error(
-                source_file,
-                format!(
-                    "ambiguous Rust type `{name}` in `#[kelva::action]` signature: multiple structs or enums share this name"
-                ),
-            );
-            return None;
-        }
-
-        let Some(decl) = self.local_decls.get(name) else {
-            self.push_error(
-                source_file,
-                format!(
-                    "unsupported or unknown Rust type `{name}` in `#[kelva::action]` signature"
-                ),
-            );
-            return None;
+    fn resolve_local_decl(
+        &self,
+        path: &syn::Path,
+        current_mod: &[String],
+    ) -> Result<Option<(String, LocalTypeDecl<'a>)>, String> {
+        let segs: Vec<String> = path
+            .segments
+            .iter()
+            .map(|s| strip_raw_ident(&s.ident.to_string()).to_owned())
+            .collect();
+        let Some(name) = segs.last().cloned() else {
+            return Ok(None);
         };
+
+        let ambiguous = || {
+            Err(format!(
+                "ambiguous Rust type `{name}` in `#[kelva::action]` signature: multiple structs or enums share this name"
+            ))
+        };
+        if path.leading_colon.is_none() && segs.len() == 1 {
+            for depth in (0..=current_mod.len()).rev() {
+                let key = (current_mod[..depth].to_vec(), name.clone());
+                if self.duplicate_scoped_decls.contains(&key) {
+                    return ambiguous();
+                }
+                if let Some(decl) = self.scoped_decls.get(&key) {
+                    return Ok(Some((name, decl.clone())));
+                }
+            }
+            if self.duplicate_bare_decls.contains(&name) {
+                return ambiguous();
+            }
+            if let Some(decl) = self.bare_decls.get(&name) {
+                return Ok(Some((name, decl.clone())));
+            }
+            return Ok(None);
+        }
+
+        if path.leading_colon.is_some() {
+            return Ok(None);
+        }
+
+        let prefix = &segs[..segs.len() - 1];
+        let mut candidates: Vec<Vec<String>> = Vec::new();
+        if prefix[0] == "crate" {
+            candidates.push(prefix[1..].to_vec());
+        } else {
+            let mut rel = current_mod.to_vec();
+            let mut idx = usize::from(prefix[0] == "self");
+            let mut super_ok = true;
+            while idx < prefix.len() && prefix[idx] == "super" {
+                if rel.pop().is_none() {
+                    super_ok = false;
+                    break;
+                }
+                idx += 1;
+            }
+            if super_ok {
+                rel.extend(prefix[idx..].iter().cloned());
+                candidates.push(rel);
+            }
+            if prefix[0] != "self" && prefix[0] != "super" && !current_mod.is_empty() {
+                candidates.push(prefix.to_vec());
+            }
+        }
+
+        for cand_mod in candidates {
+            let key = (cand_mod, name.clone());
+            if self.duplicate_scoped_decls.contains(&key) {
+                return ambiguous();
+            }
+            if let Some(decl) = self.scoped_decls.get(&key) {
+                return Ok(Some((name, decl.clone())));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn lower_local_path_type(
+        &mut self,
+        path: &syn::Path,
+        current_mod: &[String],
+        source_file: &str,
+    ) -> Option<(IrType, ActionTypeSpec)> {
+        let display_name = path
+            .segments
+            .last()
+            .map_or_default(|s| strip_raw_ident(&s.ident.to_string()).to_owned());
+        let resolved = match self.resolve_local_decl(path, current_mod) {
+            Ok(Some(res)) => res,
+            Ok(None) => {
+                self.push_error(
+                    source_file,
+                    format!(
+                        "unsupported or unknown Rust type `{display_name}` in `#[kelva::action]` signature"
+                    ),
+                );
+                return None;
+            }
+            Err(err_msg) => {
+                self.push_error(source_file, err_msg);
+                return None;
+            }
+        };
+
+        let (name, decl) = resolved;
+        let decl_mod = match &decl {
+            LocalTypeDecl::Struct { mod_path, .. } | LocalTypeDecl::Enum { mod_path, .. } => {
+                mod_path.clone()
+            }
+        };
+        let cache_key = (decl_mod.clone(), name.clone());
+        if let Some((cached_ty, cached_path)) = self.named_cache.get(&cache_key) {
+            return Some((*cached_ty, ActionTypeSpec::LocalType(cached_path.clone())));
+        }
+
+        let rust_path = build_crate_item_path(&decl_mod, &escape_rust_ident(&name));
 
         match decl {
             LocalTypeDecl::Struct {
                 item,
                 source_file: decl_file,
+                mod_path: struct_mod,
             } => {
-                let item = *item;
-                let decl_file = decl_file.clone();
                 let schema_id = self.alloc_schema_id();
                 let ir_ty = IrType::Struct(schema_id);
-                self.named_cache.insert(name.to_owned(), ir_ty);
+                self.named_cache
+                    .insert(cache_key.clone(), (ir_ty, rust_path.clone()));
 
-                let Some((fields, byte_size, align)) =
-                    self.lower_struct_fields(&item.fields, name, &decl_file)
+                let Some((fields, byte_size, align, field_specs)) =
+                    self.lower_struct_fields(&item.fields, &name, &struct_mod, &decl_file)
                 else {
-                    self.named_cache.remove(name);
+                    self.named_cache.remove(&cache_key);
                     return None;
                 };
 
                 self.structs.push(IrStructSchema {
                     schema_id,
-                    name: name.to_owned(),
+                    name,
                     byte_size,
                     align,
                     fields,
                 });
-                Some(ir_ty)
+                self.local_type_defs.insert(
+                    rust_path.clone(),
+                    ActionLocalTypeDef::Struct {
+                        rust_path: rust_path.clone(),
+                        fields: field_specs,
+                    },
+                );
+                Some((ir_ty, ActionTypeSpec::LocalType(rust_path)))
             }
             LocalTypeDecl::Enum {
                 item,
                 source_file: decl_file,
+                mod_path: enum_mod,
             } => {
-                let item = *item;
-                let decl_file = decl_file.clone();
+                if item.variants.len() > MAX_ENUM_VARIANTS {
+                    self.push_error(
+                        &decl_file,
+                        format!(
+                            "enum `{name}` has {} variants, exceeding the KBP wire limit of {MAX_ENUM_VARIANTS}",
+                            item.variants.len()
+                        ),
+                    );
+                    return None;
+                }
                 let schema_id = self.alloc_schema_id();
                 let ir_ty = IrType::TaggedEnum(schema_id);
-                self.named_cache.insert(name.to_owned(), ir_ty);
+                self.named_cache
+                    .insert(cache_key.clone(), (ir_ty, rust_path.clone()));
 
                 let mut variants = Vec::with_capacity(item.variants.len());
+                let mut variant_specs = Vec::with_capacity(item.variants.len());
                 for variant in &item.variants {
                     let v_name = strip_raw_ident(&variant.ident.to_string()).to_owned();
-                    let Some((fields, byte_size, align)) =
-                        self.lower_struct_fields(&variant.fields, &v_name, &decl_file)
+                    let Some((fields, byte_size, align, field_specs)) =
+                        self.lower_struct_fields(&variant.fields, &v_name, &enum_mod, &decl_file)
                     else {
-                        self.named_cache.remove(name);
+                        self.named_cache.remove(&cache_key);
                         return None;
                     };
+                    variant_specs.push((escape_rust_ident(&v_name), field_specs));
                     variants.push(IrEnumVariant {
                         tag_value: v_name.clone(),
                         name: v_name,
@@ -368,34 +607,48 @@ impl<'a> DiscoverState<'a> {
 
                 self.enums.push(IrEnumSchema {
                     schema_id,
-                    name: name.to_owned(),
+                    name,
                     tag_field: "type".to_owned(),
                     variants,
                 });
-                Some(ir_ty)
+                self.local_type_defs.insert(
+                    rust_path.clone(),
+                    ActionLocalTypeDef::Enum {
+                        rust_path: rust_path.clone(),
+                        variants: variant_specs,
+                    },
+                );
+                Some((ir_ty, ActionTypeSpec::LocalType(rust_path)))
             }
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn lower_struct_fields(
         &mut self,
         syn_fields: &syn::Fields,
         owner_name: &str,
+        current_mod: &[String],
         source_file: &str,
-    ) -> Option<(Vec<IrStructField>, u32, u32)> {
+    ) -> Option<(Vec<IrStructField>, u32, u32, Vec<(String, ActionTypeSpec)>)> {
         match syn_fields {
-            syn::Fields::Unit => Some((Vec::new(), 0, 1)),
+            syn::Fields::Unit => Some((Vec::new(), 0, 1, Vec::new())),
             syn::Fields::Named(named) => {
                 let mut resolved = Vec::with_capacity(named.named.len());
+                let mut field_specs = Vec::with_capacity(named.named.len());
                 for field in &named.named {
                     let raw_name = field
                         .ident
                         .as_ref()
                         .map_or_default(|id| strip_raw_ident(&id.to_string()).to_owned());
-                    let ty = self.lower_type(&field.ty, source_file)?;
+                    let (ty, spec) =
+                        self.lower_type_with_spec(&field.ty, current_mod, source_file, false)?;
                     resolved.push((snake_to_camel(&raw_name), ty));
+                    field_specs.push((escape_rust_ident(&raw_name), spec));
                 }
-                Some(layout_struct_fields(&resolved, &self.type_pool))
+                let (ir_fields, byte_size, align) =
+                    layout_struct_fields(&resolved, &self.type_pool);
+                Some((ir_fields, byte_size, align, field_specs))
             }
             syn::Fields::Unnamed(_) => {
                 self.push_error(
@@ -425,6 +678,7 @@ impl<'a> DiscoverState<'a> {
                         &item_fn.sig,
                         "fn",
                         call_path,
+                        mod_path,
                         source_file,
                         out_rpcs,
                         used_ts_names,
@@ -445,6 +699,7 @@ impl<'a> DiscoverState<'a> {
                                     &method.sig,
                                     "method",
                                     method.sig.ident.to_string(),
+                                    mod_path,
                                     source_file,
                                     out_rpcs,
                                     used_ts_names,
@@ -458,6 +713,7 @@ impl<'a> DiscoverState<'a> {
                                     &method.sig,
                                     "fn",
                                     call_path,
+                                    mod_path,
                                     source_file,
                                     out_rpcs,
                                     used_ts_names,
@@ -475,8 +731,10 @@ impl<'a> DiscoverState<'a> {
                     }
                 }
                 syn::Item::Mod(item_mod) => {
-                    if let Some((_, sub_items)) = &item_mod.content {
-                        mod_path.push(item_mod.ident.to_string());
+                    if !has_cfg_test_attr(&item_mod.attrs)
+                        && let Some((_, sub_items)) = &item_mod.content
+                    {
+                        mod_path.push(strip_raw_ident(&item_mod.ident.to_string()).to_owned());
                         self.discover_in_items(
                             sub_items,
                             source_file,
@@ -492,11 +750,13 @@ impl<'a> DiscoverState<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_rpc_fn(
         &mut self,
         sig: &syn::Signature,
         kind: &'static str,
         call_path: String,
+        current_mod: &[String],
         source_file: &str,
         out_rpcs: &mut Vec<IrRpcEndpoint>,
         used_ts_names: &mut HashSet<String>,
@@ -504,6 +764,7 @@ impl<'a> DiscoverState<'a> {
         let rust_fn_name = strip_raw_ident(&sig.ident.to_string()).to_owned();
         let mut params = Vec::new();
         let mut param_modes = Vec::new();
+        let mut param_specs = Vec::new();
         let mut ctx_kind: Option<String> = None;
         let mut ctx_index: Option<usize> = None;
         let mut call_arg_idx = 0usize;
@@ -563,19 +824,12 @@ impl<'a> DiscoverState<'a> {
                     }
 
                     let pass_mode = classify_param_pass_mode(&pat_type.ty);
-                    if let Some(ir_ty) = self.lower_type(&pat_type.ty, source_file) {
-                        if self.has_unsupported_nested_handle(ir_ty) {
-                            self.push_error(
-                                source_file,
-                                format!(
-                                    "action `{rust_fn_name}` parameter `{param_name}` nests `ServerHandle` inside a struct, enum, union, or unsupported container; pass `ServerHandle<T>`, `Option<ServerHandle<T>>`, or `Vec<ServerHandle<T>>` directly"
-                                ),
-                            );
-                            ok = false;
-                        } else {
-                            params.push((param_name, ir_ty));
-                            param_modes.push(pass_mode.to_owned());
-                        }
+                    if let Some((ir_ty, pspec)) =
+                        self.lower_type_with_spec(&pat_type.ty, current_mod, source_file, true)
+                    {
+                        params.push((param_name, ir_ty));
+                        param_modes.push(pass_mode.to_owned());
+                        param_specs.push(pspec);
                     } else {
                         ok = false;
                     }
@@ -583,28 +837,24 @@ impl<'a> DiscoverState<'a> {
             }
         }
 
-        let (ret_ty, is_async, returns_result) = match &sig.output {
-            syn::ReturnType::Default => {
-                self.push_error(
-                    source_file,
-                    format!(
-                        "RPC `{rust_fn_name}` has unit return type `()`, which is not supported in Kelva IR; return `bool` or a serializable value"
-                    ),
-                );
-                (None, sig.asyncness.is_some(), false)
-            }
+        let (ret_pair, is_async, returns_result) = match &sig.output {
+            syn::ReturnType::Default => (
+                Some((IrType::Unit, ActionTypeSpec::Identity)),
+                sig.asyncness.is_some(),
+                false,
+            ),
             syn::ReturnType::Type(_, ret_ast) => {
                 let (unwrapped, is_future, returns_result) = inspect_return_type(ret_ast);
                 let is_async = sig.asyncness.is_some() || is_future;
                 (
-                    self.lower_type(unwrapped, source_file),
+                    self.lower_type_with_spec(unwrapped, current_mod, source_file, false),
                     is_async,
                     returns_result,
                 )
             }
         };
 
-        let Some(ret_ty) = ret_ty else {
+        let Some((ret_ty, ret_spec)) = ret_pair else {
             return;
         };
 
@@ -623,6 +873,12 @@ impl<'a> DiscoverState<'a> {
             return;
         }
 
+        let mut local_types = BTreeMap::new();
+        for pspec in &param_specs {
+            self.collect_reachable_local_types(pspec, &mut local_types);
+        }
+        self.collect_reachable_local_types(&ret_spec, &mut local_types);
+
         let rpc_id = compute_rpc_id(source_file, &rust_fn_name);
         let meta = ActionSourceMeta {
             kind: kind.to_owned(),
@@ -632,6 +888,9 @@ impl<'a> DiscoverState<'a> {
             ctx_index,
             returns_result,
             params: param_modes,
+            param_specs,
+            ret_spec: Some(ret_spec),
+            local_types,
         };
         if let Ok(val) = serde_json::to_value(&meta) {
             self.rpc_meta.insert(rpc_id, val);
@@ -647,87 +906,58 @@ impl<'a> DiscoverState<'a> {
         });
     }
 
-    fn has_unsupported_nested_handle(&self, ty: IrType) -> bool {
-        match ty {
-            IrType::ServerHandle { .. } => false,
-            IrType::Option(id) | IrType::List(id) => {
-                self.type_pool
-                    .get(id.0 as usize)
-                    .is_some_and(|&inner| match inner {
-                        IrType::ServerHandle { .. } => false,
-                        other => self.type_contains_handle(other, &mut HashSet::new()),
-                    })
+    fn collect_reachable_local_types(
+        &self,
+        spec: &ActionTypeSpec,
+        out: &mut BTreeMap<String, ActionLocalTypeDef>,
+    ) {
+        match spec {
+            ActionTypeSpec::Borrow(inner)
+            | ActionTypeSpec::Option(inner)
+            | ActionTypeSpec::Vec(inner)
+            | ActionTypeSpec::BTreeSet(inner)
+            | ActionTypeSpec::HashSet(inner) => self.collect_reachable_local_types(inner, out),
+            ActionTypeSpec::BTreeMap(k, v) | ActionTypeSpec::HashMap(k, v) => {
+                self.collect_reachable_local_types(k, out);
+                self.collect_reachable_local_types(v, out);
             }
-            other => self.type_contains_handle(other, &mut HashSet::new()),
-        }
-    }
-
-    fn type_contains_handle(&self, ty: IrType, visited: &mut HashSet<IrType>) -> bool {
-        if !visited.insert(ty) {
-            return false;
-        }
-        match ty {
-            IrType::ServerHandle { .. } => true,
-            IrType::Option(id) | IrType::List(id) | IrType::Set(id) => self
-                .type_pool
-                .get(id.0 as usize)
-                .is_some_and(|&inner| self.type_contains_handle(inner, visited)),
-            IrType::Map(k, v) => {
-                self.type_pool
-                    .get(k.0 as usize)
-                    .is_some_and(|&kt| self.type_contains_handle(kt, visited))
-                    || self
-                        .type_pool
-                        .get(v.0 as usize)
-                        .is_some_and(|&vt| self.type_contains_handle(vt, visited))
+            ActionTypeSpec::Tuple(elems) => {
+                for elem in elems {
+                    self.collect_reachable_local_types(elem, out);
+                }
             }
-            IrType::Tuple(sid) => {
-                self.tuples
-                    .iter()
-                    .find(|t| t.schema_id == sid)
-                    .is_some_and(|schema| {
-                        schema.elements.iter().any(|&eid| {
-                            self.type_pool
-                                .get(eid.0 as usize)
-                                .is_some_and(|&et| self.type_contains_handle(et, visited))
-                        })
-                    })
+            ActionTypeSpec::LocalType(rust_path) => {
+                if !out.contains_key(rust_path)
+                    && let Some(def) = self.local_type_defs.get(rust_path)
+                {
+                    out.insert(rust_path.clone(), def.clone());
+                    match def {
+                        ActionLocalTypeDef::Struct { fields, .. } => {
+                            for (_, fspec) in fields {
+                                self.collect_reachable_local_types(fspec, out);
+                            }
+                        }
+                        ActionLocalTypeDef::Enum { variants, .. } => {
+                            for (_, vfields) in variants {
+                                for (_, fspec) in vfields {
+                                    self.collect_reachable_local_types(fspec, out);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            IrType::Struct(sid) => self
-                .structs
-                .iter()
-                .find(|s| s.schema_id == sid)
-                .is_some_and(|schema| {
-                    schema
-                        .fields
-                        .iter()
-                        .any(|f| self.type_contains_handle(f.ty, visited))
-                }),
-            IrType::TaggedEnum(sid) => {
-                self.enums
-                    .iter()
-                    .find(|e| e.schema_id == sid)
-                    .is_some_and(|schema| {
-                        schema.variants.iter().any(|v| {
-                            v.fields
-                                .iter()
-                                .any(|f| self.type_contains_handle(f.ty, visited))
-                        })
-                    })
-            }
-            IrType::Union(sid) => {
-                self.unions
-                    .iter()
-                    .find(|u| u.schema_id == sid)
-                    .is_some_and(|schema| {
-                        schema.variants.iter().any(|&vid| {
-                            self.type_pool
-                                .get(vid.0 as usize)
-                                .is_some_and(|&vt| self.type_contains_handle(vt, visited))
-                        })
-                    })
-            }
-            _ => false,
+            ActionTypeSpec::Identity
+            | ActionTypeSpec::BorrowStr
+            | ActionTypeSpec::BorrowBytes
+            | ActionTypeSpec::IntNarrow(_)
+            | ActionTypeSpec::U32
+            | ActionTypeSpec::F32
+            | ActionTypeSpec::U64
+            | ActionTypeSpec::Usize
+            | ActionTypeSpec::Isize
+            | ActionTypeSpec::SystemTime
+            | ActionTypeSpec::Handle => {}
         }
     }
 }
@@ -768,18 +998,29 @@ pub(crate) fn discover_rust_rpcs(ctx: &DiscoverContext) -> DiscoverOutput {
         }
     }
 
-    let mut local_decls = HashMap::new();
-    let mut duplicate_decls = HashSet::new();
+    let mut scoped_decls = HashMap::new();
+    let mut duplicate_scoped_decls = HashSet::new();
+    let mut bare_decls = HashMap::new();
+    let mut duplicate_bare_decls = HashSet::new();
     for file in &parsed_files {
+        let mut mod_path = derive_module_segments(&file.display_path);
         collect_local_type_decls(
             &file.ast.items,
             &file.display_path,
-            &mut local_decls,
-            &mut duplicate_decls,
+            &mut mod_path,
+            &mut scoped_decls,
+            &mut duplicate_scoped_decls,
+            &mut bare_decls,
+            &mut duplicate_bare_decls,
         );
     }
 
-    let mut state = DiscoverState::new(local_decls, duplicate_decls);
+    let mut state = DiscoverState::new(
+        scoped_decls,
+        duplicate_scoped_decls,
+        bare_decls,
+        duplicate_bare_decls,
+    );
     state.diagnostics.extend(initial_diagnostics);
 
     let mut rpcs = Vec::new();
@@ -812,49 +1053,81 @@ pub(crate) fn discover_rust_rpcs(ctx: &DiscoverContext) -> DiscoverOutput {
 fn collect_local_type_decls<'a>(
     items: &'a [syn::Item],
     source_file: &str,
-    out: &mut HashMap<String, LocalTypeDecl<'a>>,
-    duplicates: &mut HashSet<String>,
+    mod_path: &mut Vec<String>,
+    scoped_out: &mut HashMap<(Vec<String>, String), LocalTypeDecl<'a>>,
+    duplicate_scoped: &mut HashSet<(Vec<String>, String)>,
+    bare_out: &mut HashMap<String, LocalTypeDecl<'a>>,
+    duplicate_bare: &mut HashSet<String>,
 ) {
     for item in items {
-        match item {
-            syn::Item::Struct(s) => {
-                let name = strip_raw_ident(&s.ident.to_string()).to_owned();
-                if out
-                    .insert(
-                        name.clone(),
-                        LocalTypeDecl::Struct {
-                            item: s,
-                            source_file: source_file.to_owned(),
-                        },
-                    )
-                    .is_some()
-                {
-                    duplicates.insert(name);
-                }
-            }
-            syn::Item::Enum(e) => {
-                let name = strip_raw_ident(&e.ident.to_string()).to_owned();
-                if out
-                    .insert(
-                        name.clone(),
-                        LocalTypeDecl::Enum {
-                            item: e,
-                            source_file: source_file.to_owned(),
-                        },
-                    )
-                    .is_some()
-                {
-                    duplicates.insert(name);
-                }
-            }
+        let named_decl = match item {
+            syn::Item::Struct(s) => Some((
+                strip_raw_ident(&s.ident.to_string()).to_owned(),
+                LocalTypeDecl::Struct {
+                    item: s,
+                    source_file: source_file.to_owned(),
+                    mod_path: mod_path.clone(),
+                },
+            )),
+            syn::Item::Enum(e) => Some((
+                strip_raw_ident(&e.ident.to_string()).to_owned(),
+                LocalTypeDecl::Enum {
+                    item: e,
+                    source_file: source_file.to_owned(),
+                    mod_path: mod_path.clone(),
+                },
+            )),
             syn::Item::Mod(m) => {
-                if let Some((_, sub_items)) = &m.content {
-                    collect_local_type_decls(sub_items, source_file, out, duplicates);
+                if !has_cfg_test_attr(&m.attrs)
+                    && let Some((_, sub_items)) = &m.content
+                {
+                    mod_path.push(strip_raw_ident(&m.ident.to_string()).to_owned());
+                    collect_local_type_decls(
+                        sub_items,
+                        source_file,
+                        mod_path,
+                        scoped_out,
+                        duplicate_scoped,
+                        bare_out,
+                        duplicate_bare,
+                    );
+                    mod_path.pop();
                 }
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some((name, decl)) = named_decl {
+            let key = (mod_path.clone(), name.clone());
+            if scoped_out.insert(key.clone(), decl.clone()).is_some() {
+                duplicate_scoped.insert(key);
+            }
+            if bare_out.insert(name.clone(), decl).is_some() {
+                duplicate_bare.insert(name);
+            }
         }
     }
+}
+
+fn meta_is_cfg_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|nested| nested.iter().any(meta_is_cfg_test)),
+        _ => false,
+    }
+}
+
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| meta_is_cfg_test(&meta))
+    })
 }
 
 fn has_kelva_action_attr(attrs: &[syn::Attribute]) -> bool {
@@ -900,7 +1173,8 @@ fn build_crate_item_path(mod_path: &[String], item_ident: &str) -> String {
     if mod_path.is_empty() {
         format!("crate::{item_ident}")
     } else {
-        format!("crate::{}::{item_ident}", mod_path.join("::"))
+        let escaped: Vec<String> = mod_path.iter().map(|s| escape_rust_ident(s)).collect();
+        format!("crate::{}::{item_ident}", escaped.join("::"))
     }
 }
 
@@ -947,7 +1221,8 @@ fn resolve_impl_assoc_path(
         return None;
     }
     resolved.extend(segs[idx..].iter().cloned());
-    Some(format!("crate::{}::{item_ident}", resolved.join("::")))
+    let escaped: Vec<String> = resolved.iter().map(|s| escape_rust_ident(s)).collect();
+    Some(format!("crate::{}::{item_ident}", escaped.join("::")))
 }
 
 fn unwrap_type_wrappers(mut ty: &syn::Type) -> &syn::Type {

@@ -622,33 +622,24 @@ impl RustViewEmitter<'_> {
         let is_eq = op == BinOpKind::Eq;
         let is_ne = op == BinOpKind::Ne;
 
+        let cmp_null = |other: &IrExpr, other_ty: Option<IrType>| {
+            if !is_eq && !is_ne {
+                return "false".to_owned();
+            }
+            if matches!(other_ty, Some(IrType::Option(_))) {
+                let oref = self.emit_expr_ref(other, ctx);
+                let method = if is_eq { "is_none" } else { "is_some" };
+                return format!("({oref}).{method}()");
+            }
+            if is_ne { "true" } else { "false" }.to_owned()
+        };
         match (
             matches!(lhs, IrExpr::ConstNull),
             matches!(rhs, IrExpr::ConstNull),
         ) {
             (true, true) => return if is_eq { "true" } else { "false" }.to_owned(),
-            (true, false) => {
-                if !is_eq && !is_ne {
-                    return "false".to_owned();
-                }
-                if matches!(rty, Some(IrType::Option(_))) {
-                    let rref = self.emit_expr_ref(rhs, ctx);
-                    let method = if is_eq { "is_none" } else { "is_some" };
-                    return format!("({rref}).{method}()");
-                }
-                return if is_ne { "true" } else { "false" }.to_owned();
-            }
-            (false, true) => {
-                if !is_eq && !is_ne {
-                    return "false".to_owned();
-                }
-                if matches!(lty, Some(IrType::Option(_))) {
-                    let lref = self.emit_expr_ref(lhs, ctx);
-                    let method = if is_eq { "is_none" } else { "is_some" };
-                    return format!("({lref}).{method}()");
-                }
-                return if is_ne { "true" } else { "false" }.to_owned();
-            }
+            (true, false) => return cmp_null(rhs, rty),
+            (false, true) => return cmp_null(lhs, lty),
             (false, false) => {}
         }
 
@@ -977,6 +968,27 @@ impl RustViewEmitter<'_> {
                 |a| format!("Some({})", self.emit_expr_owned(a, Some(IrType::I32), ctx)),
             )
         };
+        let arr_ref = || -> String {
+            args.first().map_or_else(
+                || "&Vec::<String>::new()".to_owned(),
+                |a| self.emit_expr_ref(a, ctx),
+            )
+        };
+        let arr_elem_ty = || -> Option<IrType> {
+            args.first().and_then(|a| {
+                if let Some(IrType::List(tid) | IrType::Set(tid)) = self.infer_expr_type(a, ctx) {
+                    self.ir.resolve_type(tid)
+                } else {
+                    None
+                }
+            })
+        };
+        let i32_arg = |i: usize| -> String {
+            args.get(i).map_or_else(
+                || "0_i32".to_owned(),
+                |a| self.emit_expr_owned(a, Some(IrType::I32), ctx),
+            )
+        };
         match op {
             BuiltinOp::StrTrim => format!("String::from(({}).trim())", sref(0)),
             BuiltinOp::StrTrimStart => format!("String::from(({}).trim_start())", sref(0)),
@@ -990,43 +1002,30 @@ impl RustViewEmitter<'_> {
                 format!("({}).replacen({}, {}, 1)", sref(0), sref(1), sref(2))
             }
             BuiltinOp::StrSplit => {
-                let s = sref(0);
-                let sep = sref(1);
+                let (s, sep) = (sref(0), sref(1));
                 format!(
                     "{{ let __s = {s}; let __sep = {sep}; if __sep.is_empty() {{ __s.chars().map(|__c| __c.to_string()).collect::<Vec<String>>() }} else {{ __s.split(__sep).map(String::from).collect::<Vec<String>>() }} }}"
                 )
             }
             BuiltinOp::StrSlice => {
-                let s = sref(0);
-                let start = args.get(1).map_or_else(
-                    || "0_i32".to_owned(),
-                    |a| self.emit_expr_owned(a, Some(IrType::I32), ctx),
-                );
-                let end = opt_i32_arg(2);
-                format!("kelva::ssr::js_str_slice({s}, {start}, {end})")
+                format!(
+                    "kelva::ssr::js_str_slice({}, {}, {})",
+                    sref(0),
+                    i32_arg(1),
+                    opt_i32_arg(2)
+                )
             }
             BuiltinOp::EncodeUriComponent => {
                 format!("kelva::ssr::encode_uri_component({})", sref(0))
             }
             BuiltinOp::ArrJoin => {
-                let arr = args.first().map_or_else(
-                    || "&Vec::<String>::new()".to_owned(),
-                    |a| self.emit_expr_ref(a, ctx),
-                );
+                let arr = arr_ref();
                 let sep = if args.len() > 1 {
                     sref(1)
                 } else {
                     "\",\"".to_owned()
                 };
-                let elem_ty = args.first().and_then(|a| {
-                    if let Some(IrType::List(tid) | IrType::Set(tid)) = self.infer_expr_type(a, ctx)
-                    {
-                        self.ir.resolve_type(tid)
-                    } else {
-                        None
-                    }
-                });
-                match elem_ty {
+                match arr_elem_ty() {
                     Some(IrType::Utf8Str) => format!("({arr}).join({sep})"),
                     Some(IrType::TrustedHtml) => format!(
                         "{{ let __sep = {sep}; let mut __out = String::new(); for (__i, __x) in ({arr}).iter().enumerate() {{ if __i > 0 {{ __out.push_str(__sep); }} __out.push_str(__x.as_str()); }} __out }}"
@@ -1048,46 +1047,27 @@ impl RustViewEmitter<'_> {
                 }
             }
             BuiltinOp::ArrIncludes => {
-                let arr = args.first().map_or_else(
-                    || "&Vec::<String>::new()".to_owned(),
-                    |a| self.emit_expr_ref(a, ctx),
-                );
-                let elem_ty = args.first().and_then(|a| {
-                    if let Some(IrType::List(tid) | IrType::Set(tid)) = self.infer_expr_type(a, ctx)
-                    {
-                        self.ir.resolve_type(tid)
-                    } else {
-                        None
-                    }
-                });
+                let elem_ty = arr_elem_ty();
                 let needle = args.get(1).map_or_else(
                     || "Default::default()".to_owned(),
                     |a| self.emit_expr_owned(a, elem_ty, ctx),
                 );
-                format!("({arr}).contains(&({needle}))")
+                format!("({}).contains(&({needle}))", arr_ref())
             }
             BuiltinOp::ArrSlice => {
-                let arr = args.first().map_or_else(
-                    || "&Vec::<String>::new()".to_owned(),
-                    |a| self.emit_expr_ref(a, ctx),
-                );
-                let start = args.get(1).map_or_else(
-                    || "0_i32".to_owned(),
-                    |a| self.emit_expr_owned(a, Some(IrType::I32), ctx),
-                );
-                let end = opt_i32_arg(2);
-                format!("kelva::ssr::js_arr_slice(({arr}).as_slice(), {start}, {end})")
+                format!(
+                    "kelva::ssr::js_arr_slice(({}).as_slice(), {}, {})",
+                    arr_ref(),
+                    i32_arg(1),
+                    opt_i32_arg(2)
+                )
             }
             BuiltinOp::ArrAt => {
-                let arr = args.first().map_or_else(
-                    || "&Vec::<String>::new()".to_owned(),
-                    |a| self.emit_expr_ref(a, ctx),
-                );
-                let idx = args.get(1).map_or_else(
-                    || "0_i32".to_owned(),
-                    |a| self.emit_expr_owned(a, Some(IrType::I32), ctx),
-                );
-                format!("kelva::ssr::js_arr_at(({arr}).as_slice(), {idx})")
+                format!(
+                    "kelva::ssr::js_arr_at(({}).as_slice(), {})",
+                    arr_ref(),
+                    i32_arg(1)
+                )
             }
             BuiltinOp::MathFloor | BuiltinOp::MathCeil | BuiltinOp::MathAbs => {
                 let v = args.first().map_or_else(
@@ -1187,7 +1167,7 @@ fn truthy_var_check(var: &str, ty: Option<IrType>) -> String {
 
 const fn typeof_tag_for_type(ty: Option<IrType>) -> &'static str {
     match ty {
-        None => "undefined",
+        None | Some(IrType::Unit) => "undefined",
         Some(IrType::Bool) => "boolean",
         Some(IrType::I32 | IrType::F64) => "number",
         Some(IrType::I64) => "bigint",
@@ -1199,7 +1179,8 @@ const fn typeof_tag_for_type(ty: Option<IrType>) -> &'static str {
 pub(crate) const fn is_copy_type(ty: IrType) -> bool {
     matches!(
         ty,
-        IrType::Bool
+        IrType::Unit
+            | IrType::Bool
             | IrType::I32
             | IrType::I64
             | IrType::F64

@@ -44,15 +44,14 @@ impl CodeWriter {
         self.buf.push('\n');
     }
 
+    pub fn lines(&mut self, text: &str) {
+        for line in text.lines() {
+            self.line(line);
+        }
+    }
+
     pub fn block(&mut self, header: &str, body: impl FnOnce(&mut Self)) {
-        self.write_indent();
-        self.buf.push_str(header);
-        self.buf.push_str(" {\n");
-        self.indent += 1;
-        body(self);
-        self.indent -= 1;
-        self.write_indent();
-        self.buf.push_str("}\n");
+        self.block_suffix(header, "", body);
     }
 
     pub fn block_suffix(&mut self, header: &str, suffix: &str, body: impl FnOnce(&mut Self)) {

@@ -163,6 +163,7 @@ fn write_struct_fields(
 ) {
     for field in schema_fields {
         let Some(rel_end) = field.byte_offset.checked_add(match field.ty {
+            IrType::Unit => 0,
             IrType::Bool => 1,
             IrType::I32 | IrType::Struct(_) => 4,
             IrType::Option(inner_id)
@@ -185,6 +186,7 @@ fn write_struct_fields(
             .find(|(k, _)| k == &field.name)
             .map_or(&IrValue::Null, |(_, v)| v);
         match field.ty {
+            IrType::Unit => {}
             IrType::Bool => {
                 kbp.write_arena_u8(pos, u8::from(matches!(val, IrValue::Bool(true))));
             }

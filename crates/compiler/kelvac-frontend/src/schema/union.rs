@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use oxc_ast::ast::{TSPropertySignature, TSSignature, TSType};
 use oxc_span::Span;
 
-use kelvac_ir::{IrEnumSchema, IrEnumVariant, IrType, IrUnionSchema, TypeId};
+use kelvac_ir::{IrEnumSchema, IrEnumVariant, IrType, IrUnionSchema, MAX_ENUM_VARIANTS, TypeId};
 
 use crate::diag::FrontendDiagnostic;
 use crate::graph::ModuleId;
@@ -22,6 +22,20 @@ impl<'a> SchemaRegistry<'a> {
         span: Span,
         diagnostics: &mut Vec<FrontendDiagnostic>,
     ) -> Option<IrType> {
+        if let Some((lhs, rhs)) = self.find_ambiguous_union_pair(&variants) {
+            self.push_error(
+                module_id,
+                span,
+                "E0201",
+                format!(
+                    "non-discriminated union variants `{}` and `{}` are runtime-indistinguishable in unboxed JavaScript; use a discriminated object union with a string literal tag field",
+                    self.display_type(lhs),
+                    self.display_type(rhs)
+                ),
+                diagnostics,
+            );
+            return None;
+        }
         if let Some(&schema_id) = self.union_cache.get(&variants) {
             return Some(IrType::Union(schema_id));
         }
@@ -34,6 +48,180 @@ impl<'a> SchemaRegistry<'a> {
             variants,
         });
         Some(IrType::Union(schema_id))
+    }
+
+    pub(crate) fn find_ambiguous_union_pair(
+        &self,
+        variants: &[TypeId],
+    ) -> Option<(IrType, IrType)> {
+        for i in 0..variants.len() {
+            let Some(lhs) = self.resolve_type_id(variants[i]) else {
+                continue;
+            };
+            for &rhs_id in &variants[i + 1..] {
+                let Some(rhs) = self.resolve_type_id(rhs_id) else {
+                    continue;
+                };
+                let mut guard = HashSet::new();
+                if self.types_overlap_unboxed(lhs, rhs, &mut guard) {
+                    return Some((lhs, rhs));
+                }
+            }
+        }
+        None
+    }
+
+    fn types_overlap_unboxed(
+        &self,
+        lhs: IrType,
+        rhs: IrType,
+        guard: &mut HashSet<(IrType, IrType)>,
+    ) -> bool {
+        if lhs == rhs {
+            return true;
+        }
+        if !guard.insert((lhs, rhs)) {
+            return true;
+        }
+        let overlaps = self.types_overlap_unboxed_inner(lhs, rhs, guard);
+        guard.remove(&(lhs, rhs));
+        overlaps
+    }
+
+    fn types_overlap_unboxed_inner(
+        &self,
+        lhs: IrType,
+        rhs: IrType,
+        guard: &mut HashSet<(IrType, IrType)>,
+    ) -> bool {
+        match (lhs, rhs) {
+            (IrType::Option(_), IrType::Option(_) | IrType::Unit)
+            | (IrType::Unit, IrType::Option(_))
+            | (IrType::I32, IrType::F64)
+            | (IrType::F64, IrType::I32)
+            | (IrType::Utf8Str, IrType::TrustedHtml)
+            | (IrType::TrustedHtml, IrType::Utf8Str)
+            | (IrType::ServerHandle { .. }, IrType::ServerHandle { .. })
+            | (IrType::List(_), IrType::List(_))
+            | (IrType::Set(_), IrType::Set(_))
+            | (IrType::Map(_, _), IrType::Map(_, _)) => true,
+            (IrType::Option(a), other) | (other, IrType::Option(a)) => self
+                .resolve_type_id(a)
+                .is_some_and(|inner| self.types_overlap_unboxed(inner, other, guard)),
+            (IrType::Union(uid), other) | (other, IrType::Union(uid)) => {
+                self.get_union(uid).is_some_and(|u| {
+                    u.variants.iter().any(|&vid| {
+                        self.resolve_type_id(vid)
+                            .is_some_and(|vt| self.types_overlap_unboxed(vt, other, guard))
+                    })
+                })
+            }
+            (IrType::Tuple(ta), IrType::Tuple(tb)) => {
+                let (Some(sa), Some(sb)) = (self.get_tuple(ta), self.get_tuple(tb)) else {
+                    return true;
+                };
+                if sa.elements.len() != sb.elements.len() {
+                    return false;
+                }
+                sa.elements.iter().zip(&sb.elements).all(|(&ea, &eb)| {
+                    match (self.resolve_type_id(ea), self.resolve_type_id(eb)) {
+                        (Some(ta_el), Some(tb_el)) => {
+                            self.types_overlap_unboxed(ta_el, tb_el, guard)
+                        }
+                        _ => true,
+                    }
+                })
+            }
+            (IrType::Tuple(tid), IrType::List(eid)) | (IrType::List(eid), IrType::Tuple(tid)) => {
+                let Some(tuple) = self.get_tuple(tid) else {
+                    return true;
+                };
+                if tuple.elements.is_empty() {
+                    return true;
+                }
+                let Some(list_elem) = self.resolve_type_id(eid) else {
+                    return true;
+                };
+                tuple.elements.iter().all(|&te| {
+                    self.resolve_type_id(te)
+                        .is_none_or(|tet| self.types_overlap_unboxed(tet, list_elem, guard))
+                })
+            }
+            (IrType::TaggedEnum(ea), IrType::TaggedEnum(eb)) => {
+                let (Some(sa), Some(sb)) = (self.get_enum(ea), self.get_enum(eb)) else {
+                    return true;
+                };
+                if sa.tag_field == sb.tag_field {
+                    sa.variants
+                        .iter()
+                        .any(|va| sb.variants.iter().any(|vb| va.tag_value == vb.tag_value))
+                } else {
+                    let a_has_b_tag = sa.variants.iter().any(|va| {
+                        va.fields.iter().any(|f| {
+                            f.name == sb.tag_field
+                                && self.types_overlap_unboxed(f.ty, IrType::Utf8Str, guard)
+                        })
+                    });
+                    let b_has_a_tag = sb.variants.iter().any(|vb| {
+                        vb.fields.iter().any(|f| {
+                            f.name == sa.tag_field
+                                && self.types_overlap_unboxed(f.ty, IrType::Utf8Str, guard)
+                        })
+                    });
+                    a_has_b_tag && b_has_a_tag
+                }
+            }
+            (IrType::TaggedEnum(eid), IrType::Struct(sid))
+            | (IrType::Struct(sid), IrType::TaggedEnum(eid)) => {
+                let (Some(en), Some(st)) = (self.get_enum(eid), self.get_struct(sid)) else {
+                    return true;
+                };
+                let Some(tag_f) = st.fields.iter().find(|f| f.name == en.tag_field) else {
+                    return false;
+                };
+                if !self.types_overlap_unboxed(tag_f.ty, IrType::Utf8Str, guard) {
+                    return false;
+                }
+                en.variants.iter().any(|v| {
+                    let st_has_unique_req = st.fields.iter().any(|sf| {
+                        sf.name != en.tag_field
+                            && !matches!(sf.ty, IrType::Option(_))
+                            && !v.fields.iter().any(|vf| vf.name == sf.name)
+                    });
+                    let v_has_unique_req = v.fields.iter().any(|vf| {
+                        !matches!(vf.ty, IrType::Option(_))
+                            && !st.fields.iter().any(|sf| sf.name == vf.name)
+                    });
+                    !st_has_unique_req && !v_has_unique_req
+                })
+            }
+            (IrType::Struct(sa), IrType::Struct(sb)) => {
+                let (Some(sta), Some(stb)) = (self.get_struct(sa), self.get_struct(sb)) else {
+                    return true;
+                };
+                for fa in &sta.fields {
+                    if matches!(fa.ty, IrType::Option(_)) {
+                        continue;
+                    }
+                    if let Some(fb) = stb.fields.iter().find(|f| f.name == fa.name)
+                        && !matches!(fb.ty, IrType::Option(_))
+                        && !self.types_overlap_unboxed(fa.ty, fb.ty, guard)
+                    {
+                        return false;
+                    }
+                }
+                let a_has_unique_req = sta.fields.iter().any(|fa| {
+                    !matches!(fa.ty, IrType::Option(_))
+                        && !stb.fields.iter().any(|fb| fb.name == fa.name)
+                });
+                let b_has_unique_req = stb.fields.iter().any(|fb| {
+                    !matches!(fb.ty, IrType::Option(_))
+                        && !sta.fields.iter().any(|fa| fa.name == fb.name)
+                });
+                !(a_has_unique_req || b_has_unique_req)
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn resolve_union_type(
@@ -206,6 +394,19 @@ impl<'a> SchemaRegistry<'a> {
             return TryResolve::NotApplicable;
         };
         let enum_name = self.next_inline_name(hint_name, "InlineEnum");
+        if variant_props.len() > MAX_ENUM_VARIANTS {
+            self.push_error(
+                module_id,
+                span,
+                "E0201",
+                format!(
+                    "discriminated union `{enum_name}` has {} variants, exceeding the maximum of {MAX_ENUM_VARIANTS} variants",
+                    variant_props.len()
+                ),
+                diagnostics,
+            );
+            return TryResolve::Failed;
+        }
 
         let Some(schema_id) = self.try_alloc_schema_id(module_id, span, diagnostics) else {
             return TryResolve::Failed;
@@ -382,4 +583,25 @@ fn find_discriminant_tag(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_overlaps_unit_and_missing_tuples_assume_overlap() {
+        let reg = SchemaRegistry::new(&[], &[]);
+        let str_id = reg.intern_type(IrType::Utf8Str);
+        let opt_str = IrType::Option(str_id);
+
+        let mut guard = HashSet::new();
+        assert!(reg.types_overlap_unboxed(opt_str, IrType::Unit, &mut guard));
+        assert!(reg.types_overlap_unboxed(IrType::Unit, opt_str, &mut guard));
+
+        // Missing tuple schemas must conservatively report overlap.
+        assert!(reg.types_overlap_unboxed(IrType::Tuple(99), IrType::Tuple(100), &mut guard));
+        assert!(reg.types_overlap_unboxed(IrType::Tuple(99), IrType::List(str_id), &mut guard));
+        assert!(reg.types_overlap_unboxed(IrType::List(str_id), IrType::Tuple(99), &mut guard));
+    }
 }

@@ -1650,35 +1650,14 @@ fn collect_desired_watches(
         add(parent.to_path_buf(), RecursiveMode::Recursive);
     }
 
-    for action in &config.actions {
-        let norm = normalize_path(action);
-        if norm.is_dir() {
-            add(norm, RecursiveMode::Recursive);
-        } else if let Some(parent) = norm.parent() {
-            add(parent.to_path_buf(), RecursiveMode::NonRecursive);
-        }
-    }
-
-    for css_root in &config.dev.css_watch {
-        let norm = normalize_path(css_root);
-        if norm.is_dir() {
-            add(norm, RecursiveMode::Recursive);
-        } else if let Some(parent) = norm.parent() {
-            add(parent.to_path_buf(), RecursiveMode::NonRecursive);
-        }
-    }
-
-    for backend_root in resolve_backend_roots(config) {
-        let norm = normalize_path(&backend_root);
-        if norm.is_dir() {
-            add(norm, RecursiveMode::Recursive);
-        } else if let Some(parent) = norm.parent() {
-            add(parent.to_path_buf(), RecursiveMode::NonRecursive);
-        }
-    }
-
-    for extra in watched_extra {
-        let norm = normalize_path(extra);
+    for path in config
+        .actions
+        .iter()
+        .chain(&config.dev.css_watch)
+        .chain(&resolve_backend_roots(config))
+        .chain(watched_extra)
+    {
+        let norm = normalize_path(path);
         if norm.is_dir() {
             add(norm, RecursiveMode::Recursive);
         } else if let Some(parent) = norm.parent() {

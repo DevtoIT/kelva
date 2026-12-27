@@ -176,6 +176,12 @@ pub fn prune_dead_structs(module: &mut SsrIrModule) {
     }
     for task in &module.async_tasks {
         queue.push_back(task.props_type);
+        if let Some(ty) = task.input_props_type {
+            queue.push_back(ty);
+        }
+        if let Some(ty) = task.loaded_props_type {
+            queue.push_back(ty);
+        }
     }
 
     let reachable = module.collect_reachable_types(queue, seed_structs);
@@ -233,6 +239,11 @@ fn collect_instr_types(
                 }
                 for c in captures {
                     collect_expr_types(c, live_structs, queue);
+                }
+            }
+            SsrInstr::RenderAsyncBoundary { input_args, .. } => {
+                for (_, expr) in input_args {
+                    collect_expr_types(expr, live_structs, queue);
                 }
             }
             _ => {}
@@ -518,6 +529,11 @@ fn collect_all_expr_locals(instrs: &[SsrInstr], out: &mut HashSet<LocalId>) {
             | SsrInstr::ForEach { iter: expr, .. } => collect_expr_locals(expr, out),
             SsrInstr::EncodeScope { captures, .. } => {
                 for expr in captures {
+                    collect_expr_locals(expr, out);
+                }
+            }
+            SsrInstr::RenderAsyncBoundary { input_args, .. } => {
+                for (_, expr) in input_args {
                     collect_expr_locals(expr, out);
                 }
             }

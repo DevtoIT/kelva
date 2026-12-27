@@ -8,6 +8,42 @@ use crate::rs_codegen::RustNameTable;
 pub const RUST_VIEW_ABI_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionTypeSpec {
+    Identity,
+    BorrowStr,
+    BorrowBytes,
+    Borrow(Box<Self>),
+    IntNarrow(String),
+    U32,
+    F32,
+    U64,
+    Usize,
+    Isize,
+    SystemTime,
+    Handle,
+    Option(Box<Self>),
+    Vec(Box<Self>),
+    BTreeMap(Box<Self>, Box<Self>),
+    HashMap(Box<Self>, Box<Self>),
+    BTreeSet(Box<Self>),
+    HashSet(Box<Self>),
+    Tuple(Vec<Self>),
+    LocalType(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionLocalTypeDef {
+    Struct {
+        rust_path: String,
+        fields: Vec<(String, ActionTypeSpec)>,
+    },
+    Enum {
+        rust_path: String,
+        variants: Vec<(String, Vec<(String, ActionTypeSpec)>)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionSourceMeta {
     pub kind: String,
     pub path: String,
@@ -19,6 +55,12 @@ pub struct ActionSourceMeta {
     pub returns_result: bool,
     #[serde(default)]
     pub params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_specs: Vec<ActionTypeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ret_spec: Option<ActionTypeSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_types: BTreeMap<String, ActionLocalTypeDef>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

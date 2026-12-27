@@ -5,6 +5,7 @@ use super::SchemaRegistry;
 impl SchemaRegistry<'_> {
     pub(crate) fn display_type(&self, ty: IrType) -> String {
         match ty {
+            IrType::Unit => "void".to_owned(),
             IrType::Bool => "boolean".to_owned(),
             IrType::I32 => "i32".to_owned(),
             IrType::I64 => "i64".to_owned(),

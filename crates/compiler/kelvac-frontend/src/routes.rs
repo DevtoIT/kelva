@@ -10,6 +10,7 @@ use crate::diag::FrontendDiagnostic;
 pub(crate) struct DiscoveredLayout {
     pub(crate) rel_file: String,
     pub(crate) abs_file: PathBuf,
+    pub(crate) params: Vec<IrRouteParam>,
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +261,7 @@ fn walk_dir(
             scanned.layout = Some(DiscoveredLayout {
                 rel_file: rel_entry,
                 abs_file: abs_entry,
+                params: params.clone(),
             });
             continue;
         }
@@ -268,6 +270,7 @@ fn walk_dir(
             scanned.layout_reset = Some(DiscoveredLayout {
                 rel_file: rel_entry,
                 abs_file: abs_entry,
+                params: params.clone(),
             });
             continue;
         }
@@ -278,6 +281,7 @@ fn walk_dir(
                 DiscoveredLayout {
                     rel_file: rel_entry,
                     abs_file: abs_entry,
+                    params: params.clone(),
                 },
             );
             continue;

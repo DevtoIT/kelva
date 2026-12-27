@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 
 use kelva_kbp::format::{format_fixed, write_base36_u32, write_f64};
@@ -16,6 +16,8 @@ use super::{InterpError, InterpOutput, IrValue, encode_b85, kbp};
 
 const MAX_RECURSION_DEPTH: usize = 64;
 const MAX_LOOP_ITERATIONS: usize = 100_000;
+
+pub(super) type ExtraKbpFrame = (u16, Vec<u8>);
 
 pub(super) const fn kind_name(val: &IrValue) -> &'static str {
     match val {
@@ -126,7 +128,7 @@ struct FrameEnv<'a> {
     scopes: HashMap<ScopeSlotId, u32>,
     text_runs: HashMap<TextRunSlotId, u32>,
     prop_sigs: HashMap<u16, u32>,
-    handlers: HashMap<String, (String, u32, Option<u32>)>,
+    handlers: HashMap<String, (String, u32, Option<u32>, u8)>,
 }
 
 impl FrameEnv<'_> {
@@ -170,6 +172,10 @@ pub(super) struct RenderState<'a> {
     pub(super) module: &'a SsrIrModule,
     pub(super) html: Vec<u8>,
     pub(super) kbp: KbpBuilder,
+    pub(super) frame_id: u16,
+    pub(super) base_async_frame_id: u16,
+    pub(super) async_slot_props: Option<&'a BTreeMap<u16, IrValue>>,
+    pub(super) extra_frames: Vec<(u16, Vec<u8>)>,
     pub(super) next_local_node_id: u16,
     pub(super) depth: usize,
 }
@@ -177,7 +183,7 @@ pub(super) struct RenderState<'a> {
 impl<'a> RenderState<'a> {
     pub(super) fn finish(self) -> InterpOutput {
         let build_hash = self.module.build_hash;
-        let (html, frame) = self.finish_raw();
+        let (html, frame, _) = self.finish_with_extra_frames();
         InterpOutput {
             html,
             b85_kbp: encode_b85(&frame),
@@ -186,15 +192,20 @@ impl<'a> RenderState<'a> {
     }
 
     pub(super) fn finish_raw(self) -> (String, Vec<u8>) {
+        let (html, frame, _) = self.finish_with_extra_frames();
+        (html, frame)
+    }
+
+    pub(super) fn finish_with_extra_frames(self) -> (String, Vec<u8>, Vec<ExtraKbpFrame>) {
         let html = String::from_utf8_lossy(&self.html).into_owned();
         let kbp_frame = self.kbp.into_bytes();
-        (html, kbp_frame)
+        (html, kbp_frame, self.extra_frames)
     }
 
     fn next_node_id(&mut self) -> u32 {
         let local_id = self.next_local_node_id;
         self.next_local_node_id = self.next_local_node_id.saturating_add(1);
-        pack_id(0, local_id)
+        pack_id(self.frame_id, local_id)
     }
 
     pub(super) fn eval_component_with_slot(
@@ -212,7 +223,7 @@ impl<'a> RenderState<'a> {
         props: &IrValue,
         slot: &mut Option<&mut SlotCallback<'a, '_>>,
         prop_sigs: HashMap<u16, u32>,
-        handlers: HashMap<String, (String, u32, Option<u32>)>,
+        handlers: HashMap<String, (String, u32, Option<u32>, u8)>,
     ) -> Result<(), InterpError> {
         if self.depth >= MAX_RECURSION_DEPTH {
             return Err(InterpError::MaxRecursionDepthExceeded);
@@ -466,20 +477,40 @@ impl<'a> RenderState<'a> {
                     chunk_sym,
                     scope,
                     mount_node,
+                    modifiers,
                 } => {
                     let scope_id = env.scope(*scope)?;
                     let _ = write!(self.html, " data-kv-{event}=\"{chunk_sym}|{scope_id}");
-                    if let Some(mn) = mount_node {
+                    if *modifiers != 0 {
+                        if let Some(mn) = mount_node {
+                            let mn_id = env.node(*mn)?;
+                            let _ = write!(self.html, "|{mn_id}|{modifiers}");
+                        } else {
+                            let _ = write!(self.html, "||{modifiers}");
+                        }
+                    } else if let Some(mn) = mount_node {
                         let mn_id = env.node(*mn)?;
                         let _ = write!(self.html, "|{mn_id}");
                     }
                     self.html.push(b'"');
                 }
-                SsrInstr::WriteForwardedActionAttr { event, prop_name } => {
-                    if let Some((chunk_sym, scope_id, mount_node_id)) = env.handlers.get(prop_name)
+                SsrInstr::WriteForwardedActionAttr {
+                    event,
+                    prop_name,
+                    modifiers,
+                } => {
+                    if let Some((chunk_sym, scope_id, mount_node_id, hmods)) =
+                        env.handlers.get(prop_name)
                     {
+                        let mods = *hmods | *modifiers;
                         let _ = write!(self.html, " data-kv-{event}=\"{chunk_sym}|{scope_id}");
-                        if let Some(mn_id) = mount_node_id {
+                        if mods != 0 {
+                            if let Some(mn_id) = mount_node_id {
+                                let _ = write!(self.html, "|{mn_id}|{mods}");
+                            } else {
+                                let _ = write!(self.html, "||{mods}");
+                            }
+                        } else if let Some(mn_id) = mount_node_id {
                             let _ = write!(self.html, "|{mn_id}");
                         }
                         self.html.push(b'"');
@@ -638,7 +669,7 @@ impl<'a> RenderState<'a> {
                             let mn_id = h.mount_node.and_then(|n| env.node(n).ok());
                             child_handlers.insert(
                                 h.prop_name.clone(),
-                                (h.chunk_sym.clone(), scope_id, mn_id),
+                                (h.chunk_sym.clone(), scope_id, mn_id, h.modifiers),
                             );
                         }
                     }
@@ -681,10 +712,79 @@ impl<'a> RenderState<'a> {
                 SsrInstr::RenderAsyncBoundary {
                     slot_id,
                     fallback_body,
-                    ..
+                    task_id,
+                    input_args,
                 } => {
                     let _ = write!(self.html, "<div {ATTR_SLOT}=\"{slot_id}\">");
-                    self.eval_instrs(fallback_body, env, slot)?;
+                    let resolved = self.async_slot_props.and_then(|map| map.get(slot_id)).zip(
+                        self.module
+                            .async_tasks
+                            .iter()
+                            .find(|t| t.task_id == *task_id),
+                    );
+                    if let Some((raw_slot_props, task)) = resolved {
+                        let mut merged_props = raw_slot_props.clone();
+                        if !input_args.is_empty() {
+                            let mut evaled_args = Vec::with_capacity(input_args.len());
+                            for (arg_name, arg_expr) in input_args {
+                                evaled_args
+                                    .push((arg_name.clone(), self.eval_expr(arg_expr, env)?));
+                            }
+                            match &mut merged_props {
+                                IrValue::Struct { schema_id, fields } => {
+                                    if let IrType::Struct(full_sid) = task.props_type {
+                                        *schema_id = full_sid;
+                                    }
+                                    for (k, v) in evaled_args {
+                                        if let Some(existing) =
+                                            fields.iter_mut().find(|(ek, _)| *ek == k)
+                                        {
+                                            existing.1 = v;
+                                        } else {
+                                            fields.push((k, v));
+                                        }
+                                    }
+                                }
+                                IrValue::Null => {
+                                    let full_sid = match task.props_type {
+                                        IrType::Struct(sid) => sid,
+                                        _ => 0,
+                                    };
+                                    merged_props = IrValue::Struct {
+                                        schema_id: full_sid,
+                                        fields: evaled_args,
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        let slot_frame_id = self.base_async_frame_id.saturating_add(*slot_id);
+                        let mut slot_state = RenderState {
+                            module: self.module,
+                            html: Vec::with_capacity(256),
+                            kbp: KbpBuilder::new(slot_frame_id, self.kbp.build_hash()),
+                            frame_id: slot_frame_id,
+                            base_async_frame_id: self.base_async_frame_id,
+                            async_slot_props: self.async_slot_props,
+                            extra_frames: Vec::new(),
+                            next_local_node_id: 0,
+                            depth: self.depth,
+                        };
+                        slot_state.eval_component_with_slot(
+                            task.component_idx,
+                            &merged_props,
+                            &mut None,
+                        )?;
+                        self.html.extend_from_slice(&slot_state.html);
+                        if !slot_state.kbp.is_empty() {
+                            self.extra_frames
+                                .push((slot_frame_id, slot_state.kbp.into_bytes()));
+                        }
+                        self.extra_frames.extend(slot_state.extra_frames);
+                    } else {
+                        self.eval_instrs(fallback_body, env, slot)?;
+                    }
                     self.html.extend_from_slice(b"</div>");
                 }
             }
@@ -1135,55 +1235,35 @@ fn eval_binop(
             Ok(IrValue::Bool(res))
         }
         BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul | BinOpKind::Div | BinOpKind::Rem => {
+            macro_rules! int_arith {
+                ($l:expr, $r:expr, $variant:ident) => {{
+                    let (l, r) = ($l, $r);
+                    let v = match op {
+                        BinOpKind::Add => l.wrapping_add(r),
+                        BinOpKind::Sub => l.wrapping_sub(r),
+                        BinOpKind::Mul => l.wrapping_mul(r),
+                        BinOpKind::Div => {
+                            if r == 0 {
+                                0
+                            } else {
+                                l.wrapping_div(r)
+                            }
+                        }
+                        BinOpKind::Rem => {
+                            if r == 0 {
+                                0
+                            } else {
+                                l.wrapping_rem(r)
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    Ok(IrValue::$variant(v))
+                }};
+            }
             match ty {
-                IrType::I32 => {
-                    let (l, r) = (as_i32(lhs)?, as_i32(rhs)?);
-                    let v = match op {
-                        BinOpKind::Add => l.wrapping_add(r),
-                        BinOpKind::Sub => l.wrapping_sub(r),
-                        BinOpKind::Mul => l.wrapping_mul(r),
-                        BinOpKind::Div => {
-                            if r == 0 {
-                                0
-                            } else {
-                                l.wrapping_div(r)
-                            }
-                        }
-                        BinOpKind::Rem => {
-                            if r == 0 {
-                                0
-                            } else {
-                                l.wrapping_rem(r)
-                            }
-                        }
-                        _ => unreachable!(),
-                    };
-                    Ok(IrValue::I32(v))
-                }
-                IrType::I64 => {
-                    let (l, r) = (as_i64(lhs)?, as_i64(rhs)?);
-                    let v = match op {
-                        BinOpKind::Add => l.wrapping_add(r),
-                        BinOpKind::Sub => l.wrapping_sub(r),
-                        BinOpKind::Mul => l.wrapping_mul(r),
-                        BinOpKind::Div => {
-                            if r == 0 {
-                                0
-                            } else {
-                                l.wrapping_div(r)
-                            }
-                        }
-                        BinOpKind::Rem => {
-                            if r == 0 {
-                                0
-                            } else {
-                                l.wrapping_rem(r)
-                            }
-                        }
-                        _ => unreachable!(),
-                    };
-                    Ok(IrValue::I64(v))
-                }
+                IrType::I32 => int_arith!(as_i32(lhs)?, as_i32(rhs)?, I32),
+                IrType::I64 => int_arith!(as_i64(lhs)?, as_i64(rhs)?, I64),
                 _ => {
                     let (l, r) = (as_f64(lhs)?, as_f64(rhs)?);
                     let v = match op {

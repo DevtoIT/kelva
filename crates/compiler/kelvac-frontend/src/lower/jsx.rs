@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use oxc_ast::ast::{
     Argument, BindingPattern, Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
@@ -17,13 +17,13 @@ use kelvac_ir::{
 
 use crate::capture::{
     NestedScopeVar, TrackedLocal, TrackedSignal, classify_closure_captures,
-    classify_kbp_type_needs, detect_kbp_runtime_usage, symbol_referenced_in_span,
+    compute_signals_kbp_needs, detect_kbp_runtime_usage, symbol_referenced_in_span,
 };
 use crate::diag::FrontendDiagnostic;
 use crate::graph::{ImportedBinding, resolve_symbol};
 use crate::verify::reject_signal_in_async_boundary;
 
-use super::component::{KelvaCallKind, bind_pattern, classify_kelva_call};
+use super::component::{KelvaCallKind, bind_pattern, classify_kelva_call, extract_lazy_modifiers};
 use super::expr::ExprLowerCtx;
 use super::link::extract_static_string_attr_value;
 use super::{
@@ -31,6 +31,8 @@ use super::{
     build_signal_chunk_meta, coerce_expr_to_type, collect_chunk_deps, extract_fn_return_expr,
     is_expr_async, is_nullish_literal, is_type_assignable, unwrap_parens, unwrap_ts_wrappers,
 };
+
+type PropFieldList = Vec<(String, IrType)>;
 
 pub(super) struct JsxLowerInit {
     pub(super) next_node: u32,
@@ -42,25 +44,31 @@ pub(super) struct JsxLowerInit {
     pub(super) mount_node: Option<NodeSlotId>,
     pub(super) tracked_signals: Vec<TrackedSignal>,
     pub(super) signal_types: HashMap<u16, IrType>,
+    pub(super) computed_deps: HashMap<u16, Vec<u16>>,
     pub(super) tracked_locals: Vec<TrackedLocal>,
     pub(super) shared_mount_locals: HashSet<SymbolId>,
     pub(super) lazy_handlers: HashMap<SymbolId, LazyHandlerInfo>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct HtmlElementExtra {
     pub(super) initial_attrs: Vec<PreparedAttr>,
     pub(super) initial_needs_node_id: bool,
     pub(super) skip_link_props: bool,
+    pub(super) skip_form_props: bool,
+    pub(super) skip_form_submit: bool,
     pub(super) is_root: bool,
     pub(super) dynamic_tag: Option<IrExpr>,
 }
 
 impl HtmlElementExtra {
-    fn plain(is_root: bool) -> Self {
+    pub(super) fn plain(is_root: bool) -> Self {
         Self {
             initial_attrs: Vec::new(),
             initial_needs_node_id: false,
             skip_link_props: false,
+            skip_form_props: false,
+            skip_form_submit: false,
             is_root,
             dynamic_tag: None,
         }
@@ -83,6 +91,7 @@ pub(super) struct JsxLowerCtx<'a, 'b, 'c> {
     root_mount_attached: bool,
     tracked_signals: Vec<TrackedSignal>,
     signal_types: HashMap<u16, IrType>,
+    computed_deps: HashMap<u16, Vec<u16>>,
     tracked_locals: Vec<TrackedLocal>,
     shared_mount_locals: HashSet<SymbolId>,
     lazy_handlers: HashMap<SymbolId, LazyHandlerInfo>,
@@ -119,6 +128,7 @@ impl<'a, 'b, 'c> JsxLowerCtx<'a, 'b, 'c> {
             root_mount_attached: false,
             tracked_signals: init.tracked_signals,
             signal_types: init.signal_types,
+            computed_deps: init.computed_deps,
             tracked_locals: init.tracked_locals,
             shared_mount_locals: init.shared_mount_locals,
             lazy_handlers: init.lazy_handlers,
@@ -147,22 +157,94 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
     }
 
     fn signal_kbp_needs(&self, captured_signals: &[u16]) -> (bool, bool) {
-        let mut complex = false;
-        let mut schemas = false;
-        for &sig_idx in captured_signals {
-            if let Some(&ty) = self.signal_types.get(&sig_idx) {
-                let (c, s) = classify_kbp_type_needs(ty, &self.ctx.schemas);
-                complex |= c;
-                schemas |= s;
-            }
-        }
-        (complex, schemas)
+        compute_signals_kbp_needs(
+            captured_signals,
+            &self.signal_types,
+            &self.computed_deps,
+            &self.ctx.schemas,
+        )
     }
 
     fn alloc_sig(&mut self) -> SigSlotId {
         let id = SigSlotId(self.next_sig);
         self.next_sig += 1;
         id
+    }
+
+    fn classify_captures(&self, span: Span) -> crate::capture::CaptureSummary {
+        classify_closure_captures(
+            &self.expr_ctx.module.semantic,
+            span,
+            &self.tracked_signals,
+            &self.tracked_locals,
+            &self.shared_mount_locals,
+            &self.nested_vars,
+            false,
+        )
+    }
+
+    fn encode_nested_scope(
+        &mut self,
+        current_scope: ScopeSlotId,
+        nested_captures: &[NestedScopeVar],
+        out: &mut Vec<SsrInstr>,
+    ) -> ScopeSlotId {
+        if nested_captures.is_empty() {
+            return current_scope;
+        }
+        let nested_scope = self.alloc_scope();
+        let captures = nested_captures
+            .iter()
+            .map(|v| IrExpr::Local(v.local_id))
+            .collect();
+        out.push(SsrInstr::EncodeScope {
+            dst_scope: nested_scope,
+            parent_scope: Some(current_scope),
+            schema_id: None,
+            captures,
+            signals: Vec::new(),
+        });
+        nested_scope
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_chunk(
+        &mut self,
+        kind: ClientChunkKind,
+        span: Span,
+        captured_signals: Vec<u16>,
+        captured_locals: Vec<String>,
+        imports: Vec<kelvac_ir::ManifestImport>,
+        module_decls: Vec<kelvac_ir::ManifestModuleDecl>,
+        uses_mount_scope: bool,
+        is_async: bool,
+        uses_kbp_runtime: bool,
+        override_code: Option<String>,
+    ) -> String {
+        let (signal_names, store_bindings) =
+            build_signal_chunk_meta(&captured_signals, &self.tracked_signals);
+        let (needs_complex_kbp, needs_schemas) = self.signal_kbp_needs(&captured_signals);
+        let spec = ChunkSpec {
+            source_file: &self.expr_ctx.src.display_path,
+            component_name: &self.comp.name,
+            kind,
+            span,
+            captured_signals,
+            captured_locals,
+            signal_names,
+            store_bindings,
+            imports,
+            module_decls,
+            uses_mount_scope,
+            is_async,
+            uses_kbp_runtime,
+            needs_complex_kbp,
+            needs_schemas,
+        };
+        match override_code {
+            Some(code) => self.emit.chunks.push_with_code(spec, code),
+            None => self.emit.chunks.push(spec, self.expr_ctx.src.source),
+        }
     }
 
     fn synthesize_computed_if_derived(
@@ -179,17 +261,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
 
         let dep_slots: Vec<SigSlotId> = val.reactive_signals.iter().copied().collect();
         let captured_signals: Vec<u16> = dep_slots.iter().map(|s| s.0 as u16).collect();
-        let caps = classify_closure_captures(
-            &self.expr_ctx.module.semantic,
-            expr_span,
-            &self.tracked_signals,
-            &self.tracked_locals,
-            &self.shared_mount_locals,
-            &self.nested_vars,
-            false,
-        );
-        let (signal_names, store_bindings) =
-            build_signal_chunk_meta(&captured_signals, &self.tracked_signals);
+        let caps = self.classify_captures(expr_span);
         let (imports, module_decls) =
             collect_chunk_deps(self.expr_ctx.module, self.expr_ctx.src.source, expr_span);
 
@@ -205,6 +277,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             ty: val.ty,
             init: IrExpr::Local(val_local),
         });
+        self.signal_types.insert(sig_slot.0 as u16, val.ty);
 
         let raw = self
             .expr_ctx
@@ -214,26 +287,19 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             .unwrap_or("");
         let uses_kbp_runtime =
             detect_kbp_runtime_usage(self.expr_ctx.src.source, expr_span, &captured_signals);
-        let (needs_complex_kbp, needs_schemas) = self.signal_kbp_needs(&captured_signals);
-        let fn_sym = self.emit.chunks.push_with_code(
-            ChunkSpec {
-                source_file: &self.expr_ctx.src.display_path,
-                component_name: &self.comp.name,
-                kind: ClientChunkKind::ComputedFn,
-                span: expr_span,
-                captured_signals,
-                captured_locals: caps.captured_locals,
-                signal_names,
-                store_bindings,
-                imports,
-                module_decls,
-                uses_mount_scope: false,
-                is_async: false,
-                uses_kbp_runtime,
-                needs_complex_kbp,
-                needs_schemas,
-            },
-            format!("() => ({raw})"),
+        self.computed_deps
+            .insert(sig_slot.0 as u16, captured_signals.clone());
+        let fn_sym = self.push_chunk(
+            ClientChunkKind::ComputedFn,
+            expr_span,
+            captured_signals,
+            caps.captured_locals,
+            imports,
+            module_decls,
+            false,
+            false,
+            uses_kbp_runtime,
+            Some(format!("() => ({raw})")),
         );
 
         out.push(SsrInstr::RegisterComputed {
@@ -491,6 +557,42 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         });
     }
 
+    fn is_kelva_builtin(&self, tag: &str, canonical: &str, name: &str) -> bool {
+        let explicit = self
+            .expr_ctx
+            .module
+            .kelva_imports
+            .get(tag)
+            .map(String::as_str);
+        explicit == Some(name) || (canonical == name && self.lookup_component(tag).is_none())
+    }
+
+    fn resolve_dynamic_tag_expr(&self, name: &JSXElementName<'_>) -> Option<IrExpr> {
+        let JSXElementName::IdentifierReference(id) = name else {
+            return None;
+        };
+        let sym = self.expr_ctx.resolve_ident_symbol(id)?;
+        if let Some(&(local_id, ty)) = self.expr_ctx.local_symbols.get(&sym)
+            && matches!(ty, IrType::Utf8Str | IrType::Option(_))
+        {
+            Some(IrExpr::Local(local_id))
+        } else if let Some(&(f_idx, ty)) = self.expr_ctx.destructured_props.get(&sym)
+            && matches!(ty, IrType::Utf8Str | IrType::Option(_))
+        {
+            Some(IrExpr::Field {
+                base: Box::new(IrExpr::Props),
+                field_idx: f_idx,
+                ty,
+            })
+        } else if let Some(sig) = self.expr_ctx.signals.get(&sym)
+            && matches!(sig.ty, IrType::Utf8Str | IrType::Option(_))
+        {
+            Some(IrExpr::Local(sig.val_local))
+        } else {
+            None
+        }
+    }
+
     fn lower_jsx_element(
         &mut self,
         el: &'a JSXElement<'a>,
@@ -512,14 +614,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 );
                 return;
             }
-            diagnostics.push(
-                FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
-                    el.opening_element.name.span(),
-                    "E0304",
-                    format!("unresolved member expression JSX element `<{tag}>`"),
-                )
-                .with_help("import the namespace (`import * as Icons from ...`) or import the component directly"),
+            self.expr_ctx.push_err_help(
+                diagnostics,
+                el.opening_element.name.span(),
+                "E0304",
+                format!("unresolved member expression JSX element `<{tag}>`"),
+                "import the namespace (`import * as Icons from ...`) or import the component directly",
             );
             return;
         }
@@ -527,12 +627,6 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         let tag = jsx_element_name(&el.opening_element.name);
 
         if is_component_tag(&tag) {
-            let explicit_kelva = self
-                .expr_ctx
-                .module
-                .kelva_imports
-                .get(&tag)
-                .map(String::as_str);
             let canonical = self
                 .expr_ctx
                 .module
@@ -543,9 +637,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 self.lower_async_boundary(el, current_scope, out, diagnostics);
                 return;
             }
-            if explicit_kelva == Some("Slot")
-                || (canonical == "Slot" && self.lookup_component(&tag).is_none())
-            {
+            if self.is_kelva_builtin(&tag, &canonical, "Slot") {
                 let mut slot_name: Option<String> = None;
                 for attr in &el.opening_element.attributes {
                     if let JSXAttributeItem::Attribute(a) = attr
@@ -574,10 +666,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 });
                 return;
             }
-            if explicit_kelva == Some("Link")
-                || (canonical == "Link" && self.lookup_component(&tag).is_none())
-            {
+            if self.is_kelva_builtin(&tag, &canonical, "Link") {
                 self.lower_link_element(el, current_scope, is_root, out, diagnostics);
+                return;
+            }
+            if self.is_kelva_builtin(&tag, &canonical, "Form") {
+                self.lower_form_element(el, current_scope, is_root, out, diagnostics);
                 return;
             }
             if let Some(comp_idx) = self.lookup_component(&tag) {
@@ -591,45 +685,19 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 );
                 return;
             }
-            if let JSXElementName::IdentifierReference(id) = &el.opening_element.name
-                && let Some(sym) = self.expr_ctx.resolve_ident_symbol(id)
-            {
-                let tag_expr = if let Some(&(local_id, ty)) = self.expr_ctx.local_symbols.get(&sym)
-                    && matches!(ty, IrType::Utf8Str | IrType::Option(_))
-                {
-                    Some(IrExpr::Local(local_id))
-                } else if let Some(&(f_idx, ty)) = self.expr_ctx.destructured_props.get(&sym)
-                    && matches!(ty, IrType::Utf8Str | IrType::Option(_))
-                {
-                    Some(IrExpr::Field {
-                        base: Box::new(IrExpr::Props),
-                        field_idx: f_idx,
-                        ty,
-                    })
-                } else if let Some(sig) = self.expr_ctx.signals.get(&sym)
-                    && matches!(sig.ty, IrType::Utf8Str | IrType::Option(_))
-                {
-                    Some(IrExpr::Local(sig.val_local))
-                } else {
-                    None
-                };
-                if let Some(dyn_expr) = tag_expr {
-                    self.lower_html_element(
-                        &tag,
-                        el,
-                        HtmlElementExtra {
-                            initial_attrs: Vec::new(),
-                            initial_needs_node_id: false,
-                            skip_link_props: false,
-                            is_root,
-                            dynamic_tag: Some(dyn_expr),
-                        },
-                        current_scope,
-                        out,
-                        diagnostics,
-                    );
-                    return;
-                }
+            if let Some(dyn_expr) = self.resolve_dynamic_tag_expr(&el.opening_element.name) {
+                self.lower_html_element(
+                    &tag,
+                    el,
+                    HtmlElementExtra {
+                        dynamic_tag: Some(dyn_expr),
+                        ..HtmlElementExtra::plain(is_root)
+                    },
+                    current_scope,
+                    out,
+                    diagnostics,
+                );
+                return;
             }
             self.lower_child_component(el, &tag, current_scope, out, diagnostics);
             return;
@@ -678,6 +746,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                     self.lower_html_spread_attr(
                         spread,
                         extra.skip_link_props,
+                        extra.skip_form_props,
                         &mut needs_node_id,
                         &mut prepared_attrs,
                         &mut nested_scope_instrs,
@@ -688,6 +757,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             };
             let raw_name = jsx_attr_name(&a.name);
             if extra.skip_link_props && is_link_prop(&raw_name) {
+                continue;
+            }
+            if extra.skip_form_props && is_form_special_prop(&raw_name) {
+                continue;
+            }
+            if extra.skip_form_submit && is_form_submit_prop(&raw_name) {
                 continue;
             }
             let attr_name = if raw_name == "className" {
@@ -723,57 +798,58 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 has_data_kv_ref = true;
             }
 
-            if let Some(event_name) = parse_event_attr_name(&attr_name) {
-                if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value
-                    && let Some(e) = ec.expression.as_expression()
-                {
-                    if let Some(prop_name) = self.match_handler_prop_expr(e) {
-                        self.handler_props.insert(prop_name.clone());
-                        prepared_attrs.push(PreparedAttr::ForwardedEvent {
+            match parse_event_attr_with_modifiers(&attr_name) {
+                Err(bad_mod) => {
+                    self.expr_ctx.push_err_help(
+                        diagnostics,
+                        a.span,
+                        "E0304",
+                        format!("unrecognized event modifier `${bad_mod}` on `{attr_name}`"),
+                        "supported event modifiers are `$prevent`, `$stop`, and `$self`",
+                    );
+                    continue;
+                }
+                Ok(Some((event_name, attr_mods))) => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value
+                        && let Some(e) = ec.expression.as_expression()
+                    {
+                        if let Some(prop_name) = self.match_handler_prop_expr(e) {
+                            self.handler_props.insert(prop_name.clone());
+                            prepared_attrs.push(PreparedAttr::ForwardedEvent {
+                                event: event_name,
+                                prop_name,
+                                modifiers: attr_mods,
+                            });
+                            continue;
+                        }
+                        let (chunk_sym, uses_mount_scope, nested_captures, lazy_mods) =
+                            self.prepare_event_handler(e, diagnostics);
+                        let action_scope = self.encode_nested_scope(
+                            current_scope,
+                            &nested_captures,
+                            &mut nested_scope_instrs,
+                        );
+                        prepared_attrs.push(PreparedAttr::Event(PreparedEvent {
                             event: event_name,
-                            prop_name,
-                        });
-                        continue;
-                    }
-                    let (chunk_sym, uses_mount_scope, nested_captures) =
-                        self.prepare_event_handler(e);
-                    let action_scope = if nested_captures.is_empty() {
-                        current_scope
+                            chunk_sym,
+                            scope: action_scope,
+                            uses_mount_scope,
+                            modifiers: attr_mods | lazy_mods,
+                        }));
                     } else {
-                        let nested_scope = self.alloc_scope();
-                        let captures = nested_captures
-                            .iter()
-                            .map(|v| IrExpr::Local(v.local_id))
-                            .collect();
-                        nested_scope_instrs.push(SsrInstr::EncodeScope {
-                            dst_scope: nested_scope,
-                            parent_scope: Some(current_scope),
-                            schema_id: None,
-                            captures,
-                            signals: Vec::new(),
-                        });
-                        nested_scope
-                    };
-                    prepared_attrs.push(PreparedAttr::Event(PreparedEvent {
-                        event: event_name,
-                        chunk_sym,
-                        scope: action_scope,
-                        uses_mount_scope,
-                    }));
-                } else {
-                    diagnostics.push(
-                        FrontendDiagnostic::from_span(
-                            self.expr_ctx.src,
+                        self.expr_ctx.push_err_help(
+                            diagnostics,
                             a.span,
                             "E0304",
                             format!("event handler `{attr_name}` requires a function expression"),
-                        )
-                        .with_help(format!(
-                            "use `{attr_name}={{lazy$(...)}}` or `{attr_name}={{() => ...}}`"
-                        )),
-                    );
+                            format!(
+                                "use `{attr_name}={{lazy$(...)}}` or `{attr_name}={{() => ...}}`"
+                            ),
+                        );
+                    }
+                    continue;
                 }
-                continue;
+                Ok(None) => {}
             }
 
             if attr_name.starts_with("on")
@@ -781,16 +857,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 && attr_name.as_bytes()[2].is_ascii_uppercase()
                 && !attr_name.ends_with('$')
             {
-                diagnostics.push(
-                    FrontendDiagnostic::from_span(
-                        self.expr_ctx.src,
-                        a.span,
-                        "E0304",
-                        format!("DOM event handler `{attr_name}` must use the `$` suffix in Kelva"),
-                    )
-                    .with_help(format!(
-                        "use `{attr_name}$={{lazy$(...)}}` or `{attr_name}$={{() => ...}}`"
-                    )),
+                self.expr_ctx.push_err_help(
+                    diagnostics,
+                    a.span,
+                    "E0304",
+                    format!("DOM event handler `{attr_name}` must use the `$` suffix in Kelva"),
+                    format!("use `{attr_name}$={{lazy$(...)}}` or `{attr_name}$={{() => ...}}`"),
                 );
                 continue;
             }
@@ -924,10 +996,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         out.extend(post_close_instrs);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_html_spread_attr(
         &mut self,
         spread: &'a JSXSpreadAttribute<'a>,
         skip_link_props: bool,
+        skip_form_props: bool,
         needs_node_id: &mut bool,
         prepared_attrs: &mut Vec<PreparedAttr>,
         nested_scope_instrs: &mut Vec<SsrInstr>,
@@ -937,28 +1011,18 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             return;
         };
         match val.ty {
-            IrType::Struct(sid) => {
-                let Some(schema) = self.ctx.schemas.get_struct(sid) else {
+            IrType::Struct(_) => {
+                let Some(fields) = self.expr_ctx.struct_fields(val.ty) else {
                     return;
                 };
-                let fields: Vec<(String, IrType)> = schema
-                    .fields
-                    .iter()
-                    .map(|f| (f.name.clone(), f.ty))
-                    .collect();
-                let base_ref = if matches!(val.expr, IrExpr::Props | IrExpr::Local(_)) {
-                    val.expr
-                } else {
-                    let tmp = self.expr_ctx.alloc_local(val.ty);
-                    nested_scope_instrs.push(SsrInstr::Let {
-                        dst: tmp,
-                        ty: val.ty,
-                        expr: val.expr,
-                    });
-                    IrExpr::Local(tmp)
-                };
+                let base_ref =
+                    self.expr_ctx
+                        .materialize_base(val.expr, val.ty, nested_scope_instrs);
                 for (f_idx, (raw_fname, fty)) in fields.into_iter().enumerate() {
                     if skip_link_props && is_link_prop(&raw_fname) {
+                        continue;
+                    }
+                    if skip_form_props && is_form_special_prop(&raw_fname) {
                         continue;
                     }
                     let aname = if raw_fname == "className" {
@@ -973,12 +1037,11 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                     };
                     let is_bool = is_boolean_html_attr(&aname) || fty == IrType::Bool;
                     let (final_expr, final_ty, kind) = if is_bool {
-                        let b_expr = if fty == IrType::Bool {
-                            fexpr
-                        } else {
-                            IrExpr::ToBool(Box::new(fexpr))
-                        };
-                        (b_expr, IrType::Bool, AttrBindKind::BoolAttr)
+                        (
+                            to_bool_expr(fexpr, fty),
+                            IrType::Bool,
+                            AttrBindKind::BoolAttr,
+                        )
                     } else {
                         (fexpr, fty, AttrBindKind::Attr)
                     };
@@ -1002,17 +1065,35 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 prepared_attrs.push(PreparedAttr::DynamicMap(val.expr));
             }
             other => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
+                self.expr_ctx.push_err(
+                    diagnostics,
                     spread.span,
                     "E0303",
                     format!(
                         "spread attributes require a struct or `Record<string, ...>`, got `{}`",
                         self.ctx.schemas.display_type(other),
                     ),
-                ));
+                );
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_dynamic_attr(
+        &mut self,
+        name: String,
+        val: LoweredExpr,
+        span: Span,
+        kind: AttrBindKind,
+        needs_node_id: &mut bool,
+        prepared_attrs: &mut Vec<PreparedAttr>,
+        nested_scope_instrs: &mut Vec<SsrInstr>,
+    ) {
+        let val = self.synthesize_computed_if_derived(val, span, nested_scope_instrs);
+        if !val.reactive_signals.is_empty() || direct_prop_field_idx(&val.expr).is_some() {
+            *needs_node_id = true;
+        }
+        prepared_attrs.push(PreparedAttr::Dynamic { name, val, kind });
     }
 
     fn lower_html_expr_attr(
@@ -1026,34 +1107,30 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
     ) {
         if let Some(class_name) = attr_name.strip_prefix("class:").map(str::to_owned) {
             if let Some(mut val) = self.expr_ctx.lower_expr(e, diagnostics) {
-                if val.ty != IrType::Bool {
-                    val.expr = IrExpr::ToBool(Box::new(val.expr));
-                    val.ty = IrType::Bool;
-                    val.signal = None;
-                }
-                let val = self.synthesize_computed_if_derived(val, e.span(), nested_scope_instrs);
-                if !val.reactive_signals.is_empty() || direct_prop_field_idx(&val.expr).is_some() {
-                    *needs_node_id = true;
-                }
-                prepared_attrs.push(PreparedAttr::Dynamic {
-                    name: class_name,
+                coerce_lowered_bool(&mut val);
+                self.push_dynamic_attr(
+                    class_name,
                     val,
-                    kind: AttrBindKind::ClassToggle,
-                });
+                    e.span(),
+                    AttrBindKind::ClassToggle,
+                    needs_node_id,
+                    prepared_attrs,
+                    nested_scope_instrs,
+                );
             }
             return;
         }
         if let Some(style_prop) = attr_name.strip_prefix("style:").map(str::to_owned) {
             if let Some(val) = self.expr_ctx.lower_expr(e, diagnostics) {
-                let val = self.synthesize_computed_if_derived(val, e.span(), nested_scope_instrs);
-                if !val.reactive_signals.is_empty() || direct_prop_field_idx(&val.expr).is_some() {
-                    *needs_node_id = true;
-                }
-                prepared_attrs.push(PreparedAttr::Dynamic {
-                    name: style_prop,
+                self.push_dynamic_attr(
+                    style_prop,
                     val,
-                    kind: AttrBindKind::StyleProp,
-                });
+                    e.span(),
+                    AttrBindKind::StyleProp,
+                    needs_node_id,
+                    prepared_attrs,
+                    nested_scope_instrs,
+                );
             }
             return;
         }
@@ -1062,67 +1139,57 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         {
             for prop in &obj.properties {
                 let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                    diagnostics.push(FrontendDiagnostic::from_span(
-                        self.expr_ctx.src,
+                    self.expr_ctx.push_err(
+                        diagnostics,
                         prop.span(),
                         "E0304",
                         "spread properties in inline `style` objects are not supported",
-                    ));
+                    );
                     continue;
                 };
                 let prop_key = match &p.key {
                     PropertyKey::StaticIdentifier(id) => camel_to_kebab(id.name.as_str()),
                     PropertyKey::StringLiteral(s) => s.value.as_str().unwrap_or("").to_owned(),
                     _ => {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.expr_ctx.src,
+                        self.expr_ctx.push_err(
+                            diagnostics,
                             p.span,
                             "E0304",
                             "computed property keys in inline `style` objects are not supported",
-                        ));
+                        );
                         continue;
                     }
                 };
                 if let Some(val) = self.expr_ctx.lower_expr(&p.value, diagnostics) {
-                    let val = self.synthesize_computed_if_derived(
+                    self.push_dynamic_attr(
+                        prop_key,
                         val,
                         p.value.span(),
+                        AttrBindKind::StyleProp,
+                        needs_node_id,
+                        prepared_attrs,
                         nested_scope_instrs,
                     );
-                    if !val.reactive_signals.is_empty()
-                        || direct_prop_field_idx(&val.expr).is_some()
-                    {
-                        *needs_node_id = true;
-                    }
-                    prepared_attrs.push(PreparedAttr::Dynamic {
-                        name: prop_key,
-                        val,
-                        kind: AttrBindKind::StyleProp,
-                    });
                 }
             }
             return;
         }
         if let Some(mut val) = self.expr_ctx.lower_expr(e, diagnostics) {
             let kind = if is_boolean_html_attr(&attr_name) || val.ty == IrType::Bool {
-                if val.ty != IrType::Bool {
-                    val.expr = IrExpr::ToBool(Box::new(val.expr));
-                    val.ty = IrType::Bool;
-                    val.signal = None;
-                }
+                coerce_lowered_bool(&mut val);
                 AttrBindKind::BoolAttr
             } else {
                 AttrBindKind::Attr
             };
-            let val = self.synthesize_computed_if_derived(val, e.span(), nested_scope_instrs);
-            if !val.reactive_signals.is_empty() || direct_prop_field_idx(&val.expr).is_some() {
-                *needs_node_id = true;
-            }
-            prepared_attrs.push(PreparedAttr::Dynamic {
-                name: attr_name,
+            self.push_dynamic_attr(
+                attr_name,
                 val,
+                e.span(),
                 kind,
-            });
+                needs_node_id,
+                prepared_attrs,
+                nested_scope_instrs,
+            );
         }
     }
 
@@ -1242,10 +1309,19 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                         chunk_sym: ev.chunk_sym,
                         scope: ev.scope,
                         mount_node,
+                        modifiers: ev.modifiers,
                     });
                 }
-                PreparedAttr::ForwardedEvent { event, prop_name } => {
-                    out.push(SsrInstr::WriteForwardedActionAttr { event, prop_name });
+                PreparedAttr::ForwardedEvent {
+                    event,
+                    prop_name,
+                    modifiers,
+                } => {
+                    out.push(SsrInstr::WriteForwardedActionAttr {
+                        event,
+                        prop_name,
+                        modifiers,
+                    });
                 }
                 PreparedAttr::DynamicMap(expr) => {
                     out.push(SsrInstr::WriteDynamicAttrs { expr });
@@ -1319,25 +1395,19 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
     fn prepare_event_handler(
         &mut self,
         expr: &'a Expression<'a>,
-    ) -> (String, bool, Vec<NestedScopeVar>) {
+        diagnostics: &mut Vec<FrontendDiagnostic>,
+    ) -> (String, bool, Vec<NestedScopeVar>, u8) {
         match unwrap_parens(expr) {
             Expression::Identifier(id) => {
                 if let Some(sym) = self.expr_ctx.resolve_ident_symbol(id)
                     && let Some(info) = self.lazy_handlers.get(&sym)
                 {
-                    let caps = classify_closure_captures(
-                        &self.expr_ctx.module.semantic,
-                        info.span,
-                        &self.tracked_signals,
-                        &self.tracked_locals,
-                        &self.shared_mount_locals,
-                        &self.nested_vars,
-                        false,
-                    );
+                    let caps = self.classify_captures(info.span);
                     return (
                         info.chunk_sym.clone(),
                         info.uses_mount_scope,
                         caps.nested_captures,
+                        info.modifiers,
                     );
                 }
             }
@@ -1346,16 +1416,22 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                     classify_kelva_call(self.expr_ctx.module, expr)
                     && let Some(arg) = call.arguments.first().and_then(Argument::as_expression)
                 {
-                    return self.register_inline_handler(arg);
+                    let mods = call
+                        .arguments
+                        .get(1)
+                        .and_then(Argument::as_expression)
+                        .map_or(0, |opt| {
+                            extract_lazy_modifiers(self.expr_ctx.src, opt, diagnostics)
+                        });
+                    let (sym, uses_mount, nested) = self.register_inline_handler(arg);
+                    return (sym, uses_mount, nested, mods);
                 }
-            }
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
-                return self.register_inline_handler(expr);
             }
             _ => {}
         }
 
-        self.register_inline_handler(expr)
+        let (sym, uses_mount, nested) = self.register_inline_handler(expr);
+        (sym, uses_mount, nested, 0)
     }
 
     fn register_inline_handler(
@@ -1363,41 +1439,22 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         fn_expr: &'a Expression<'a>,
     ) -> (String, bool, Vec<NestedScopeVar>) {
         let span = fn_expr.span();
-        let caps = classify_closure_captures(
-            &self.expr_ctx.module.semantic,
-            span,
-            &self.tracked_signals,
-            &self.tracked_locals,
-            &self.shared_mount_locals,
-            &self.nested_vars,
-            false,
-        );
-        let (signal_names, store_bindings) =
-            build_signal_chunk_meta(&caps.captured_signals, &self.tracked_signals);
+        let caps = self.classify_captures(span);
         let (imports, module_decls) =
             collect_chunk_deps(self.expr_ctx.module, self.expr_ctx.src.source, span);
         let uses_kbp_runtime =
             detect_kbp_runtime_usage(self.expr_ctx.src.source, span, &caps.captured_signals);
-        let (needs_complex_kbp, needs_schemas) = self.signal_kbp_needs(&caps.captured_signals);
-        let chunk_sym = self.emit.chunks.push(
-            ChunkSpec {
-                source_file: &self.expr_ctx.src.display_path,
-                component_name: &self.comp.name,
-                kind: ClientChunkKind::LazyHandler,
-                span,
-                captured_signals: caps.captured_signals,
-                captured_locals: caps.captured_locals,
-                signal_names,
-                store_bindings,
-                imports,
-                module_decls,
-                uses_mount_scope: caps.uses_mount_scope,
-                is_async: is_expr_async(fn_expr),
-                uses_kbp_runtime,
-                needs_complex_kbp,
-                needs_schemas,
-            },
-            self.expr_ctx.src.source,
+        let chunk_sym = self.push_chunk(
+            ClientChunkKind::LazyHandler,
+            span,
+            caps.captured_signals,
+            caps.captured_locals,
+            imports,
+            module_decls,
+            caps.uses_mount_scope,
+            is_expr_async(fn_expr),
+            uses_kbp_runtime,
+            None,
         );
         (chunk_sym, caps.uses_mount_scope, caps.nested_captures)
     }
@@ -1602,12 +1659,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                     if let Some(units) = try_utf16_code_units(&s) {
                                         seg_lens.push(TextSegLen::StaticUtf16(units));
                                     } else {
-                                        diagnostics.push(FrontendDiagnostic::from_span(
-                                            self.expr_ctx.src,
+                                        self.expr_ctx.push_err(
+                                            diagnostics,
                                             self.comp.fn_ast.span(),
                                             "E0303",
                                             "static text segment adjacent to a reactive expression exceeds 65,535 UTF-16 code units",
-                                        ));
+                                        );
                                         seg_lens.push(TextSegLen::StaticUtf16(u16::MAX));
                                     }
                                     out.push(SsrInstr::WriteStaticBytes(escape_html_bytes(&s)));
@@ -1882,15 +1939,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         let Some(anchor) = anchor_node else {
             return;
         };
-        let caps = classify_closure_captures(
-            &self.expr_ctx.module.semantic,
-            span,
-            &self.tracked_signals,
-            &self.tracked_locals,
-            &self.shared_mount_locals,
-            &self.nested_vars,
-            false,
-        );
+        let caps = self.classify_captures(span);
         let mut all_signals: BTreeSet<SigSlotId> = reactive_signals.clone();
         for &idx in &caps.captured_signals {
             all_signals.insert(SigSlotId(u32::from(idx)));
@@ -1899,32 +1948,21 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             return;
         }
         let captured_signals: Vec<u16> = all_signals.iter().map(|s| s.0 as u16).collect();
-        let (signal_names, store_bindings) =
-            build_signal_chunk_meta(&captured_signals, &self.tracked_signals);
         let (imports, module_decls) =
             collect_chunk_deps(self.expr_ctx.module, self.expr_ctx.src.source, span);
         let uses_kbp_runtime =
             detect_kbp_runtime_usage(self.expr_ctx.src.source, span, &captured_signals);
-        let (needs_complex_kbp, needs_schemas) = self.signal_kbp_needs(&captured_signals);
-        let block_sym = self.emit.chunks.push(
-            ChunkSpec {
-                source_file: &self.expr_ctx.src.display_path,
-                component_name: &self.comp.name,
-                kind: ClientChunkKind::StructuralBlock,
-                span,
-                captured_signals,
-                captured_locals: caps.captured_locals,
-                signal_names,
-                store_bindings,
-                imports,
-                module_decls,
-                uses_mount_scope: caps.uses_mount_scope,
-                is_async: false,
-                uses_kbp_runtime,
-                needs_complex_kbp,
-                needs_schemas,
-            },
-            self.expr_ctx.src.source,
+        let block_sym = self.push_chunk(
+            ClientChunkKind::StructuralBlock,
+            span,
+            captured_signals,
+            caps.captured_locals,
+            imports,
+            module_decls,
+            caps.uses_mount_scope,
+            false,
+            uses_kbp_runtime,
+            None,
         );
         for sig in all_signals {
             out.push(SsrInstr::BindDom {
@@ -1934,6 +1972,57 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                     block_sym: block_sym.clone(),
                 },
             });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_loop_item_pattern(
+        &mut self,
+        pat: &'a BindingPattern<'a>,
+        item_var: kelvac_ir::LocalId,
+        item_ty: IrType,
+        track_nested: bool,
+        bound_syms: &mut Vec<SymbolId>,
+        loop_body: &mut Vec<SsrInstr>,
+        diagnostics: &mut Vec<FrontendDiagnostic>,
+    ) {
+        if let BindingPattern::BindingIdentifier(id) = pat {
+            if let Some(sym) = id.symbol_id.get() {
+                self.expr_ctx.local_symbols.insert(sym, (item_var, item_ty));
+                bound_syms.push(sym);
+                if track_nested {
+                    self.nested_vars.push(NestedScopeVar {
+                        symbol_id: sym,
+                        name: id.name.as_str().to_owned(),
+                        local_id: item_var,
+                    });
+                }
+            }
+            return;
+        }
+        let empty_rest = HashMap::new();
+        let mut bound_tracked = Vec::new();
+        bind_pattern(
+            self.expr_ctx,
+            pat,
+            IrExpr::Local(item_var),
+            item_ty,
+            &empty_rest,
+            Some(&mut bound_tracked),
+            &mut |dst, ty, expr| loop_body.push(SsrInstr::Let { dst, ty, expr }),
+            diagnostics,
+        );
+        for tl in bound_tracked {
+            bound_syms.push(tl.symbol_id);
+            if track_nested
+                && let Some(&(local_id, _)) = self.expr_ctx.local_symbols.get(&tl.symbol_id)
+            {
+                self.nested_vars.push(NestedScopeVar {
+                    symbol_id: tl.symbol_id,
+                    name: tl.name,
+                    local_id,
+                });
+            }
         }
     }
 
@@ -1986,39 +2075,39 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 .resolve_type_id(vid)
                 .unwrap_or(IrType::Utf8Str),
             other => {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
+                self.expr_ctx.push_err(
+                    diagnostics,
                     call.span,
                     "E0303",
                     format!(
                         "cannot iterate `.map()` over non-collection type `{}`",
                         self.ctx.schemas.display_type(other),
                     ),
-                ));
+                );
                 return true;
             }
         };
 
         let cb_info = extract_callback_params_and_expr(map_cb);
         let Some(map_body_expr) = cb_info.body_expr else {
-            diagnostics.push(FrontendDiagnostic::from_span(
-                self.expr_ctx.src,
+            self.expr_ctx.push_err(
+                diagnostics,
                 map_cb.span(),
                 "E0303",
                 "`.map()` callback must be an inline arrow or function expression",
-            ));
+            );
             return true;
         };
 
         let filter_info = if let Some(f_cb) = filter_cb {
             let f_info = extract_callback_params_and_expr(f_cb);
             let Some(f_body_expr) = f_info.body_expr else {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
+                self.expr_ctx.push_err(
+                    diagnostics,
                     f_cb.span(),
                     "E0303",
                     "`.filter()` callback must be an inline arrow or function expression",
-                ));
+                );
                 return true;
             };
             Some((f_info.item_pat, f_body_expr))
@@ -2027,51 +2116,23 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         };
 
         let item_var = self.expr_ctx.alloc_local(item_ty);
-
         let mut loop_body = Vec::new();
         let prev_nested_len = self.nested_vars.len();
         let mut bound_syms: Vec<SymbolId> = Vec::new();
 
         if let Some(pat) = cb_info.item_pat {
-            if let BindingPattern::BindingIdentifier(id) = pat {
-                if let Some(sym) = id.symbol_id.get() {
-                    self.expr_ctx.local_symbols.insert(sym, (item_var, item_ty));
-                    bound_syms.push(sym);
-                    self.nested_vars.push(NestedScopeVar {
-                        symbol_id: sym,
-                        name: id.name.as_str().to_owned(),
-                        local_id: item_var,
-                    });
-                }
-            } else {
-                let empty_rest = HashMap::new();
-                let mut bound_tracked = Vec::new();
-                bind_pattern(
-                    self.expr_ctx,
-                    pat,
-                    IrExpr::Local(item_var),
-                    item_ty,
-                    &empty_rest,
-                    Some(&mut bound_tracked),
-                    &mut |dst, ty, expr| {
-                        loop_body.push(SsrInstr::Let { dst, ty, expr });
-                    },
-                    diagnostics,
-                );
-                for tl in bound_tracked {
-                    bound_syms.push(tl.symbol_id);
-                    if let Some(&(local_id, _)) = self.expr_ctx.local_symbols.get(&tl.symbol_id) {
-                        self.nested_vars.push(NestedScopeVar {
-                            symbol_id: tl.symbol_id,
-                            name: tl.name,
-                            local_id,
-                        });
-                    }
-                }
-            }
+            self.bind_loop_item_pattern(
+                pat,
+                item_var,
+                item_ty,
+                true,
+                &mut bound_syms,
+                &mut loop_body,
+                diagnostics,
+            );
         }
 
-        let idx_local = if let Some((idx_sym, idx_name)) = cb_info.index_param {
+        let idx_local = cb_info.index_param.map(|(idx_sym, idx_name)| {
             let idx_id = self.expr_ctx.alloc_local(IrType::I32);
             out.push(SsrInstr::Let {
                 dst: idx_id,
@@ -2087,40 +2148,23 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 name: idx_name,
                 local_id: idx_id,
             });
-            Some(idx_id)
-        } else {
-            None
-        };
+            idx_id
+        });
 
         let mut all_reactive_signals = iter_val.reactive_signals;
 
         if let Some((f_pat_opt, f_body_expr)) = filter_info {
             let mut f_bound_syms: Vec<SymbolId> = Vec::new();
             if let Some(f_pat) = f_pat_opt {
-                if let BindingPattern::BindingIdentifier(id) = f_pat {
-                    if let Some(sym) = id.symbol_id.get() {
-                        self.expr_ctx.local_symbols.insert(sym, (item_var, item_ty));
-                        f_bound_syms.push(sym);
-                    }
-                } else {
-                    let empty_rest = HashMap::new();
-                    let mut f_tracked = Vec::new();
-                    bind_pattern(
-                        self.expr_ctx,
-                        f_pat,
-                        IrExpr::Local(item_var),
-                        item_ty,
-                        &empty_rest,
-                        Some(&mut f_tracked),
-                        &mut |dst, ty, expr| {
-                            loop_body.push(SsrInstr::Let { dst, ty, expr });
-                        },
-                        diagnostics,
-                    );
-                    for tl in f_tracked {
-                        f_bound_syms.push(tl.symbol_id);
-                    }
-                }
+                self.bind_loop_item_pattern(
+                    f_pat,
+                    item_var,
+                    item_ty,
+                    false,
+                    &mut f_bound_syms,
+                    &mut loop_body,
+                    diagnostics,
+                );
             }
             let cond = self.expr_ctx.lower_expr(f_body_expr, diagnostics);
             for sym in f_bound_syms {
@@ -2128,11 +2172,6 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             }
             if let Some(cond) = cond {
                 all_reactive_signals.extend(cond.reactive_signals);
-                let cond_expr = if cond.ty == IrType::Bool {
-                    cond.expr
-                } else {
-                    IrExpr::ToBool(Box::new(cond.expr))
-                };
                 let mut then_body = Vec::new();
                 self.lower_jsx_dynamic_expr(
                     map_body_expr,
@@ -2141,19 +2180,9 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                     &mut then_body,
                     diagnostics,
                 );
-                if let Some(idx_id) = idx_local {
-                    then_body.push(SsrInstr::Assign {
-                        dst: idx_id,
-                        expr: IrExpr::BinOp {
-                            op: BinOpKind::Add,
-                            lhs: Box::new(IrExpr::Local(idx_id)),
-                            rhs: Box::new(IrExpr::ConstI32(1)),
-                            ty: IrType::I32,
-                        },
-                    });
-                }
+                emit_idx_increment(idx_local, &mut then_body);
                 loop_body.push(SsrInstr::If {
-                    cond: cond_expr,
+                    cond: to_bool_expr(cond.expr, cond.ty),
                     then_body,
                     else_body: Vec::new(),
                 });
@@ -2166,17 +2195,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 &mut loop_body,
                 diagnostics,
             );
-            if let Some(idx_id) = idx_local {
-                loop_body.push(SsrInstr::Assign {
-                    dst: idx_id,
-                    expr: IrExpr::BinOp {
-                        op: BinOpKind::Add,
-                        lhs: Box::new(IrExpr::Local(idx_id)),
-                        rhs: Box::new(IrExpr::ConstI32(1)),
-                        ty: IrType::I32,
-                    },
-                });
-            }
+            emit_idx_increment(idx_local, &mut loop_body);
         }
 
         for sym in bound_syms {
@@ -2227,12 +2246,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         diagnostics: &mut Vec<FrontendDiagnostic>,
     ) {
         let Some(comp_idx) = self.lookup_component(tag) else {
-            diagnostics.push(FrontendDiagnostic::from_span(
-                self.expr_ctx.src,
+            self.expr_ctx.push_err(
+                diagnostics,
                 el.span,
                 "E0304",
                 format!("unresolved child component `<{tag}>`"),
-            ));
+            );
             return;
         };
         self.lower_child_component_by_idx(el, tag, comp_idx, current_scope, out, diagnostics);
@@ -2263,28 +2282,26 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         }
 
         let child_props_type = self.ctx.components[comp_idx as usize].props_type;
-        let child_fields: Option<Vec<(String, IrType)>> =
-            if let IrType::Struct(sid) = child_props_type {
-                self.ctx
-                    .schemas
-                    .get_struct(sid)
-                    .map(|s| s.fields.iter().map(|f| (f.name.clone(), f.ty)).collect())
-            } else {
-                None
-            };
-        let child_slot_props: Vec<String> = if let IrType::Struct(sid) = child_props_type {
-            self.ctx.schemas.get_struct_slot_props(sid).to_vec()
+        let child_fields = self.expr_ctx.struct_fields(child_props_type);
+        let (child_slot_props, child_handler_props) = if let IrType::Struct(sid) = child_props_type
+        {
+            (
+                self.ctx.schemas.get_struct_slot_props(sid).to_vec(),
+                self.ctx.schemas.get_struct_handler_props(sid).to_vec(),
+            )
         } else {
-            Vec::new()
-        };
-        let child_handler_props: Vec<String> = if let IrType::Struct(sid) = child_props_type {
-            self.ctx.schemas.get_struct_handler_props(sid).to_vec()
-        } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let child_is_empty_props = child_fields.as_ref().is_some_and(Vec::is_empty);
 
-        let collected = self.collect_child_component_attrs(
+        let ChildComponentAttrs {
+            attrs_in_order,
+            handler_props,
+            default_slot,
+            named_slots,
+            spread_count,
+            named_count,
+        } = self.collect_child_component_attrs(
             el,
             child_props_type,
             child_fields.as_deref(),
@@ -2296,29 +2313,21 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             out,
             diagnostics,
         );
-        let ChildComponentAttrs {
-            attrs_in_order,
-            handler_props,
-            default_slot,
-            named_slots,
-            spread_count,
-            named_count,
-        } = collected;
 
         if child_is_empty_props {
             for item in &attrs_in_order {
                 match item {
                     ChildPropAttr::Named(name, _, span) => {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.expr_ctx.src,
+                        self.expr_ctx.push_err(
+                            diagnostics,
                             *span,
                             "E0304",
                             format!("component `<{tag}>` does not accept prop `{name}`"),
-                        ));
+                        );
                     }
                     ChildPropAttr::Spread(val, span) if val.ty != child_props_type => {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.expr_ctx.src,
+                        self.expr_ctx.push_err(
+                            diagnostics,
                             *span,
                             "E0304",
                             format!(
@@ -2326,7 +2335,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                 self.ctx.schemas.display_type(val.ty),
                                 self.ctx.schemas.display_type(child_props_type),
                             ),
-                        ));
+                        );
                     }
                     ChildPropAttr::Spread(_, _) => {}
                 }
@@ -2358,8 +2367,8 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 return;
             }
             if !matches!(child_props_type, IrType::Struct(_)) {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
+                self.expr_ctx.push_err(
+                    diagnostics,
                     *span,
                     "E0304",
                     format!(
@@ -2367,7 +2376,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                         self.ctx.schemas.display_type(val.ty),
                         self.ctx.schemas.display_type(child_props_type),
                     ),
-                ));
+                );
                 return;
             }
         }
@@ -2422,31 +2431,27 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         }
 
         if named_count == 0 && spread_count == 0 {
-            diagnostics.push(
-                FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
-                    el.opening_element.span,
-                    "E0304",
-                    format!(
-                        "component `<{tag}>` requires props of type `{}`",
-                        self.ctx.schemas.display_type(child_props_type),
-                    ),
-                )
-                .with_help(format!("pass props using `<{tag} {{...props}} />`")),
+            self.expr_ctx.push_err_help(
+                diagnostics,
+                el.opening_element.span,
+                "E0304",
+                format!(
+                    "component `<{tag}>` requires props of type `{}`",
+                    self.ctx.schemas.display_type(child_props_type),
+                ),
+                format!("pass props using `<{tag} {{...props}} />`"),
             );
             return;
         }
 
-        diagnostics.push(
-            FrontendDiagnostic::from_span(
-                self.expr_ctx.src,
-                el.opening_element.span,
-                "E0304",
-                format!(
-                    "inline named props construction for non-struct component `<{tag}>` is not supported"
-                ),
-            )
-            .with_help(format!("pass a typed props object using `<{tag} {{...childProps}} />`")),
+        self.expr_ctx.push_err_help(
+            diagnostics,
+            el.opening_element.span,
+            "E0304",
+            format!(
+                "inline named props construction for non-struct component `<{tag}>` is not supported"
+            ),
+            format!("pass a typed props object using `<{tag} {{...childProps}} />`"),
         );
     }
 
@@ -2487,58 +2492,50 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 }
                 JSXAttributeItem::Attribute(a) => {
                     let name = jsx_attr_name(&a.name);
-                    let is_declared_handler = parse_event_attr_name(&name).is_some()
-                        || child_handler_props.iter().any(|h| h == &name);
+                    let parsed_ev_mod = match parse_event_attr_with_modifiers(&name) {
+                        Ok(parsed) => parsed,
+                        Err(bad_mod) => {
+                            self.expr_ctx.push_err_help(
+                                diagnostics,
+                                a.span,
+                                "E0304",
+                                format!("unrecognized event modifier `${bad_mod}` on `{name}`"),
+                                "supported event modifiers are `$prevent`, `$stop`, and `$self`",
+                            );
+                            continue;
+                        }
+                    };
+                    let is_declared_handler =
+                        parsed_ev_mod.is_some() || child_handler_props.iter().any(|h| h == &name);
                     if is_declared_handler {
+                        let attr_mods = parsed_ev_mod.map_or(0, |(_, m)| m);
                         if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value
                             && let Some(e) = ec.expression.as_expression()
                             && !is_nullish_literal(unwrap_ts_wrappers(e))
                         {
                             if let Some(parent_prop) = self.match_handler_prop_expr(e) {
-                                diagnostics.push(
-                                    FrontendDiagnostic::from_span(
-                                        self.expr_ctx.src,
-                                        a.span,
-                                        "E0304",
-                                        format!(
-                                            "forwarding handler prop `{parent_prop}` to child component handler `{name}` is not supported"
-                                        ),
-                                    )
-                                    .with_help(
-                                        "attach forwarded handler props directly to HTML elements",
+                                self.expr_ctx.push_err_help(
+                                    diagnostics,
+                                    a.span,
+                                    "E0304",
+                                    format!(
+                                        "forwarding handler prop `{parent_prop}` to child component handler `{name}` is not supported"
                                     ),
+                                    "attach forwarded handler props directly to HTML elements",
                                 );
                                 continue;
                             }
-                            let (chunk_sym, uses_mount_scope, nested_captures) =
-                                self.prepare_event_handler(e);
-                            let action_scope = if nested_captures.is_empty() {
-                                current_scope
-                            } else {
-                                let nested_scope = self.alloc_scope();
-                                let captures = nested_captures
-                                    .iter()
-                                    .map(|v| IrExpr::Local(v.local_id))
-                                    .collect();
-                                out.push(SsrInstr::EncodeScope {
-                                    dst_scope: nested_scope,
-                                    parent_scope: Some(current_scope),
-                                    schema_id: None,
-                                    captures,
-                                    signals: Vec::new(),
-                                });
-                                nested_scope
-                            };
-                            let mount_node = if uses_mount_scope {
-                                self.mount_node
-                            } else {
-                                None
-                            };
+                            let (chunk_sym, uses_mount_scope, nested_captures, lazy_mods) =
+                                self.prepare_event_handler(e, diagnostics);
+                            let action_scope =
+                                self.encode_nested_scope(current_scope, &nested_captures, out);
+                            let mount_node = uses_mount_scope.then_some(self.mount_node).flatten();
                             handler_props.push(IrHandlerProp {
                                 prop_name: name,
                                 chunk_sym,
                                 scope: action_scope,
                                 mount_node,
+                                modifiers: attr_mods | lazy_mods,
                             });
                         }
                         continue;
@@ -2555,11 +2552,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                 &mut slot_body,
                                 diagnostics,
                             );
-                            if name == "children" {
-                                default_slot = Some(slot_body);
-                            } else {
-                                named_slots.push((name, slot_body));
-                            }
+                            push_slot_body(name, slot_body, &mut default_slot, &mut named_slots);
                         }
                         Some(JSXAttributeValue::Fragment(jsx_frag)) => {
                             let mut slot_body = Vec::new();
@@ -2570,11 +2563,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                 &mut slot_body,
                                 diagnostics,
                             );
-                            if name == "children" {
-                                default_slot = Some(slot_body);
-                            } else {
-                                named_slots.push((name, slot_body));
-                            }
+                            push_slot_body(name, slot_body, &mut default_slot, &mut named_slots);
                         }
                         Some(JSXAttributeValue::ExpressionContainer(ec))
                             if ec.expression.as_expression().is_some_and(|e| {
@@ -2596,22 +2585,19 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                     &mut slot_body,
                                     diagnostics,
                                 );
-                                if name == "children" {
-                                    default_slot = Some(slot_body);
-                                } else {
-                                    named_slots.push((name, slot_body));
-                                }
+                                push_slot_body(
+                                    name,
+                                    slot_body,
+                                    &mut default_slot,
+                                    &mut named_slots,
+                                );
                             }
                         }
                         Some(JSXAttributeValue::StringLiteral(s)) if is_declared_slot => {
                             let slot_body = vec![SsrInstr::WriteStaticBytes(escape_html_bytes(
                                 s.value.as_str().unwrap_or(""),
                             ))];
-                            if name == "children" {
-                                default_slot = Some(slot_body);
-                            } else {
-                                named_slots.push((name, slot_body));
-                            }
+                            push_slot_body(name, slot_body, &mut default_slot, &mut named_slots);
                         }
                         None => {
                             named_count += 1;
@@ -2694,25 +2680,8 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         for item in attrs_in_order {
             match item {
                 ChildPropAttr::Spread(val, span) => {
-                    if let IrType::Struct(spread_sid) = val.ty
-                        && let Some(spread_schema) = self.ctx.schemas.get_struct(spread_sid)
-                    {
-                        let spread_fields: Vec<(String, IrType)> = spread_schema
-                            .fields
-                            .iter()
-                            .map(|f| (f.name.clone(), f.ty))
-                            .collect();
-                        let base_ref = if matches!(val.expr, IrExpr::Props | IrExpr::Local(_)) {
-                            val.expr
-                        } else {
-                            let tmp = self.expr_ctx.alloc_local(val.ty);
-                            out.push(SsrInstr::Let {
-                                dst: tmp,
-                                ty: val.ty,
-                                expr: val.expr,
-                            });
-                            IrExpr::Local(tmp)
-                        };
+                    if let Some(spread_fields) = self.expr_ctx.struct_fields(val.ty) {
+                        let base_ref = self.expr_ctx.materialize_base(val.expr, val.ty, out);
                         for (f_idx, (fname, fty)) in spread_fields.into_iter().enumerate() {
                             if let Some((_, expected_ty)) = fields.iter().find(|(n, _)| n == &fname)
                             {
@@ -2729,8 +2698,8 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                         )),
                                     );
                                 } else {
-                                    diagnostics.push(FrontendDiagnostic::from_span(
-                                        self.expr_ctx.src,
+                                    self.expr_ctx.push_err(
+                                        diagnostics,
                                         span,
                                         "E0304",
                                         format!(
@@ -2738,20 +2707,20 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                             self.ctx.schemas.display_type(*expected_ty),
                                             self.ctx.schemas.display_type(fty),
                                         ),
-                                    ));
+                                    );
                                 }
                             }
                         }
                     } else {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.expr_ctx.src,
+                        self.expr_ctx.push_err(
+                            diagnostics,
                             span,
                             "E0304",
                             format!(
                                 "spread props on `<{tag}>` require a struct type, got `{}`",
                                 self.ctx.schemas.display_type(val.ty),
                             ),
-                        ));
+                        );
                     }
                 }
                 ChildPropAttr::Named(name, opt_val, span) => {
@@ -2759,8 +2728,8 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                     {
                         if let Some(ref val) = opt_val {
                             if !self.is_prop_type_compatible(val.ty, *expected_ty) {
-                                diagnostics.push(FrontendDiagnostic::from_span(
-                                    self.expr_ctx.src,
+                                self.expr_ctx.push_err(
+                                    diagnostics,
                                     span,
                                     "E0304",
                                     format!(
@@ -2768,27 +2737,27 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                                         self.ctx.schemas.display_type(*expected_ty),
                                         self.ctx.schemas.display_type(val.ty),
                                     ),
-                                ));
+                                );
                             }
                         } else if !matches!(expected_ty, IrType::Option(_)) {
-                            diagnostics.push(FrontendDiagnostic::from_span(
-                                self.expr_ctx.src,
+                            self.expr_ctx.push_err(
+                                diagnostics,
                                 span,
                                 "E0304",
                                 format!(
                                     "prop `{name}` on `<{tag}>` is not nullable (expected `{}`)",
                                     self.ctx.schemas.display_type(*expected_ty),
                                 ),
-                            ));
+                            );
                         }
                         provided.insert(name, opt_val);
                     } else {
-                        diagnostics.push(FrontendDiagnostic::from_span(
-                            self.expr_ctx.src,
+                        self.expr_ctx.push_err(
+                            diagnostics,
                             span,
                             "E0304",
                             format!("unknown prop `{name}` on `<{tag}>`"),
-                        ));
+                        );
                     }
                 }
             }
@@ -2796,12 +2765,12 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
 
         for (fname, fty) in fields {
             if !matches!(fty, IrType::Option(_)) && !provided.contains_key(fname.as_str()) {
-                diagnostics.push(FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
+                self.expr_ctx.push_err(
+                    diagnostics,
                     opening_span,
                     "E0304",
                     format!("missing required prop `{fname}` on `<{tag}>`"),
-                ));
+                );
             }
         }
         if diagnostics.len() > diags_before {
@@ -2815,15 +2784,7 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
                 if let Some(sig) = val.signal {
                     prop_signals.push((f_idx as u16, sig));
                 }
-                let target_ty = if let IrType::Option(inner_id) = *fty
-                    && !matches!(val.ty, IrType::Option(_))
-                    && let Some(inner_ty) = self.ctx.schemas.resolve_type_id(inner_id)
-                {
-                    inner_ty
-                } else {
-                    *fty
-                };
-                field_exprs.push(coerce_expr_to_type(val.expr, val.ty, target_ty));
+                field_exprs.push(self.coerce_prop_val(val, *fty));
             } else {
                 field_exprs.push(IrExpr::ConstNull);
             }
@@ -2836,6 +2797,18 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             },
             prop_signals,
         ))
+    }
+
+    fn coerce_prop_val(&self, val: LoweredExpr, expected_ty: IrType) -> IrExpr {
+        let target_ty = if let IrType::Option(inner_id) = expected_ty
+            && !matches!(val.ty, IrType::Option(_))
+            && let Some(inner_ty) = self.ctx.schemas.resolve_type_id(inner_id)
+        {
+            inner_ty
+        } else {
+            expected_ty
+        };
+        coerce_expr_to_type(val.expr, val.ty, target_ty)
     }
 
     fn is_prop_type_compatible(&self, actual: IrType, expected: IrType) -> bool {
@@ -2938,96 +2911,281 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         self.in_async_boundary = true;
 
         let mut resolved_comp: Option<u32> = None;
+        let mut boundary_input_args: Vec<(String, IrExpr)> = Vec::new();
+        let mut boundary_split_fields: Option<(PropFieldList, PropFieldList)> = None;
 
         if children.len() == 1
             && let Some(ClassifiedChild::Element(child_el)) = children.first()
         {
             if let Some(comp_idx) = self.resolve_component_element(&child_el.opening_element.name) {
                 let tag = jsx_element_name(&child_el.opening_element.name);
+                if has_non_empty_jsx_children(&child_el.children) {
+                    self.expr_ctx.push_err_help(
+                        diagnostics,
+                        child_el.span,
+                        "E0304",
+                        format!("`<AsyncBoundary>` child `<{tag}>` cannot receive JSX children"),
+                        "move child markup inside the async child component implementation",
+                    );
+                }
+
+                let target = &self.ctx.components[comp_idx as usize];
+                let full_fields = self
+                    .expr_ctx
+                    .struct_fields(target.props_type)
+                    .unwrap_or_default();
+                let async_input_set = target.async_input_fields.clone();
+
+                let mut provided: HashMap<String, Option<LoweredExpr>> = HashMap::new();
                 for attr in &child_el.opening_element.attributes {
                     match attr {
                         JSXAttributeItem::Attribute(a) => {
                             let name = jsx_attr_name(&a.name);
-                            if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value
-                                && let Some(e) = ec.expression.as_expression()
+                            let expected_ty = full_fields
+                                .iter()
+                                .find(|(fname, _)| fname == &name)
+                                .map(|(_, ty)| *ty);
+                            if let Some(ref allowed) = async_input_set
+                                && expected_ty.is_some()
+                                && !allowed.contains(&name)
                             {
-                                self.lower_prop_expr_for_boundary(
-                                    e,
-                                    &name,
-                                    None,
-                                    a.span,
-                                    true,
+                                self.expr_ctx.push_err(
                                     diagnostics,
+                                    a.span,
+                                    "E0304",
+                                    format!(
+                                        "prop `{name}` on `<{tag}>` is loaded by the server and cannot be supplied as a JSX input prop"
+                                    ),
                                 );
+                                continue;
+                            }
+                            let Some(expected) = expected_ty else {
+                                if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value
+                                    && let Some(e) = ec.expression.as_expression()
+                                {
+                                    self.lower_prop_expr_for_boundary(
+                                        e,
+                                        &name,
+                                        None,
+                                        a.span,
+                                        true,
+                                        diagnostics,
+                                    );
+                                }
+                                self.expr_ctx.push_err(
+                                    diagnostics,
+                                    a.span,
+                                    "E0304",
+                                    format!("unknown prop `{name}` on `<{tag}>`"),
+                                );
+                                continue;
+                            };
+                            let lowered_opt = match &a.value {
+                                None => Some(Some(LoweredExpr::plain(
+                                    IrExpr::ConstBool(true),
+                                    IrType::Bool,
+                                ))),
+                                Some(JSXAttributeValue::StringLiteral(s)) => {
+                                    Some(Some(LoweredExpr::plain(
+                                        IrExpr::ConstStr(s.value.as_str().unwrap_or("").to_owned()),
+                                        IrType::Utf8Str,
+                                    )))
+                                }
+                                Some(JSXAttributeValue::ExpressionContainer(ec)) => {
+                                    ec.expression.as_expression().and_then(|e| {
+                                        if is_nullish_literal(unwrap_ts_wrappers(e)) {
+                                            Some(None)
+                                        } else {
+                                            self.lower_prop_expr_for_boundary(
+                                                e,
+                                                &name,
+                                                Some(expected),
+                                                a.span,
+                                                true,
+                                                diagnostics,
+                                            )
+                                            .map(Some)
+                                        }
+                                    })
+                                }
+                                _ => None,
+                            };
+                            if let Some(opt_val) = lowered_opt {
+                                match &opt_val {
+                                    Some(val)
+                                        if !self.is_prop_type_compatible(val.ty, expected) =>
+                                    {
+                                        self.expr_ctx.push_err(
+                                            diagnostics,
+                                            a.span,
+                                            "E0304",
+                                            format!(
+                                                "prop `{name}` on `<{tag}>` expected `{}`, got `{}`",
+                                                self.ctx.schemas.display_type(expected),
+                                                self.ctx.schemas.display_type(val.ty)
+                                            ),
+                                        );
+                                    }
+                                    None if !matches!(expected, IrType::Option(_)) => {
+                                        self.expr_ctx.push_err(
+                                            diagnostics,
+                                            a.span,
+                                            "E0304",
+                                            format!(
+                                                "prop `{name}` on `<{tag}>` is not nullable (expected `{}`)",
+                                                self.ctx.schemas.display_type(expected)
+                                            ),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                                provided.insert(name, opt_val);
                             }
                         }
                         JSXAttributeItem::SpreadAttribute(spread) => {
-                            self.lower_prop_expr_for_boundary(
+                            if let Some(val) = self.lower_prop_expr_for_boundary(
                                 &spread.argument,
                                 "...props",
                                 None,
                                 spread.span,
                                 true,
                                 diagnostics,
+                            ) {
+                                if let Some(spread_fields) = self.expr_ctx.struct_fields(val.ty) {
+                                    let base_ref =
+                                        self.expr_ctx.materialize_base(val.expr, val.ty, out);
+                                    for (f_idx, (fname, fty)) in
+                                        spread_fields.into_iter().enumerate()
+                                    {
+                                        let Some((_, expected)) =
+                                            full_fields.iter().find(|(n, _)| n == &fname)
+                                        else {
+                                            continue;
+                                        };
+                                        if let Some(ref allowed) = async_input_set
+                                            && !allowed.contains(&fname)
+                                        {
+                                            self.expr_ctx.push_err(
+                                                diagnostics,
+                                                spread.span,
+                                                "E0304",
+                                                format!(
+                                                    "spread prop `{fname}` on `<{tag}>` is loaded by the server and cannot be supplied as a JSX input prop"
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                        if self.is_prop_type_compatible(fty, *expected) {
+                                            provided.insert(
+                                                fname,
+                                                Some(LoweredExpr::plain(
+                                                    IrExpr::Field {
+                                                        base: Box::new(base_ref.clone()),
+                                                        field_idx: f_idx as u16,
+                                                        ty: fty,
+                                                    },
+                                                    fty,
+                                                )),
+                                            );
+                                        } else {
+                                            self.expr_ctx.push_err(
+                                                diagnostics,
+                                                spread.span,
+                                                "E0304",
+                                                format!(
+                                                    "spread prop `{fname}` on `<{tag}>` expected `{}`, got `{}`",
+                                                    self.ctx.schemas.display_type(*expected),
+                                                    self.ctx.schemas.display_type(fty)
+                                                ),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    self.expr_ctx.push_err(
+                                        diagnostics,
+                                        spread.span,
+                                        "E0304",
+                                        format!(
+                                            "spread props on `<{tag}>` require a struct type, got `{}`",
+                                            self.ctx.schemas.display_type(val.ty)
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ref allowed) = async_input_set {
+                    for (fname, fty) in &full_fields {
+                        if allowed.contains(fname)
+                            && !matches!(fty, IrType::Option(_))
+                            && !provided.contains_key(fname.as_str())
+                        {
+                            self.expr_ctx.push_err(
+                                diagnostics,
+                                child_el.opening_element.span,
+                                "E0304",
+                                format!("missing required input prop `{fname}` on `<{tag}>`"),
                             );
                         }
                     }
                 }
-                if diagnostics.len() == diags_before
-                    && (!child_el.opening_element.attributes.is_empty()
-                        || has_non_empty_jsx_children(&child_el.children))
-                {
-                    diagnostics.push(
-                        FrontendDiagnostic::from_span(
-                            self.expr_ctx.src,
-                            child_el.span,
-                            "E0304",
-                            format!(
-                                "`<AsyncBoundary>` child `<{tag}>` cannot receive JSX props or children"
-                            ),
-                        )
-                        .with_help(
-                            "props for an `<AsyncBoundary>` child component are supplied by its server async loader",
-                        ),
-                    );
+
+                let has_input_schema = match &async_input_set {
+                    Some(allowed) => !allowed.is_empty(),
+                    None => !provided.is_empty(),
+                };
+
+                if diagnostics.len() == diags_before && has_input_schema {
+                    let mut input_fields = Vec::new();
+                    let mut loaded_fields = Vec::new();
+                    for (fname, fty) in &full_fields {
+                        let is_input = match &async_input_set {
+                            Some(allowed) => allowed.contains(fname),
+                            None => provided.contains_key(fname.as_str()),
+                        };
+                        if is_input {
+                            input_fields.push((fname.clone(), *fty));
+                            let arg_expr = if let Some(Some(val)) = provided.remove(fname.as_str())
+                            {
+                                self.coerce_prop_val(val, *fty)
+                            } else {
+                                IrExpr::ConstNull
+                            };
+                            boundary_input_args.push((fname.clone(), arg_expr));
+                        } else {
+                            loaded_fields.push((fname.clone(), *fty));
+                        }
+                    }
+                    boundary_split_fields = Some((input_fields, loaded_fields));
                 }
+
                 resolved_comp = Some(comp_idx);
             } else {
-                diagnostics.push(
-                    FrontendDiagnostic::from_span(
-                        self.expr_ctx.src,
-                        child_el.span,
-                        "E0304",
-                        "`<AsyncBoundary>` must wrap a single child component directly",
-                    )
-                    .with_help(
-                        "move wrapper HTML outside `<AsyncBoundary>` or inside the async child component",
-                    ),
+                self.expr_ctx.push_err_help(
+                    diagnostics,
+                    child_el.span,
+                    "E0304",
+                    "`<AsyncBoundary>` must wrap a single child component directly",
+                    "move wrapper HTML outside `<AsyncBoundary>` or inside the async child component",
                 );
             }
         } else if children.is_empty() {
-            diagnostics.push(
-                FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
-                    el.span,
-                    "E0304",
-                    "`<AsyncBoundary>` must wrap a component child",
-                )
-                .with_help(
-                    "extract the async subtree into a `Component<Props>` and render `<AsyncChild />` inside `<AsyncBoundary>`",
-                ),
+            self.expr_ctx.push_err_help(
+                diagnostics,
+                el.span,
+                "E0304",
+                "`<AsyncBoundary>` must wrap a component child",
+                "extract the async subtree into a `Component<Props>` and render `<AsyncChild />` inside `<AsyncBoundary>`",
             );
         } else {
-            diagnostics.push(
-                FrontendDiagnostic::from_span(
-                    self.expr_ctx.src,
-                    el.span,
-                    "E0304",
-                    "`<AsyncBoundary>` must contain exactly one component child without wrapper markup or siblings",
-                )
-                .with_help(
-                    "move wrapper markup and siblings outside `<AsyncBoundary>` or inside the async child component",
-                ),
+            self.expr_ctx.push_err_help(
+                diagnostics,
+                el.span,
+                "E0304",
+                "`<AsyncBoundary>` must contain exactly one component child without wrapper markup or siblings",
+                "move wrapper markup and siblings outside `<AsyncBoundary>` or inside the async child component",
             );
         }
 
@@ -3041,12 +3199,19 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         if let Some(component_idx) = resolved_comp {
             let target = &self.ctx.components[component_idx as usize];
             let task_name = explicit_name.unwrap_or_else(|| target.name.clone());
+            if let Some((input_fields, loaded_fields)) = boundary_split_fields {
+                self.emit
+                    .async_task_splits
+                    .push((task_id, input_fields, loaded_fields));
+            }
             self.emit.async_tasks.push(IrAsyncTask {
                 task_id,
                 slot_id,
                 name: task_name,
                 component_idx,
                 props_type: target.props_type,
+                input_props_type: None,
+                loaded_props_type: None,
                 events: Vec::new(),
             });
         }
@@ -3055,7 +3220,351 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
             slot_id,
             fallback_body,
             task_id,
+            input_args: boundary_input_args,
         });
+    }
+
+    fn lower_form_element(
+        &mut self,
+        el: &'a JSXElement<'a>,
+        current_scope: ScopeSlotId,
+        is_root: bool,
+        out: &mut Vec<SsrInstr>,
+        diagnostics: &mut Vec<FrontendDiagnostic>,
+    ) {
+        let mut action_expr: Option<&'a Expression<'a>> = None;
+        let mut action_attr_span = el.opening_element.span;
+        let mut static_action_url: Option<String> = None;
+        let mut has_explicit_method = false;
+        let mut reset_mode = FormResetMode::Never;
+        let mut on_success_expr: Option<&'a Expression<'a>> = None;
+        let mut on_error_expr: Option<&'a Expression<'a>> = None;
+        let mut user_submit_spans: Vec<Span> = Vec::new();
+
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                continue;
+            };
+            let name = jsx_attr_name(&a.name);
+            match name.as_str() {
+                "action" => {
+                    action_attr_span = a.span;
+                    match &a.value {
+                        Some(JSXAttributeValue::ExpressionContainer(ec)) => {
+                            action_expr = ec.expression.as_expression();
+                        }
+                        Some(JSXAttributeValue::StringLiteral(s)) => {
+                            static_action_url = Some(s.value.as_str().unwrap_or("").to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                "method" => {
+                    has_explicit_method = true;
+                }
+                "resetOnSuccess" => match &a.value {
+                    None => reset_mode = FormResetMode::Always,
+                    Some(JSXAttributeValue::ExpressionContainer(ec)) => {
+                        if let Some(e) = ec.expression.as_expression() {
+                            match unwrap_ts_wrappers(e) {
+                                Expression::BooleanLiteral(b) => {
+                                    reset_mode = if b.value {
+                                        FormResetMode::Always
+                                    } else {
+                                        FormResetMode::Never
+                                    };
+                                }
+                                _ => reset_mode = FormResetMode::Dynamic(e.span()),
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                "onSuccess$" | "onSuccess" => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value {
+                        on_success_expr = ec.expression.as_expression();
+                    }
+                }
+                "onError$" | "onError" => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(ec)) = &a.value {
+                        on_error_expr = ec.expression.as_expression();
+                    }
+                }
+                _ if is_form_submit_prop(&name) => {
+                    user_submit_spans.push(a.span);
+                }
+                _ => {}
+            }
+        }
+
+        let mut initial_attrs: Vec<PreparedAttr> = Vec::new();
+        let mut skip_form_submit = false;
+        if !has_explicit_method {
+            initial_attrs.push(PreparedAttr::Static {
+                name: "method".to_owned(),
+                value: Some("post".to_owned()),
+            });
+        }
+
+        if let Some(act_expr) = action_expr {
+            if let Some(rpc_idx) = self.resolve_form_rpc_index(act_expr) {
+                skip_form_submit = true;
+                let rpc = &self.ctx.rpcs[rpc_idx];
+                let rpc_id = rpc.rpc_id;
+                let has_params = !rpc.params.is_empty();
+                if !crate::ts_client::can_decode_form_data(
+                    &rpc.params,
+                    |tid| self.ctx.schemas.resolve_type_id(tid),
+                    |sid| self.ctx.schemas.get_struct(sid),
+                ) {
+                    self.expr_ctx.push_err_help(
+                        diagnostics,
+                        action_attr_span,
+                        "E0304",
+                        format!(
+                            "`<Form>` `action` RPC `{}` has parameters that cannot be decoded from `FormData`",
+                            rpc.name
+                        ),
+                        "use scalar, optional scalar, scalar list, or flat struct parameters for `<Form action={...}>` RPCs",
+                    );
+                }
+                for submit_span in &user_submit_spans {
+                    self.expr_ctx.push_err_help(
+                        diagnostics,
+                        *submit_span,
+                        "E0304",
+                        "`<Form action={rpcFn}>` manages form submission automatically and does not accept `onSubmit$`",
+                        "use `onSuccess$` or `onError$` to handle the RPC result",
+                    );
+                }
+                initial_attrs.push(PreparedAttr::Static {
+                    name: "action".to_owned(),
+                    value: Some(format!("/_kv/rpc?id={rpc_id:08x}")),
+                });
+                let (chunk_sym, uses_mount_scope, nested_captures) = self.synthesize_form_handler(
+                    act_expr,
+                    has_params,
+                    reset_mode,
+                    on_success_expr,
+                    on_error_expr,
+                );
+                let action_scope = self.encode_nested_scope(current_scope, &nested_captures, out);
+                initial_attrs.push(PreparedAttr::Event(PreparedEvent {
+                    event: "submit".to_owned(),
+                    chunk_sym,
+                    scope: action_scope,
+                    uses_mount_scope,
+                    modifiers: 0x01,
+                }));
+            } else {
+                self.expr_ctx.push_err_help(
+                    diagnostics,
+                    action_attr_span,
+                    "E0304",
+                    "`<Form>` `action` must reference a discovered Kelva RPC action function",
+                    "import the generated RPC function from `rpc.gen.ts` and pass `action={myAction}`",
+                );
+            }
+        } else if let Some(url) = static_action_url {
+            initial_attrs.push(PreparedAttr::Static {
+                name: "action".to_owned(),
+                value: Some(url),
+            });
+        } else {
+            self.expr_ctx.push_err(
+                diagnostics,
+                action_attr_span,
+                "E0304",
+                "`<Form>` requires an `action={rpcFn}` prop",
+            );
+        }
+
+        self.lower_html_element(
+            "form",
+            el,
+            HtmlElementExtra {
+                initial_attrs,
+                skip_form_props: true,
+                skip_form_submit,
+                ..HtmlElementExtra::plain(is_root)
+            },
+            current_scope,
+            out,
+            diagnostics,
+        );
+    }
+
+    fn resolve_form_rpc_index(&self, expr: &'a Expression<'a>) -> Option<usize> {
+        let candidate_name = match unwrap_ts_wrappers(expr) {
+            Expression::Identifier(id) => {
+                let local = id.name.as_str();
+                self.expr_ctx
+                    .module
+                    .value_imports
+                    .iter()
+                    .find(|imp| imp.manifest.local == local)
+                    .map_or(local, |imp| {
+                        if imp.manifest.is_default || imp.manifest.is_namespace {
+                            imp.manifest.local.as_str()
+                        } else {
+                            imp.manifest.imported.as_str()
+                        }
+                    })
+            }
+            Expression::StaticMemberExpression(mem) => mem.property.name.as_str(),
+            _ => return None,
+        };
+        self.ctx.rpcs.iter().position(|rpc| {
+            rpc.name == candidate_name
+                || crate::ts_client::to_camel_case(&rpc.name) == candidate_name
+        })
+    }
+
+    fn unwrap_form_callback_span(&self, expr: &'a Expression<'a>) -> Span {
+        match unwrap_parens(expr) {
+            Expression::Identifier(id) => {
+                if let Some(sym) = self.expr_ctx.resolve_ident_symbol(id)
+                    && let Some(info) = self.lazy_handlers.get(&sym)
+                {
+                    return info.span;
+                }
+            }
+            Expression::CallExpression(call) => {
+                if let Some(KelvaCallKind::Lazy(_)) =
+                    classify_kelva_call(self.expr_ctx.module, expr)
+                    && let Some(arg) = call.arguments.first().and_then(Argument::as_expression)
+                {
+                    return arg.span();
+                }
+            }
+            _ => {}
+        }
+        expr.span()
+    }
+
+    fn synthesize_form_handler(
+        &mut self,
+        action_expr: &'a Expression<'a>,
+        has_params: bool,
+        reset_mode: FormResetMode,
+        on_success_expr: Option<&'a Expression<'a>>,
+        on_error_expr: Option<&'a Expression<'a>>,
+    ) -> (String, bool, Vec<NestedScopeVar>) {
+        let src = self.expr_ctx.src.source;
+        let action_span = action_expr.span();
+        let mut spans = vec![action_span];
+        if let FormResetMode::Dynamic(r_span) = reset_mode {
+            spans.push(r_span);
+        }
+        let on_success_span = on_success_expr.map(|e| self.unwrap_form_callback_span(e));
+        if let Some(s_span) = on_success_span {
+            spans.push(s_span);
+        }
+        let on_error_span = on_error_expr.map(|e| self.unwrap_form_callback_span(e));
+        if let Some(e_span) = on_error_span {
+            spans.push(e_span);
+        }
+
+        let mut captured_signals_set = BTreeSet::new();
+        let mut captured_locals_set = BTreeSet::new();
+        let mut uses_mount_scope = false;
+        let mut nested_captures: Vec<NestedScopeVar> = Vec::new();
+        let mut imports = Vec::new();
+        let mut seen_imports = HashSet::new();
+        let mut module_decls_map: BTreeMap<u32, kelvac_ir::ManifestModuleDecl> = BTreeMap::new();
+        let mut uses_kbp_runtime = false;
+
+        for &sp in &spans {
+            let caps = self.classify_captures(sp);
+            captured_signals_set.extend(caps.captured_signals);
+            captured_locals_set.extend(caps.captured_locals);
+            uses_mount_scope |= caps.uses_mount_scope;
+            for nv in caps.nested_captures {
+                if !nested_captures.iter().any(|e| e.symbol_id == nv.symbol_id) {
+                    nested_captures.push(nv);
+                }
+            }
+            let (imps, decls) = collect_chunk_deps(self.expr_ctx.module, src, sp);
+            for imp in imps {
+                if seen_imports.insert((imp.local.clone(), imp.source.clone())) {
+                    imports.push(imp);
+                }
+            }
+            for d in decls {
+                module_decls_map.entry(d.span_start).or_insert(d);
+            }
+            uses_kbp_runtime |= detect_kbp_runtime_usage(src, sp, &[]);
+        }
+
+        let captured_signals: Vec<u16> = captured_signals_set.into_iter().collect();
+        if !captured_signals.is_empty() {
+            uses_kbp_runtime = true;
+        }
+        let captured_locals: Vec<String> = captured_locals_set.into_iter().collect();
+
+        let fn_code = src
+            .get(action_span.start as usize..action_span.end as usize)
+            .unwrap_or("undefined");
+        let reset_stmt = match reset_mode {
+            FormResetMode::Never => String::new(),
+            FormResetMode::Always => "\t\t\tif (__seq === __st.seq) __form.reset();\n".to_owned(),
+            FormResetMode::Dynamic(r_span) => {
+                let r_code = src
+                    .get(r_span.start as usize..r_span.end as usize)
+                    .unwrap_or("false");
+                format!("\t\t\tif (__seq === __st.seq && ({r_code})) __form.reset();\n")
+            }
+        };
+        let success_stmt = on_success_span.map_or_else(String::new, |s_span| {
+            let s_code = src
+                .get(s_span.start as usize..s_span.end as usize)
+                .unwrap_or("undefined");
+            format!(
+                "\t\t\tawait (({s_code}) as (__r: unknown, __f: HTMLFormElement) => unknown)(__res, __form);\n"
+            )
+        });
+        let error_stmt = on_error_span.map_or_else(
+            || "\t\t\tthrow __err;\n".to_owned(),
+            |e_span| {
+                let e_code = src
+                    .get(e_span.start as usize..e_span.end as usize)
+                    .unwrap_or("undefined");
+                format!(
+                    "\t\t\tif (__seq === __st.seq) await (({e_code}) as (__e: unknown, __f: HTMLFormElement) => unknown)(__err, __form);\n"
+                )
+            },
+        );
+
+        let args_stmt = if has_params {
+            "\t\t\tif (typeof __act.decodeFormData !== 'function') throw new Error('Form RPC action is missing decodeFormData');\n\t\t\tconst __args = __act.decodeFormData(__fd);\n"
+        } else {
+            "\t\t\tconst __args = typeof __act.decodeFormData === 'function' ? __act.decodeFormData(__fd) : [];\n"
+        };
+
+        let success_block = if success_stmt.is_empty() {
+            String::new()
+        } else {
+            format!("\t\tif (__ok && __seq === __st.seq) {{\n{success_stmt}\t\t}}\n")
+        };
+
+        let code = format!(
+            "async (__ev: Event, __ctx: {{ readonly el: Element }}) => {{\n\t__ev.preventDefault();\n\tconst __form = (__ctx?.el ?? __ev.currentTarget ?? __ev.target) as HTMLFormElement & {{ __kvForm?: {{ inflight: number; seq: number }} }};\n\tconst __st = (__form.__kvForm ??= {{ inflight: 0, seq: 0 }});\n\t__st.seq += 1;\n\tconst __seq = __st.seq;\n\t__st.inflight += 1;\n\t__form.setAttribute('data-kv-pending', '');\n\ttry {{\n\t\tlet __ok = false;\n\t\tlet __res: unknown;\n\t\ttry {{\n\t\t\tconst __fd = new FormData(__form, (__ev as SubmitEvent).submitter);\n\t\t\tconst __act = ({fn_code}) as unknown as ((...a: unknown[]) => Promise<unknown>) & {{ decodeFormData?: (fd: FormData) => unknown[] }};\n{args_stmt}\t\t\t__res = await __act(...__args);\n\t\t\t__ok = true;\n{reset_stmt}\t\t}} catch (__err) {{\n{error_stmt}\t\t}}\n{success_block}\t}} finally {{\n\t\t__st.inflight -= 1;\n\t\tif (__st.inflight === 0) __form.removeAttribute('data-kv-pending');\n\t}}\n}}"
+        );
+
+        let chunk_sym = self.push_chunk(
+            ClientChunkKind::LazyHandler,
+            action_span,
+            captured_signals,
+            captured_locals,
+            imports,
+            module_decls_map.into_values().collect(),
+            uses_mount_scope,
+            true,
+            uses_kbp_runtime,
+            Some(code),
+        );
+
+        (chunk_sym, uses_mount_scope, nested_captures)
     }
 
     fn is_variable_jsx_element(&self, el: &JSXElement<'_>) -> bool {
@@ -3066,52 +3575,66 @@ impl<'a> JsxLowerCtx<'a, '_, '_> {
         if !is_component_tag(&tag) {
             return false;
         }
-        let explicit_kelva = self
-            .expr_ctx
-            .module
-            .kelva_imports
-            .get(&tag)
-            .map(String::as_str);
         let canonical = self.expr_ctx.module.kelva_symbol(&tag).unwrap_or(&tag);
-        if canonical == "AsyncBoundary" {
+        if canonical == "AsyncBoundary" || self.is_kelva_builtin(&tag, canonical, "Slot") {
             return true;
         }
-        if explicit_kelva == Some("Slot")
-            || (canonical == "Slot" && self.lookup_component(&tag).is_none())
-        {
-            return true;
-        }
-        if explicit_kelva == Some("Link")
-            || (canonical == "Link" && self.lookup_component(&tag).is_none())
+        if self.is_kelva_builtin(&tag, canonical, "Link")
+            || self.is_kelva_builtin(&tag, canonical, "Form")
         {
             return false;
         }
         if self.lookup_component(&tag).is_some() {
             return true;
         }
-        if let JSXElementName::IdentifierReference(id) = &el.opening_element.name
-            && let Some(sym) = self.expr_ctx.resolve_ident_symbol(id)
-        {
-            let is_dynamic_tag = self
-                .expr_ctx
-                .local_symbols
-                .get(&sym)
-                .is_some_and(|(_, ty)| matches!(ty, IrType::Utf8Str | IrType::Option(_)))
-                || self
-                    .expr_ctx
-                    .destructured_props
-                    .get(&sym)
-                    .is_some_and(|(_, ty)| matches!(ty, IrType::Utf8Str | IrType::Option(_)))
-                || self
-                    .expr_ctx
-                    .signals
-                    .get(&sym)
-                    .is_some_and(|sig| matches!(sig.ty, IrType::Utf8Str | IrType::Option(_)));
-            if is_dynamic_tag {
-                return false;
-            }
-        }
-        true
+        self.resolve_dynamic_tag_expr(&el.opening_element.name)
+            .is_none()
+    }
+}
+
+fn to_bool_expr(expr: IrExpr, ty: IrType) -> IrExpr {
+    if ty == IrType::Bool {
+        expr
+    } else {
+        IrExpr::ToBool(Box::new(expr))
+    }
+}
+
+fn coerce_lowered_bool(val: &mut LoweredExpr) {
+    if val.ty != IrType::Bool {
+        val.expr = IrExpr::ToBool(Box::new(std::mem::replace(
+            &mut val.expr,
+            IrExpr::ConstNull,
+        )));
+        val.ty = IrType::Bool;
+        val.signal = None;
+    }
+}
+
+fn emit_idx_increment(idx_local: Option<kelvac_ir::LocalId>, out: &mut Vec<SsrInstr>) {
+    if let Some(idx_id) = idx_local {
+        out.push(SsrInstr::Assign {
+            dst: idx_id,
+            expr: IrExpr::BinOp {
+                op: BinOpKind::Add,
+                lhs: Box::new(IrExpr::Local(idx_id)),
+                rhs: Box::new(IrExpr::ConstI32(1)),
+                ty: IrType::I32,
+            },
+        });
+    }
+}
+
+fn push_slot_body(
+    name: String,
+    slot_body: Vec<SsrInstr>,
+    default_slot: &mut Option<Vec<SsrInstr>>,
+    named_slots: &mut Vec<(String, Vec<SsrInstr>)>,
+) {
+    if name == "children" {
+        *default_slot = Some(slot_body);
+    } else {
+        named_slots.push((name, slot_body));
     }
 }
 
@@ -3139,6 +3662,7 @@ pub(super) struct PreparedEvent {
     pub(super) chunk_sym: String,
     pub(super) scope: ScopeSlotId,
     pub(super) uses_mount_scope: bool,
+    pub(super) modifiers: u8,
 }
 
 pub(super) enum PreparedAttr {
@@ -3155,6 +3679,7 @@ pub(super) enum PreparedAttr {
     ForwardedEvent {
         event: String,
         prop_name: String,
+        modifiers: u8,
     },
     DynamicMap(IrExpr),
 }
@@ -3198,29 +3723,12 @@ struct ChildPlan<'a> {
 
 fn has_non_empty_jsx_children(children: &[JSXChild<'_>]) -> bool {
     children.iter().any(|child| match child {
-        JSXChild::Text(t) => has_non_empty_jsx_text(t.value.as_str()),
+        JSXChild::Text(t) => !normalize_jsx_text(t.value.as_str()).is_empty(),
         JSXChild::ExpressionContainer(ec) => {
             !matches!(ec.expression, JSXExpression::EmptyExpression(_))
                 && ec.expression.as_expression().is_some()
         }
         JSXChild::Element(_) | JSXChild::Fragment(_) | JSXChild::Spread(_) => true,
-    })
-}
-
-fn has_non_empty_jsx_text(raw: &str) -> bool {
-    if !raw.contains('\n') && !raw.contains('\r') {
-        return !raw.is_empty();
-    }
-    let last_idx = raw.split('\n').count().saturating_sub(1);
-    raw.split('\n').enumerate().any(|(idx, line)| {
-        let mut trimmed = line.trim_end_matches('\r');
-        if idx > 0 {
-            trimmed = trimmed.trim_start_matches([' ', '\t']);
-        }
-        if idx < last_idx {
-            trimmed = trimmed.trim_end_matches([' ', '\t']);
-        }
-        !trimmed.is_empty()
     })
 }
 
@@ -3399,12 +3907,62 @@ pub(super) fn jsx_attr_name(name: &JSXAttributeName<'_>) -> String {
     }
 }
 
-pub(super) fn parse_event_attr_name(name: &str) -> Option<String> {
-    let rest = name.strip_prefix("on")?.strip_suffix('$')?;
-    if rest.is_empty() {
-        return None;
+#[derive(Clone, Copy)]
+enum FormResetMode {
+    Never,
+    Always,
+    Dynamic(Span),
+}
+
+fn is_form_special_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "action" | "resetOnSuccess" | "onSuccess$" | "onSuccess" | "onError$" | "onError"
+    )
+}
+
+fn is_form_submit_prop(name: &str) -> bool {
+    name.starts_with("onSubmit$")
+}
+
+pub(super) fn parse_event_attr_with_modifiers(name: &str) -> Result<Option<(String, u8)>, String> {
+    let Some(after_on) = name.strip_prefix("on") else {
+        return Ok(None);
+    };
+    if !after_on
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_uppercase)
+    {
+        return Ok(None);
     }
-    Some(rest.to_ascii_lowercase())
+    let Some((event_raw, suffix)) = after_on.split_once('$') else {
+        return Ok(None);
+    };
+    if event_raw.is_empty() {
+        return Ok(None);
+    }
+    let event = event_raw.to_ascii_lowercase();
+    if suffix.is_empty() {
+        return Ok(Some((event, 0)));
+    }
+    let mut mods = 0u8;
+    for part in suffix.split('$') {
+        match part {
+            "prevent" => mods |= 0x01,
+            "stop" => mods |= 0x02,
+            "self" => mods |= 0x04,
+            other => return Err(other.to_owned()),
+        }
+    }
+    Ok(Some((event, mods)))
+}
+
+pub(super) fn parse_event_attr_name(name: &str) -> Option<String> {
+    parse_event_attr_with_modifiers(name)
+        .ok()
+        .flatten()
+        .map(|(ev, _)| ev)
 }
 
 fn is_component_tag(tag: &str) -> bool {

@@ -162,6 +162,23 @@ impl RustViewEmitter<'_> {
             w.line_fmt(format_args!("// component: {}", comp.name));
         }
 
+        let emit_body = |w: &mut CodeWriter| {
+            let mut assigned = HashSet::new();
+            collect_ssr_assigned_locals(&comp.body, &mut assigned);
+            w.line("let _ = props;");
+            let mut local_types: HashMap<LocalId, IrType> = comp.locals.iter().copied().collect();
+            let mut borrowed_locals = HashSet::new();
+            self.emit_ssr_block(
+                w,
+                idx,
+                comp,
+                &comp.body,
+                &mut local_types,
+                &mut borrowed_locals,
+                &assigned,
+            );
+        };
+
         let has_extended = comp.has_slot
             || !comp.named_slots.is_empty()
             || !comp.prop_sig_fields.is_empty()
@@ -185,78 +202,49 @@ impl RustViewEmitter<'_> {
                 extra_params.push("__prop_sigs: &[(u16, u32)]".to_owned());
             }
             if !comp.handler_props.is_empty() {
-                extra_params.push("__handlers: &[(&str, &str, u32, Option<u32>)]".to_owned());
+                extra_params.push("__handlers: &[(&str, &str, u32, Option<u32>, u8)]".to_owned());
             }
             w.block(
                 &format!(
                     "fn render_{comp_snake}_slots(ctx: &mut kelva::ssr::SsrContext, props: &{props_ty}, {})",
                     extra_params.join(", ")
                 ),
-                |w| {
-                    let mut assigned = HashSet::new();
-                    collect_ssr_assigned_locals(&comp.body, &mut assigned);
-                    w.line("let _ = props;");
-                    let mut local_types: HashMap<LocalId, IrType> =
-                        comp.locals.iter().copied().collect();
-                    let mut borrowed_locals = HashSet::new();
-                    self.emit_ssr_block(
-                        w,
-                        idx,
-                        comp,
-                        &comp.body,
-                        &mut local_types,
-                        &mut borrowed_locals,
-                        &assigned,
-                    );
-                },
+                emit_body,
             );
             w.blank();
 
+            let mut call_args: Vec<&str> = Vec::new();
             if comp.has_slot {
-                w.block(
-                    &format!(
-                        "pub fn render_{comp_snake}<F: FnOnce(&mut kelva::ssr::SsrContext)>(ctx: &mut kelva::ssr::SsrContext, props: &{props_ty}, render_slot: F)"
-                    ),
-                    |w| {
-                        w.line("let mut __f = Some(render_slot);");
-                        w.line(
-                            "let mut __cb = |__c: &mut kelva::ssr::SsrContext| { if let Some(__fn) = __f.take() { __fn(__c); } };",
-                        );
-                        let mut call_args = vec!["Some(&mut __cb)"];
-                        call_args.extend(std::iter::repeat_n("None", comp.named_slots.len()));
-                        if !comp.prop_sig_fields.is_empty() {
-                            call_args.push("&[]");
-                        }
-                        if !comp.handler_props.is_empty() {
-                            call_args.push("&[]");
-                        }
-                        w.line_fmt(format_args!(
-                            "render_{comp_snake}_slots(ctx, props, {});",
-                            call_args.join(", ")
-                        ));
-                    },
-                );
-            } else {
-                w.block(
-                    &format!(
-                        "pub fn render_{comp_snake}(ctx: &mut kelva::ssr::SsrContext, props: &{props_ty})"
-                    ),
-                    |w| {
-                        let mut call_args: Vec<&str> =
-                            comp.named_slots.iter().map(|_| "None").collect();
-                        if !comp.prop_sig_fields.is_empty() {
-                            call_args.push("&[]");
-                        }
-                        if !comp.handler_props.is_empty() {
-                            call_args.push("&[]");
-                        }
-                        w.line_fmt(format_args!(
-                            "render_{comp_snake}_slots(ctx, props, {});",
-                            call_args.join(", ")
-                        ));
-                    },
-                );
+                call_args.push("Some(&mut __cb)");
             }
+            call_args.extend(std::iter::repeat_n("None", comp.named_slots.len()));
+            if !comp.prop_sig_fields.is_empty() {
+                call_args.push("&[]");
+            }
+            if !comp.handler_props.is_empty() {
+                call_args.push("&[]");
+            }
+            let header = if comp.has_slot {
+                format!(
+                    "pub fn render_{comp_snake}<F: FnOnce(&mut kelva::ssr::SsrContext)>(ctx: &mut kelva::ssr::SsrContext, props: &{props_ty}, render_slot: F)"
+                )
+            } else {
+                format!(
+                    "pub fn render_{comp_snake}(ctx: &mut kelva::ssr::SsrContext, props: &{props_ty})"
+                )
+            };
+            w.block(&header, |w| {
+                if comp.has_slot {
+                    w.line("let mut __f = Some(render_slot);");
+                    w.line(
+                        "let mut __cb = |__c: &mut kelva::ssr::SsrContext| { if let Some(__fn) = __f.take() { __fn(__c); } };",
+                    );
+                }
+                w.line_fmt(format_args!(
+                    "render_{comp_snake}_slots(ctx, props, {});",
+                    call_args.join(", ")
+                ));
+            });
             w.blank();
             return;
         }
@@ -265,23 +253,7 @@ impl RustViewEmitter<'_> {
             &format!(
                 "pub fn render_{comp_snake}(ctx: &mut kelva::ssr::SsrContext, props: &{props_ty})"
             ),
-            |w| {
-                let mut assigned = HashSet::new();
-                collect_ssr_assigned_locals(&comp.body, &mut assigned);
-                w.line("let _ = props;");
-                let mut local_types: HashMap<LocalId, IrType> =
-                    comp.locals.iter().copied().collect();
-                let mut borrowed_locals = HashSet::new();
-                self.emit_ssr_block(
-                    w,
-                    idx,
-                    comp,
-                    &comp.body,
-                    &mut local_types,
-                    &mut borrowed_locals,
-                    &assigned,
-                );
-            },
+            emit_body,
         );
         w.blank();
     }
@@ -507,6 +479,7 @@ impl RustViewEmitter<'_> {
                     chunk_sym,
                     scope,
                     mount_node,
+                    modifiers,
                 } => {
                     let mut prefix_bytes = Vec::with_capacity(event.len() + chunk_sym.len() + 14);
                     prefix_bytes.push(b' ');
@@ -518,13 +491,27 @@ impl RustViewEmitter<'_> {
                     let prefix = format_byte_literal(&prefix_bytes);
                     w.line_fmt(format_args!("ctx.write_raw({prefix});"));
                     w.line_fmt(format_args!("ctx.write_u32(scope{});", scope.0));
-                    if let Some(mn) = mount_node {
-                        w.line("ctx.write_raw(b\"|\");");
-                        w.line_fmt(format_args!("ctx.write_u32(n{});", mn.0));
+                    if *modifiers != 0 {
+                        if let Some(mn) = mount_node {
+                            w.line("ctx.write_raw(b\"|\");");
+                            w.line_fmt(format_args!("ctx.write_u32(n{});", mn.0));
+                            w.line_fmt(format_args!("ctx.write_raw(b\"|{modifiers}\\\"\");"));
+                        } else {
+                            w.line_fmt(format_args!("ctx.write_raw(b\"||{modifiers}\\\"\");"));
+                        }
+                    } else {
+                        if let Some(mn) = mount_node {
+                            w.line("ctx.write_raw(b\"|\");");
+                            w.line_fmt(format_args!("ctx.write_u32(n{});", mn.0));
+                        }
+                        w.line("ctx.write_raw(b\"\\\"\");");
                     }
-                    w.line("ctx.write_raw(b\"\\\"\");");
                 }
-                SsrInstr::WriteForwardedActionAttr { event, prop_name } => {
+                SsrInstr::WriteForwardedActionAttr {
+                    event,
+                    prop_name,
+                    modifiers,
+                } => {
                     if !comp.handler_props.is_empty() {
                         let mut ev_prefix = Vec::with_capacity(event.len() + 14);
                         ev_prefix.push(b' ');
@@ -534,16 +521,28 @@ impl RustViewEmitter<'_> {
                         let ev_lit = format_byte_literal(&ev_prefix);
                         w.block(
                             &format!(
-                                "if let Some(&(_, __hsym, __hscope, __hmn)) = __handlers.iter().find(|&&(__k, _, _, _)| __k == {prop_name:?})"
+                                "if let Some(&(_, __hsym, __hscope, __hmn, __hmods)) = __handlers.iter().find(|&&(__k, _, _, _, _)| __k == {prop_name:?})"
                             ),
                             |w| {
                                 w.line_fmt(format_args!("ctx.write_raw({ev_lit});"));
                                 w.line("ctx.write_escaped(__hsym);");
                                 w.line("ctx.write_raw(b\"|\");");
                                 w.line("ctx.write_u32(__hscope);");
-                                w.line(
-                                    "if let Some(__mn) = __hmn { ctx.write_raw(b\"|\"); ctx.write_u32(__mn); }",
-                                );
+                                w.line_fmt(format_args!(
+                                    "let __mods = __hmods | {modifiers}u8;"
+                                ));
+                                w.block("if __mods != 0", |w| {
+                                    w.line("ctx.write_raw(b\"|\");");
+                                    w.line(
+                                        "if let Some(__mn) = __hmn { ctx.write_u32(__mn); }",
+                                    );
+                                    w.line("ctx.write_raw(b\"|\");");
+                                    w.line("ctx.write_u32(u32::from(__mods));");
+                                });
+                                w.block("else if let Some(__mn) = __hmn", |w| {
+                                    w.line("ctx.write_raw(b\"|\");");
+                                    w.line("ctx.write_u32(__mn);");
+                                });
                                 w.line("ctx.write_raw(b\"\\\"\");");
                             },
                         );
@@ -745,8 +744,8 @@ impl RustViewEmitter<'_> {
                                             |n| format!("Some(n{})", n.0),
                                         );
                                         format!(
-                                            "({:?}, {:?}, scope{}, {mn})",
-                                            h.prop_name, h.chunk_sym, h.scope.0
+                                            "({:?}, {:?}, scope{}, {mn}, {}u8)",
+                                            h.prop_name, h.chunk_sym, h.scope.0, h.modifiers
                                         )
                                     })
                                     .collect();
@@ -816,10 +815,43 @@ impl RustViewEmitter<'_> {
                     slot_id,
                     fallback_body,
                     task_id,
+                    input_args,
                 } => {
                     let open =
                         format_byte_literal(format!("<div {ATTR_SLOT}=\"{slot_id}\">").as_bytes());
                     w.line_fmt(format_args!("// async boundary task {task_id}"));
+                    if let Some(task) = self.ir.async_tasks.iter().find(|t| t.task_id == *task_id)
+                        && let Some(IrType::Struct(args_sid)) = task.input_props_type
+                        && let Some(args_schema) = self.structs_by_id.get(&args_sid)
+                        && let Some(args_name) = self.names.struct_names.get(&args_sid)
+                        && let Some(fnames) = self.names.struct_fields.get(&args_sid)
+                    {
+                        let mut field_inits = Vec::with_capacity(args_schema.fields.len());
+                        for (f_idx, field) in args_schema.fields.iter().enumerate() {
+                            let fname = &fnames[f_idx];
+                            let fexpr = input_args
+                                .iter()
+                                .find(|(k, _)| k == &field.name)
+                                .map_or(&IrExpr::ConstNull, |(_, e)| e);
+                            let boxed = self.cyclic_struct_set.contains(&(args_sid, f_idx));
+                            let val_raw = self.emit_expr_owned(fexpr, Some(field.ty), &ectx);
+                            let val_clean = strip_outer_parens(&val_raw);
+                            let val_code = if boxed {
+                                if matches!(field.ty, IrType::Option(_)) {
+                                    format!("({val_clean}).map(Box::new)")
+                                } else {
+                                    format!("Box::new({val_clean})")
+                                }
+                            } else {
+                                val_clean.to_owned()
+                            };
+                            field_inits.push(format!("{fname}: {val_code}"));
+                        }
+                        w.line_fmt(format_args!(
+                            "__push_async_args_{task_id}(props::{args_name} {{ {} }});",
+                            field_inits.join(", ")
+                        ));
+                    }
                     w.line_fmt(format_args!("ctx.write_raw({open});"));
                     let mut fb_locals = local_types.clone();
                     let mut fb_borrowed = borrowed_locals.clone();
@@ -962,17 +994,15 @@ impl RustViewEmitter<'_> {
         };
 
         let counted_expr = match inferred {
-            Some(IrType::I32) => {
-                let v = self.emit_expr_owned(expr, Some(IrType::I32), ctx);
-                format!("i32::from(ctx.write_i32_counted({v}))")
-            }
-            Some(IrType::I64 | IrType::Timestamp) => {
-                let v = self.emit_expr_owned(expr, Some(IrType::I64), ctx);
-                format!("i32::from(ctx.write_i64_counted({v}))")
-            }
-            Some(IrType::F64) => {
-                let v = self.emit_expr_owned(expr, Some(IrType::F64), ctx);
-                format!("i32::from(ctx.write_f64_counted({v}))")
+            Some(ty @ (IrType::I32 | IrType::I64 | IrType::Timestamp | IrType::F64)) => {
+                let (method, expected) = match ty {
+                    IrType::I32 => ("write_i32_counted", IrType::I32),
+                    IrType::I64 | IrType::Timestamp => ("write_i64_counted", IrType::I64),
+                    IrType::F64 => ("write_f64_counted", IrType::F64),
+                    _ => unreachable!(),
+                };
+                let v = self.emit_expr_owned(expr, Some(expected), ctx);
+                format!("i32::from(ctx.{method}({v}))")
             }
             Some(IrType::Bool) => {
                 let v = self.emit_expr_owned(expr, Some(IrType::Bool), ctx);

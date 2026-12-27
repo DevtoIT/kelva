@@ -269,9 +269,12 @@ fn classify_kbp_type_needs_inner(
     visited_unions: &mut HashSet<u16>,
 ) -> (bool, bool) {
     match ty {
-        IrType::Bool | IrType::I32 | IrType::F64 | IrType::Utf8Str | IrType::TrustedHtml => {
-            (false, false)
-        }
+        IrType::Unit
+        | IrType::Bool
+        | IrType::I32
+        | IrType::F64
+        | IrType::Utf8Str
+        | IrType::TrustedHtml => (false, false),
         IrType::Option(inner_id) => schemas
             .resolve_type_id(inner_id)
             .map_or((false, false), |inner| {
@@ -355,4 +358,39 @@ fn classify_kbp_type_needs_inner(
             (true, false)
         }
     }
+}
+
+pub(crate) fn compute_signals_kbp_needs(
+    captured_signals: &[u16],
+    signal_types: &HashMap<u16, IrType>,
+    computed_deps: &HashMap<u16, Vec<u16>>,
+    schemas: &SchemaRegistry<'_>,
+) -> (bool, bool) {
+    let mut complex = false;
+    let mut needs_schemas = false;
+    let mut visited: HashSet<u16> = HashSet::with_capacity(captured_signals.len());
+    let mut queue: VecDeque<u16> = VecDeque::with_capacity(captured_signals.len());
+
+    for &sig_idx in captured_signals {
+        if visited.insert(sig_idx) {
+            queue.push_back(sig_idx);
+        }
+    }
+
+    while let Some(sig_idx) = queue.pop_front() {
+        if let Some(&ty) = signal_types.get(&sig_idx) {
+            let (c, s) = classify_kbp_type_needs(ty, schemas);
+            complex |= c;
+            needs_schemas |= s;
+        }
+        if let Some(deps) = computed_deps.get(&sig_idx) {
+            for &dep in deps {
+                if visited.insert(dep) {
+                    queue.push_back(dep);
+                }
+            }
+        }
+    }
+
+    (complex, needs_schemas)
 }

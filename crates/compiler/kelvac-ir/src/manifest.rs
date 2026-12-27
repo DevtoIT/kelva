@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::ir::{IrEnumSchema, IrStructSchema, IrType};
 
 pub const MANIFEST_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_ENUM_VARIANTS: usize = (u8::MAX as usize) + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientSplitManifest {
@@ -50,7 +51,8 @@ impl ManifestFieldType {
                 Some(&IrType::Struct(schema_id)) => Self::StructRef { schema_id },
                 _ => Self::Slot,
             },
-            IrType::Utf8Str
+            IrType::Unit
+            | IrType::Utf8Str
             | IrType::TrustedHtml
             | IrType::Bytes
             | IrType::List(_)
@@ -122,6 +124,17 @@ pub struct ManifestEnumSchema {
 }
 
 impl ManifestEnumSchema {
+    pub fn try_from_ir(schema: &IrEnumSchema, type_pool: &[IrType]) -> Result<Self, String> {
+        if schema.variants.len() > MAX_ENUM_VARIANTS {
+            return Err(format!(
+                "enum `{}` has {} variants, exceeding the maximum of {MAX_ENUM_VARIANTS} variants",
+                schema.name,
+                schema.variants.len()
+            ));
+        }
+        Ok(Self::from_ir(schema, type_pool))
+    }
+
     pub fn from_ir(schema: &IrEnumSchema, type_pool: &[IrType]) -> Self {
         Self {
             schema_id: schema.schema_id,
@@ -130,9 +143,10 @@ impl ManifestEnumSchema {
             variants: schema
                 .variants
                 .iter()
+                .take(MAX_ENUM_VARIANTS)
                 .enumerate()
                 .map(|(idx, v)| ManifestEnumVariant {
-                    tag: u8::try_from(idx).expect("enum variant count exceeds u8::MAX (256)"),
+                    tag: idx as u8,
                     name: v.name.clone(),
                     tag_value: v.tag_value.clone(),
                     byte_size: v.byte_size,

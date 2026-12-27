@@ -6,8 +6,9 @@ use kelvac_ir::{
     validate_output_path, wire,
 };
 use kelvac_rs_common::{
-    ActionSourceMeta, CodeWriter, RustNameTable, RustViewAbi, detect_cyclic_fields,
-    format_rust_type, validate_known_options,
+    ActionSourceMeta, CodeWriter, RustNameTable, RustTypeOverrides, RustViewAbi, claim_unique,
+    collect_referenced_schemas, detect_cyclic_fields, format_rust_field_type_with_overrides,
+    format_rust_type_with_overrides, validate_known_options,
 };
 
 use crate::ALLOWED_TRANSPORT_OPTIONS;
@@ -19,7 +20,6 @@ pub(crate) fn emit_hyper_transport(
     let mut diagnostics =
         validate_known_options("transport", &ctx.options, ALLOWED_TRANSPORT_OPTIONS);
     validate_transport_option_types(&ctx.options, &mut diagnostics);
-    validate_rpc_param_handles(&ctx.ir, &mut diagnostics);
     if diagnostics
         .iter()
         .any(|d| d.level == DiagnosticLevel::Error)
@@ -155,6 +155,9 @@ pub(crate) struct HyperTransportEmitter<'a> {
     pub(crate) cyclic_enum_fields: HashSet<(u16, usize, usize)>,
     pub(crate) cyclic_union_variants: HashSet<(u16, usize)>,
     pub(crate) rpc_actions: BTreeMap<u32, ActionSourceMeta>,
+    pub(crate) rpc_in_struct_names: BTreeMap<u16, String>,
+    pub(crate) rpc_in_enum_names: BTreeMap<u16, String>,
+    pub(crate) rpc_in_union_names: BTreeMap<u16, String>,
 }
 
 impl<'a> HyperTransportEmitter<'a> {
@@ -199,6 +202,8 @@ impl<'a> HyperTransportEmitter<'a> {
         let cyclic_struct_fields = cyclic.struct_field_set();
         let cyclic_enum_fields = cyclic.enum_field_set();
         let cyclic_union_variants = cyclic.union_variant_set();
+        let (rpc_in_struct_names, rpc_in_enum_names, rpc_in_union_names) =
+            compute_rpc_in_schema_names(ir, &structs_by_id, &enums_by_id, &names);
 
         Self {
             ir,
@@ -217,6 +222,9 @@ impl<'a> HyperTransportEmitter<'a> {
             cyclic_enum_fields,
             cyclic_union_variants,
             rpc_actions,
+            rpc_in_struct_names,
+            rpc_in_enum_names,
+            rpc_in_union_names,
         }
     }
 
@@ -255,6 +263,9 @@ impl<'a> HyperTransportEmitter<'a> {
         let plans = self.build_plans();
 
         Self::emit_route_param_structs(&mut w, &plans);
+        if !plans.rpc_plans.is_empty() {
+            self.emit_rpc_input_schema_defs(&mut w);
+        }
         self.emit_handlers_trait(&mut w, &plans);
         self.emit_actions_trait(&mut w, &plans);
         self.emit_router_dispatch(&mut w, &plans);
@@ -270,32 +281,71 @@ impl<'a> HyperTransportEmitter<'a> {
     }
 
     pub(crate) fn views_type(&self, ty: IrType) -> String {
-        format_rust_type(
-            self.ir,
-            &self.names,
-            ty,
-            Some(&self.props_module),
-            "kelva::SealedHandle",
-        )
+        self.format_ty(ty, Some(&self.props_module), None, "kelva::SealedHandle")
     }
 
     pub(crate) fn rpc_type(&self, ty: IrType) -> String {
-        format_rust_type(
-            self.ir,
-            &self.names,
+        self.format_ty(
             ty,
             Some(&self.props_module),
+            None,
             "kelva::kbp::ServerHandle<()>",
         )
     }
 
-    pub(crate) fn bind_app_rpc_type(&self, ty: IrType) -> String {
-        format_rust_type(
+    pub(crate) fn rpc_input_type(&self, ty: IrType) -> String {
+        self.format_ty(
+            ty,
+            Some(&self.props_module),
+            Some(""),
+            "kelva::kbp::ServerHandle<()>",
+        )
+    }
+
+    pub(crate) fn bind_app_rpc_input_type(&self, ty: IrType) -> String {
+        self.format_ty(
+            ty,
+            Some("transport::__props"),
+            Some("transport"),
+            "::kelva::kbp::ServerHandle<()>",
+        )
+    }
+
+    pub(crate) fn rpc_input_field_type(&self, ty: IrType, boxed: bool) -> String {
+        format_rust_field_type_with_overrides(
             self.ir,
             &self.names,
             ty,
-            Some("transport::__props"),
-            "::kelva::kbp::ServerHandle<()>",
+            boxed,
+            Some(&self.props_module),
+            Some(self.rpc_in_overrides("")),
+            "kelva::kbp::ServerHandle<()>",
+        )
+    }
+
+    fn rpc_in_overrides<'b>(&'b self, prefix: &'b str) -> RustTypeOverrides<'b> {
+        RustTypeOverrides {
+            structs: &self.rpc_in_struct_names,
+            enums: &self.rpc_in_enum_names,
+            unions: &self.rpc_in_union_names,
+            prefix,
+        }
+    }
+
+    fn format_ty(
+        &self,
+        ty: IrType,
+        props_prefix: Option<&str>,
+        rpc_in_prefix: Option<&str>,
+        handle_ty: &str,
+    ) -> String {
+        format_rust_type_with_overrides(
+            self.ir,
+            &self.names,
+            ty,
+            props_prefix,
+            rpc_in_prefix.map(|p| self.rpc_in_overrides(p)),
+            handle_ty,
         )
     }
 }
@@ -308,169 +358,166 @@ fn validate_transport_option_types(
     options: &PluginOptions,
     diagnostics: &mut Vec<PluginDiagnostic>,
 ) {
-    for key in [
-        "file_name",
-        "views_module",
-        "asset_base",
-        "chunk_base",
-        "loader_src",
-        "prefetch_src",
-    ] {
-        if let Some(val) = options.get(key)
-            && !val.is_string()
-        {
-            diagnostics.push(PluginDiagnostic {
-                level: DiagnosticLevel::Error,
-                message: format!("[transport] plugin option `{key}` must be a string"),
-                source_file: None,
-                span_start: None,
-                span_end: None,
-            });
-        }
-    }
-    for key in ["prefetch", "secure_cookie"] {
-        if let Some(val) = options.get(key)
-            && !val.is_boolean()
-        {
-            diagnostics.push(PluginDiagnostic {
-                level: DiagnosticLevel::Error,
-                message: format!("[transport] plugin option `{key}` must be a boolean"),
-                source_file: None,
-                span_start: None,
-                span_end: None,
-            });
-        }
-    }
-    for key in ["stylesheet_href", "nav_src"] {
-        if let Some(val) = options.get(key)
-            && !val.is_string()
-            && !val.is_boolean()
-        {
-            diagnostics.push(PluginDiagnostic {
-                level: DiagnosticLevel::Error,
-                message: format!("[transport] plugin option `{key}` must be a string or boolean"),
-                source_file: None,
-                span_start: None,
-                span_end: None,
-            });
-        }
-    }
-}
-
-fn validate_rpc_param_handles(ir: &SsrIrModule, diagnostics: &mut Vec<PluginDiagnostic>) {
-    let structs_by_id: HashMap<u16, &IrStructSchema> =
-        ir.structs.iter().map(|s| (s.schema_id, s)).collect();
-    let enums_by_id: HashMap<u16, &IrEnumSchema> =
-        ir.enums.iter().map(|e| (e.schema_id, e)).collect();
-
-    for rpc in &ir.rpcs {
-        for (pname, pty) in &rpc.params {
-            if param_has_handle_in_aggregate(
-                ir,
-                &structs_by_id,
-                &enums_by_id,
-                *pty,
-                false,
-                &mut HashSet::new(),
-            ) {
+    let mut check = |keys: &[&str], ok: fn(&serde_json::Value) -> bool, kind: &str| {
+        for &key in keys {
+            if let Some(val) = options.get(key)
+                && !ok(val)
+            {
                 diagnostics.push(PluginDiagnostic {
                     level: DiagnosticLevel::Error,
-                    message: format!(
-                        "RPC `{}` parameter `{pname}` contains a `ServerHandle` inside a struct, enum, or union; pass `ServerHandle` directly as a parameter instead",
-                        rpc.name
-                    ),
-                    source_file: (!rpc.source_file.is_empty()).then(|| rpc.source_file.clone()),
+                    message: format!("[transport] plugin option `{key}` must be a {kind}"),
+                    source_file: None,
                     span_start: None,
                     span_end: None,
                 });
             }
         }
-    }
+    };
+    check(
+        &[
+            "file_name",
+            "views_module",
+            "asset_base",
+            "chunk_base",
+            "loader_src",
+            "prefetch_src",
+        ],
+        serde_json::Value::is_string,
+        "string",
+    );
+    check(
+        &["prefetch", "secure_cookie"],
+        serde_json::Value::is_boolean,
+        "boolean",
+    );
+    check(
+        &["stylesheet_href", "nav_src"],
+        |v| v.is_string() || v.is_boolean(),
+        "string or boolean",
+    );
 }
 
-fn param_has_handle_in_aggregate(
+fn compute_rpc_in_schema_names(
+    ir: &SsrIrModule,
+    structs_by_id: &HashMap<u16, &IrStructSchema>,
+    enums_by_id: &HashMap<u16, &IrEnumSchema>,
+    names: &RustNameTable,
+) -> (
+    BTreeMap<u16, String>,
+    BTreeMap<u16, String>,
+    BTreeMap<u16, String>,
+) {
+    let (mut reachable_structs, mut reachable_enums, mut reachable_unions) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    for rpc in &ir.rpcs {
+        for (_, pty) in &rpc.params {
+            collect_referenced_schemas(
+                ir,
+                structs_by_id,
+                enums_by_id,
+                *pty,
+                &mut reachable_structs,
+                &mut reachable_enums,
+                &mut reachable_unions,
+            );
+        }
+    }
+
+    let mut used_names = HashSet::new();
+    let mut claim_in = |ids: Vec<u16>,
+                        reachable: &HashSet<u16>,
+                        mk_ty: fn(u16) -> IrType,
+                        name_map: &BTreeMap<u16, String>| {
+        let mut out = BTreeMap::new();
+        for id in ids {
+            if reachable.contains(&id)
+                && schema_contains_handle(
+                    ir,
+                    structs_by_id,
+                    enums_by_id,
+                    mk_ty(id),
+                    &mut HashSet::new(),
+                )
+                && let Some(base) = name_map.get(&id)
+            {
+                out.insert(
+                    id,
+                    claim_unique(&mut used_names, format!("{base}RpcIn"), id),
+                );
+            }
+        }
+        out
+    };
+
+    let struct_in = claim_in(
+        ir.structs.iter().map(|s| s.schema_id).collect(),
+        &reachable_structs,
+        IrType::Struct,
+        &names.struct_names,
+    );
+    let enum_in = claim_in(
+        ir.enums.iter().map(|e| e.schema_id).collect(),
+        &reachable_enums,
+        IrType::TaggedEnum,
+        &names.enum_names,
+    );
+    let union_in = claim_in(
+        ir.unions.iter().map(|u| u.schema_id).collect(),
+        &reachable_unions,
+        IrType::Union,
+        &names.union_names,
+    );
+    (struct_in, enum_in, union_in)
+}
+
+fn schema_contains_handle(
     ir: &SsrIrModule,
     structs_by_id: &HashMap<u16, &IrStructSchema>,
     enums_by_id: &HashMap<u16, &IrEnumSchema>,
     ty: IrType,
-    in_aggregate: bool,
-    visited: &mut HashSet<(IrType, bool)>,
+    visited: &mut HashSet<IrType>,
 ) -> bool {
-    if !visited.insert((ty, in_aggregate)) {
+    if !visited.insert(ty) {
         return false;
     }
     match ty {
-        IrType::ServerHandle { .. } => in_aggregate,
+        IrType::ServerHandle { .. } => true,
         IrType::Option(id) | IrType::List(id) | IrType::Set(id) => {
             ir.resolve_type(id).is_some_and(|inner| {
-                param_has_handle_in_aggregate(
-                    ir,
-                    structs_by_id,
-                    enums_by_id,
-                    inner,
-                    in_aggregate,
-                    visited,
-                )
+                schema_contains_handle(ir, structs_by_id, enums_by_id, inner, visited)
             })
         }
         IrType::Map(k, v) => {
             ir.resolve_type(k).is_some_and(|kt| {
-                param_has_handle_in_aggregate(
-                    ir,
-                    structs_by_id,
-                    enums_by_id,
-                    kt,
-                    in_aggregate,
-                    visited,
-                )
+                schema_contains_handle(ir, structs_by_id, enums_by_id, kt, visited)
             }) || ir.resolve_type(v).is_some_and(|vt| {
-                param_has_handle_in_aggregate(
-                    ir,
-                    structs_by_id,
-                    enums_by_id,
-                    vt,
-                    in_aggregate,
-                    visited,
-                )
+                schema_contains_handle(ir, structs_by_id, enums_by_id, vt, visited)
             })
         }
         IrType::Tuple(sid) => ir.resolve_tuple(sid).is_some_and(|schema| {
             schema.elements.iter().any(|&tid| {
                 ir.resolve_type(tid).is_some_and(|et| {
-                    param_has_handle_in_aggregate(
-                        ir,
-                        structs_by_id,
-                        enums_by_id,
-                        et,
-                        in_aggregate,
-                        visited,
-                    )
+                    schema_contains_handle(ir, structs_by_id, enums_by_id, et, visited)
                 })
             })
         }),
         IrType::Struct(sid) => structs_by_id.get(&sid).is_some_and(|schema| {
-            schema.fields.iter().any(|f| {
-                param_has_handle_in_aggregate(ir, structs_by_id, enums_by_id, f.ty, true, visited)
-            })
+            schema
+                .fields
+                .iter()
+                .any(|f| schema_contains_handle(ir, structs_by_id, enums_by_id, f.ty, visited))
         }),
         IrType::TaggedEnum(sid) => enums_by_id.get(&sid).is_some_and(|schema| {
             schema.variants.iter().any(|v| {
-                v.fields.iter().any(|f| {
-                    param_has_handle_in_aggregate(
-                        ir,
-                        structs_by_id,
-                        enums_by_id,
-                        f.ty,
-                        true,
-                        visited,
-                    )
-                })
+                v.fields
+                    .iter()
+                    .any(|f| schema_contains_handle(ir, structs_by_id, enums_by_id, f.ty, visited))
             })
         }),
         IrType::Union(sid) => ir.resolve_union(sid).is_some_and(|schema| {
             schema.variants.iter().any(|&tid| {
                 ir.resolve_type(tid).is_some_and(|vt| {
-                    param_has_handle_in_aggregate(ir, structs_by_id, enums_by_id, vt, true, visited)
+                    schema_contains_handle(ir, structs_by_id, enums_by_id, vt, visited)
                 })
             })
         }),

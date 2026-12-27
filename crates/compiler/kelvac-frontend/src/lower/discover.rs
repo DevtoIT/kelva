@@ -187,7 +187,10 @@ impl<'a> LowerGraphCtx<'a> {
                     continue;
                 }
                 let name = id.name.as_str();
-                if matches!(name, "head" | "flushPolicy" | "dynamicHead" | "meta") {
+                if matches!(
+                    name,
+                    "head" | "flushPolicy" | "dynamicHead" | "meta" | "cache" | "staleTime"
+                ) {
                     continue;
                 }
                 let explicit_ty = d.type_annotation.as_deref().and_then(|ann| {
@@ -514,24 +517,72 @@ impl<'a> LowerGraphCtx<'a> {
             _ => return,
         };
 
-        let component_annotation_props = d
+        let annotation = d
             .type_annotation
             .as_deref()
-            .and_then(|ann| extract_component_props_type(module, &ann.type_annotation));
+            .and_then(|ann| extract_component_annotation(module, &ann.type_annotation));
 
-        let is_annotated_component = d
-            .type_annotation
-            .as_deref()
-            .is_some_and(|ann| is_component_type_annotation(module, &ann.type_annotation));
-
-        if !is_annotated_component && !is_component_function(fn_ast) {
-            return;
-        }
-
-        let props_ts = component_annotation_props.or_else(|| first_param_ts_type(fn_ast.params()));
         let name = id.name.as_str();
         let is_def = default_ident_name == Some(name);
-        self.register_component(module.id, name, is_def, props_ts, fn_ast, diagnostics);
+
+        match annotation {
+            Some(ComponentTypeAnn::Async { loaded, input }) => {
+                self.register_async_component(
+                    module.id,
+                    name,
+                    is_def,
+                    loaded,
+                    input,
+                    fn_ast,
+                    diagnostics,
+                );
+            }
+            Some(ComponentTypeAnn::Sync(ann_props)) => {
+                let props_ts = ann_props.or_else(|| first_param_ts_type(fn_ast.params()));
+                self.register_component(module.id, name, is_def, props_ts, fn_ast, diagnostics);
+            }
+            None => {
+                if !is_component_function(fn_ast) {
+                    return;
+                }
+                let props_ts = first_param_ts_type(fn_ast.params());
+                self.register_component(module.id, name, is_def, props_ts, fn_ast, diagnostics);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_async_component(
+        &mut self,
+        module_id: ModuleId,
+        name: &str,
+        is_default_export: bool,
+        loaded_ts: Option<&'a TSType<'a>>,
+        input_ts: Option<&'a TSType<'a>>,
+        fn_ast: CompFnAst<'a>,
+        diagnostics: &mut Vec<FrontendDiagnostic>,
+    ) {
+        let (schema_id, props_type, input_names) = self.schemas.merge_async_component_props(
+            module_id,
+            name,
+            loaded_ts,
+            input_ts,
+            diagnostics,
+        );
+        let idx = self.components.len() as u32;
+        self.comp_index.insert((module_id, name.to_owned()), idx);
+        if is_default_export {
+            self.default_comp_index.insert(module_id, idx);
+        }
+        self.components.push(DiscoveredComponent {
+            module_id,
+            name: name.to_owned(),
+            fn_ast,
+            component_idx: idx,
+            schema_id,
+            props_type,
+            async_input_fields: Some(input_names),
+        });
     }
 
     fn register_component(
@@ -586,6 +637,7 @@ impl<'a> LowerGraphCtx<'a> {
             component_idx: idx,
             schema_id,
             props_type,
+            async_input_fields: None,
         });
     }
 }
@@ -598,31 +650,38 @@ fn first_param_ts_type<'a>(params: &'a FormalParameters<'a>) -> Option<&'a TSTyp
         .map(|a| &a.type_annotation)
 }
 
-fn is_component_type_annotation(module: &ParsedModule<'_>, ts_ty: &TSType<'_>) -> bool {
-    match ts_ty {
-        TSType::TSTypeReference(tr) => type_name_ident(&tr.type_name)
-            .is_some_and(|n| module.kelva_symbol(n) == Some("Component")),
-        TSType::TSParenthesizedType(p) => is_component_type_annotation(module, &p.type_annotation),
-        _ => false,
-    }
+enum ComponentTypeAnn<'a> {
+    Sync(Option<&'a TSType<'a>>),
+    Async {
+        loaded: Option<&'a TSType<'a>>,
+        input: Option<&'a TSType<'a>>,
+    },
 }
 
-fn extract_component_props_type<'a>(
+fn extract_component_annotation<'a>(
     module: &ParsedModule<'a>,
     ts_ty: &'a TSType<'a>,
-) -> Option<&'a TSType<'a>> {
+) -> Option<ComponentTypeAnn<'a>> {
     match ts_ty {
         TSType::TSTypeReference(tr) => {
             let name = type_name_ident(&tr.type_name)?;
-            if module.kelva_symbol(name) == Some("Component") {
-                tr.type_arguments
-                    .as_ref()
-                    .and_then(|args| args.params.first())
-            } else {
-                None
+            match module.kelva_symbol(name) {
+                Some("Component") => Some(ComponentTypeAnn::Sync(
+                    tr.type_arguments
+                        .as_ref()
+                        .and_then(|args| args.params.first()),
+                )),
+                Some("AsyncComponent") => {
+                    let args = tr.type_arguments.as_ref();
+                    Some(ComponentTypeAnn::Async {
+                        loaded: args.and_then(|a| a.params.first()),
+                        input: args.and_then(|a| a.params.get(1)),
+                    })
+                }
+                _ => None,
             }
         }
-        TSType::TSParenthesizedType(p) => extract_component_props_type(module, &p.type_annotation),
+        TSType::TSParenthesizedType(p) => extract_component_annotation(module, &p.type_annotation),
         _ => None,
     }
 }
