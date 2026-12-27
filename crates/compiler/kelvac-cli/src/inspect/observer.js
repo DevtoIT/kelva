@@ -7,6 +7,7 @@
 		lcpCandidates: [],
 		layoutShifts: [],
 		longTasks: [],
+		loafEntries: [],
 		eventTimings: [],
 		slotSwaps: [],
 		mountAttrs: [],
@@ -85,7 +86,34 @@
 	observeType('longtask', (entry) => {
 		const attr = Array.isArray(entry.attribution) ? entry.attribution[0] : null;
 		const scriptUrl = attr?.containerSrc || null;
-		state.longTasks.push({ ts_ms: entry.startTime, duration_ms: entry.duration, blocking_ms: Math.max(0, entry.duration - 50), script_url: scriptUrl });
+		state.longTasks.push({
+			ts_ms: entry.startTime,
+			end_ms: entry.startTime + entry.duration,
+			duration_ms: entry.duration,
+			blocking_ms: Math.max(0, entry.duration - 50),
+			script_url: scriptUrl,
+		});
+	});
+
+	observeType('long-animation-frame', (entry) => {
+		const scripts = Array.isArray(entry.scripts)
+			? entry.scripts.map((s) => ({
+					start_ms: s.startTime || 0,
+					end_ms: (s.startTime || 0) + (s.duration || 0),
+					duration_ms: s.duration || 0,
+					invoker: s.invoker || null,
+					source_url: s.sourceURL || null,
+					function_name: s.sourceFunctionName || null,
+					char_pos: typeof s.sourceCharPosition === 'number' && s.sourceCharPosition >= 0 ? s.sourceCharPosition : null,
+				}))
+			: [];
+		state.loafEntries.push({
+			ts_ms: entry.startTime,
+			end_ms: entry.startTime + entry.duration,
+			duration_ms: entry.duration,
+			blocking_ms: typeof entry.blockingDuration === 'number' ? Math.max(0, entry.blockingDuration) : Math.max(0, entry.duration - 50),
+			scripts,
+		});
 	});
 
 	observeType(
@@ -169,6 +197,70 @@
 		document.addEventListener('DOMContentLoaded', startObserving, { once: true });
 	}
 
+	function pickBestLoafScript(scripts, startMs, endMs) {
+		let best = null;
+		for (const s of scripts) {
+			if (s.start_ms <= endMs + 5 && s.end_ms >= startMs - 5) {
+				if (!best || s.duration_ms > best.duration_ms) {
+					best = s;
+				}
+			}
+		}
+		if (!best) {
+			for (const s of scripts) {
+				if (!best || s.duration_ms > best.duration_ms) {
+					best = s;
+				}
+			}
+		}
+		return best;
+	}
+
+	function buildAttributedLongTasks() {
+		const merged = [];
+		const matchedLoafs = new Set();
+
+		for (const lt of state.longTasks) {
+			let bestScript = null;
+			for (const loaf of state.loafEntries) {
+				if (loaf.ts_ms <= lt.end_ms + 5 && loaf.end_ms >= lt.ts_ms - 5) {
+					matchedLoafs.add(loaf);
+					const cand = pickBestLoafScript(loaf.scripts, lt.ts_ms, lt.end_ms);
+					if (cand && (!bestScript || cand.duration_ms > bestScript.duration_ms)) {
+						bestScript = cand;
+					}
+				}
+			}
+			merged.push({
+				ts_ms: lt.ts_ms,
+				duration_ms: lt.duration_ms,
+				blocking_ms: lt.blocking_ms,
+				script_url: bestScript?.source_url || lt.script_url || null,
+				function_name: bestScript?.function_name || bestScript?.invoker || null,
+				invoker: bestScript?.invoker || null,
+				char_pos: bestScript?.source_url ? (bestScript.char_pos ?? null) : null,
+			});
+		}
+
+		for (const loaf of state.loafEntries) {
+			if (matchedLoafs.has(loaf)) continue;
+			if (loaf.duration_ms <= 50 || !(loaf.blocking_ms > 0) || loaf.scripts.length === 0) continue;
+			const bestScript = pickBestLoafScript(loaf.scripts, loaf.ts_ms, loaf.end_ms);
+			merged.push({
+				ts_ms: loaf.ts_ms,
+				duration_ms: loaf.duration_ms,
+				blocking_ms: loaf.blocking_ms,
+				script_url: bestScript?.source_url || null,
+				function_name: bestScript?.function_name || bestScript?.invoker || null,
+				invoker: bestScript?.invoker || null,
+				char_pos: bestScript?.source_url ? (bestScript.char_pos ?? null) : null,
+			});
+		}
+
+		merged.sort((a, b) => a.ts_ms - b.ts_ms);
+		return merged;
+	}
+
 	window.__kelvacInspect = {
 		collect() {
 			checkUrlChange();
@@ -180,7 +272,7 @@
 				fcp_ms: state.fcpMs,
 				lcp_candidates: state.lcpCandidates,
 				layout_shifts: state.layoutShifts,
-				long_tasks: state.longTasks,
+				long_tasks: buildAttributedLongTasks(),
 				event_timings: state.eventTimings,
 				slot_swaps: state.slotSwaps,
 				mount_attrs: state.mountAttrs,

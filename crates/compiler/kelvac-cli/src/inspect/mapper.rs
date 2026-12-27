@@ -276,23 +276,63 @@ impl ProjectMapper {
     }
 
     fn match_route(&self, path: &str) -> Option<&ClientRouteEntry> {
-        let clean = path.split('?').next().unwrap_or(path);
-        if let Some(exact) = self.routes.iter().find(|r| r.path == clean) {
-            return Some(exact);
-        }
+        let clean = path.split(['?', '#']).next().unwrap_or(path);
         let segs: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
-        self.routes.iter().find(|r| {
-            let r_segs: Vec<&str> = r.path.split('/').filter(|s| !s.is_empty()).collect();
-            if r_segs.len() != segs.len() {
-                return false;
-            }
-            r_segs.iter().zip(&segs).all(|(pat, actual)| {
-                pat.starts_with(':')
-                    || (pat.starts_with('[') && pat.ends_with(']'))
-                    || pat == actual
+
+        self.routes
+            .iter()
+            .filter_map(|route| {
+                route_match_score(&route.path, route.not_found, clean, &segs)
+                    .map(|score| (score, route))
             })
-        })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, route)| route)
     }
+}
+
+fn is_catch_all_segment(pat: &str) -> bool {
+    pat.starts_with('*') || (pat.starts_with("[...") && pat.ends_with(']'))
+}
+
+fn is_dynamic_segment(pat: &str) -> bool {
+    !is_catch_all_segment(pat)
+        && (pat.starts_with(':') || (pat.starts_with('[') && pat.ends_with(']')))
+}
+
+/// Returns a comparable specificity tuple if `route_pattern` matches `segs` (`clean` path):
+/// `(is_regular_route, exact_literal_path, not_catch_all, static_segment_count, dynamic_segment_count)`.
+fn route_match_score(
+    route_pattern: &str,
+    not_found: bool,
+    clean_path: &str,
+    segs: &[&str],
+) -> Option<(bool, bool, bool, usize, usize)> {
+    let r_segs: Vec<&str> = route_pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let mut static_count = 0usize;
+    let mut dynamic_count = 0usize;
+    let mut idx = 0usize;
+
+    for pat in &r_segs {
+        if is_catch_all_segment(pat) {
+            return Some((!not_found, false, false, static_count, dynamic_count));
+        }
+        let actual = *segs.get(idx)?;
+        idx += 1;
+        if is_dynamic_segment(pat) {
+            dynamic_count += 1;
+        } else if *pat == actual {
+            static_count += 1;
+        } else {
+            return None;
+        }
+    }
+
+    if idx != segs.len() {
+        return None;
+    }
+
+    let exact_literal = dynamic_count == 0 && route_pattern == clean_path;
+    Some((!not_found, exact_literal, true, static_count, dynamic_count))
 }
 
 const fn chunk_kind_label(kind: ClientChunkKind) -> &'static str {
@@ -337,4 +377,93 @@ fn url_path_only(url: &str) -> &str {
 
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route_entry(path: &str, source_file: &str) -> ClientRouteEntry {
+        ClientRouteEntry {
+            path: path.to_owned(),
+            component: "Page".to_owned(),
+            source_file: source_file.to_owned(),
+            layouts: Vec::new(),
+            layout_files: Vec::new(),
+            component_files: Vec::new(),
+            mount_chunks: Vec::new(),
+            layout_chunks: Vec::new(),
+            page_chunks: Vec::new(),
+            stylesheets: Vec::new(),
+            not_found: false,
+        }
+    }
+
+    #[test]
+    fn match_route_supports_catch_all_zero_one_and_multi_segments_with_specificity() {
+        let mapper = ProjectMapper {
+            routes: vec![
+                route_entry("/docs/*slug", "routes/docs/[...slug].tsx"),
+                route_entry("/docs/getting-started", "routes/docs/getting-started.tsx"),
+                route_entry("/docs/:section", "routes/docs/[section].tsx"),
+                route_entry("/files/[...path]", "routes/files/[...path].tsx"),
+            ],
+            ..ProjectMapper::default()
+        };
+
+        // Exact static route wins over dynamic and catch-all.
+        assert_eq!(
+            mapper
+                .match_route("/docs/getting-started")
+                .map(|r| r.source_file.as_str()),
+            Some("routes/docs/getting-started.tsx")
+        );
+
+        // Single dynamic segment wins over catch-all for 1 trailing segment.
+        assert_eq!(
+            mapper
+                .match_route("/docs/overview")
+                .map(|r| r.source_file.as_str()),
+            Some("routes/docs/[section].tsx")
+        );
+
+        // Catch-all `*slug` matches 0 trailing segments (`/docs`) and multiple trailing segments.
+        assert_eq!(
+            mapper.match_route("/docs").map(|r| r.source_file.as_str()),
+            Some("routes/docs/[...slug].tsx")
+        );
+        assert_eq!(
+            mapper
+                .match_route("/docs/guides/ssr/streaming?tab=1#top")
+                .map(|r| r.source_file.as_str()),
+            Some("routes/docs/[...slug].tsx")
+        );
+
+        // Bracket catch-all `[...path]` matches 0, 1, and multiple trailing segments.
+        assert_eq!(
+            mapper.match_route("/files").map(|r| r.source_file.as_str()),
+            Some("routes/files/[...path].tsx")
+        );
+        assert_eq!(
+            mapper
+                .match_route("/files/readme.md")
+                .map(|r| r.source_file.as_str()),
+            Some("routes/files/[...path].tsx")
+        );
+        assert_eq!(
+            mapper
+                .match_route("/files/a/b/c.txt")
+                .map(|r| r.source_file.as_str()),
+            Some("routes/files/[...path].tsx")
+        );
+
+        // attribute_slot resolves catch-all route attribution cleanly.
+        let slot_attr = mapper.attribute_slot("/docs/guides/plugins", "2");
+        assert_eq!(slot_attr.route.as_deref(), Some("/docs/*slug"));
+        assert_eq!(
+            slot_attr.source_file.as_deref(),
+            Some("routes/docs/[...slug].tsx")
+        );
+        assert_eq!(slot_attr.slot_id.as_deref(), Some("2"));
+    }
 }

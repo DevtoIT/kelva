@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use kelvac_frontend::{CompileOptions, MdxHighlightConfig};
 use kelvac_ir::wire::DEFAULT_CHUNK_BASE as WIRE_DEFAULT_CHUNK_BASE;
 use kelvac_ir::{DiscoverOutput, PluginOptions};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_OUT_DIR: &str = "gen";
 pub const DEFAULT_CHUNK_BASE: &str = WIRE_DEFAULT_CHUNK_BASE;
@@ -66,6 +66,8 @@ struct RawKelvaConfig {
     mdx: Option<RawMdxSection>,
     #[serde(default)]
     sitemap: Option<RawSitemapSection>,
+    #[serde(default)]
+    inspect: Option<InspectConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -173,6 +175,136 @@ pub struct SitemapConfig {
     pub out: PathBuf,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectConfig {
+    #[serde(default)]
+    pub budgets: Option<InspectBudgetsConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectBudgetsConfig {
+    #[serde(default)]
+    pub ttfb_ms: Option<f64>,
+    #[serde(default)]
+    pub fcp_ms: Option<f64>,
+    #[serde(default)]
+    pub lcp_ms: Option<f64>,
+    #[serde(default)]
+    pub cls: Option<f64>,
+    #[serde(default)]
+    pub tbt_ms: Option<f64>,
+    #[serde(default)]
+    pub inp_ms: Option<f64>,
+    #[serde(default)]
+    pub pre_fcp_external_js: Option<usize>,
+    #[serde(default)]
+    pub duplicate_origin_fetches: Option<usize>,
+    #[serde(default)]
+    pub max_wire_bytes: Option<u64>,
+    #[serde(default)]
+    pub console_errors: Option<usize>,
+    #[serde(default)]
+    pub csp_violations: Option<usize>,
+}
+
+impl InspectBudgetsConfig {
+    pub const fn is_empty(&self) -> bool {
+        self.ttfb_ms.is_none()
+            && self.fcp_ms.is_none()
+            && self.lcp_ms.is_none()
+            && self.cls.is_none()
+            && self.tbt_ms.is_none()
+            && self.inp_ms.is_none()
+            && self.pre_fcp_external_js.is_none()
+            && self.duplicate_origin_fetches.is_none()
+            && self.max_wire_bytes.is_none()
+            && self.console_errors.is_none()
+            && self.csp_violations.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (name, val) in [
+            ("ttfb_ms", self.ttfb_ms),
+            ("fcp_ms", self.fcp_ms),
+            ("lcp_ms", self.lcp_ms),
+            ("cls", self.cls),
+            ("tbt_ms", self.tbt_ms),
+            ("inp_ms", self.inp_ms),
+        ] {
+            if let Some(v) = val
+                && (!v.is_finite() || v < 0.0)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "[inspect.budgets].{name} must be a non-negative finite number"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_cli_override(&mut self, raw: &str) -> Result<(), String> {
+        let (raw_key, raw_val) = raw.split_once('=').ok_or_else(|| {
+            format!("invalid --budget {raw:?}: expected `<metric>=<limit>` (e.g. `lcp_ms=2500`)")
+        })?;
+        let key = raw_key.trim().replace('-', "_");
+        let val_str = raw_val.trim();
+        if key.is_empty() || val_str.is_empty() {
+            return Err(format!(
+                "invalid --budget {raw:?}: metric name and limit must be non-empty"
+            ));
+        }
+
+        let parse_f64 = |field: &str| -> Result<f64, String> {
+            let v = val_str
+                .parse::<f64>()
+                .map_err(|_| format!("invalid numeric limit for --budget {field}: {val_str:?}"))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!(
+                    "invalid limit for --budget {field}: {val_str:?} (must be non-negative and finite)"
+                ));
+            }
+            Ok(v)
+        };
+        let parse_usize = |field: &str| -> Result<usize, String> {
+            val_str
+                .parse::<usize>()
+                .map_err(|_| format!("invalid integer limit for --budget {field}: {val_str:?}"))
+        };
+        let parse_u64 = |field: &str| -> Result<u64, String> {
+            val_str
+                .parse::<u64>()
+                .map_err(|_| format!("invalid byte limit for --budget {field}: {val_str:?}"))
+        };
+
+        match key.as_str() {
+            "ttfb_ms" => self.ttfb_ms = Some(parse_f64("ttfb_ms")?),
+            "fcp_ms" => self.fcp_ms = Some(parse_f64("fcp_ms")?),
+            "lcp_ms" => self.lcp_ms = Some(parse_f64("lcp_ms")?),
+            "cls" => self.cls = Some(parse_f64("cls")?),
+            "tbt_ms" => self.tbt_ms = Some(parse_f64("tbt_ms")?),
+            "inp_ms" => self.inp_ms = Some(parse_f64("inp_ms")?),
+            "pre_fcp_external_js" => {
+                self.pre_fcp_external_js = Some(parse_usize("pre_fcp_external_js")?);
+            }
+            "duplicate_origin_fetches" => {
+                self.duplicate_origin_fetches = Some(parse_usize("duplicate_origin_fetches")?);
+            }
+            "max_wire_bytes" => self.max_wire_bytes = Some(parse_u64("max_wire_bytes")?),
+            "console_errors" => self.console_errors = Some(parse_usize("console_errors")?),
+            "csp_violations" => self.csp_violations = Some(parse_usize("csp_violations")?),
+            _ => {
+                return Err(format!(
+                    "unknown --budget metric {:?} (supported: ttfb_ms, fcp_ms, lcp_ms, cls, tbt_ms, inp_ms, pre_fcp_external_js, duplicate_origin_fetches, max_wire_bytes, console_errors, csp_violations)",
+                    raw_key.trim()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KelvaConfig {
     pub config_dir: PathBuf,
@@ -188,6 +320,7 @@ pub struct KelvaConfig {
     pub dev: DevConfig,
     pub mdx_highlight: MdxHighlightConfig,
     pub sitemap: Option<SitemapConfig>,
+    pub inspect: InspectConfig,
 }
 
 impl KelvaConfig {
@@ -276,6 +409,10 @@ impl KelvaConfig {
             .as_ref()
             .map(|s| parse_sitemap_section(base_dir, &out_dir, s))
             .transpose()?;
+        let inspect = raw.inspect.unwrap_or_default();
+        if let Some(ref budgets) = inspect.budgets {
+            budgets.validate()?;
+        }
 
         Ok(Self {
             config_dir: base_dir.to_path_buf(),
@@ -291,6 +428,7 @@ impl KelvaConfig {
             dev,
             mdx_highlight,
             sitemap,
+            inspect,
         })
     }
 
@@ -524,5 +662,171 @@ fn toml_to_json(value: toml::Value) -> serde_json::Value {
             }
             serde_json::Value::Object(map)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "kelvac-config-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn actions_directory_scanning_sorts_dedups_and_skips_hidden_and_target() {
+        let dir = make_temp_dir("actions-dir");
+        fs::create_dir_all(dir.join("server/src/nested")).unwrap();
+        fs::create_dir_all(dir.join("server/src/.hidden")).unwrap();
+        fs::create_dir_all(dir.join("server/src/target/debug")).unwrap();
+
+        fs::write(dir.join("server/src/zeta.rs"), "// zeta").unwrap();
+        fs::write(dir.join("server/src/alpha.rs"), "// alpha").unwrap();
+        fs::write(dir.join("server/src/nested/beta.rs"), "// beta").unwrap();
+        fs::write(dir.join("server/src/notes.txt"), "ignore non-rs").unwrap();
+        fs::write(dir.join("server/src/.dotfile.rs"), "// skip dotfile").unwrap();
+        fs::write(
+            dir.join("server/src/.hidden/secret.rs"),
+            "// skip hidden dir",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("server/src/target/debug/generated.rs"),
+            "// skip target",
+        )
+        .unwrap();
+
+        let toml_path = dir.join("kelva.toml");
+        fs::write(
+            &toml_path,
+            r#"
+[build]
+entry = "web/src/routes"
+
+[view]
+plugin = "rs"
+actions = ["server/src", "server/src/nested/beta.rs", "server/src/missing.rs"]
+"#,
+        )
+        .unwrap();
+
+        let cfg = KelvaConfig::load(&toml_path).expect("load config");
+        assert_eq!(
+            cfg.actions,
+            vec![
+                dir.join("server/src/alpha.rs"),
+                dir.join("server/src/nested/beta.rs"),
+                dir.join("server/src/zeta.rs"),
+                dir.join("server/src/missing.rs"),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_inspect_budgets_and_rejects_unknown_or_negative_fields() {
+        let dir = make_temp_dir("inspect-budgets");
+        let toml_path = dir.join("kelva.toml");
+        fs::write(
+            &toml_path,
+            r#"
+[build]
+entry = "web/src/routes"
+
+[inspect.budgets]
+ttfb_ms = 200.0
+fcp_ms = 800.0
+lcp_ms = 1500.0
+cls = 0.05
+tbt_ms = 100.0
+inp_ms = 200.0
+pre_fcp_external_js = 0
+duplicate_origin_fetches = 0
+max_wire_bytes = 65536
+console_errors = 0
+csp_violations = 0
+"#,
+        )
+        .unwrap();
+
+        let cfg = KelvaConfig::load(&toml_path).expect("load config with budgets");
+        let budgets = cfg.inspect.budgets.expect("budgets present");
+        assert_eq!(budgets.ttfb_ms, Some(200.0));
+        assert_eq!(budgets.fcp_ms, Some(800.0));
+        assert_eq!(budgets.lcp_ms, Some(1500.0));
+        assert_eq!(budgets.cls, Some(0.05));
+        assert_eq!(budgets.tbt_ms, Some(100.0));
+        assert_eq!(budgets.inp_ms, Some(200.0));
+        assert_eq!(budgets.pre_fcp_external_js, Some(0));
+        assert_eq!(budgets.duplicate_origin_fetches, Some(0));
+        assert_eq!(budgets.max_wire_bytes, Some(65536));
+        assert_eq!(budgets.console_errors, Some(0));
+        assert_eq!(budgets.csp_violations, Some(0));
+
+        // Unknown field in [inspect.budgets] is rejected by deny_unknown_fields.
+        fs::write(
+            &toml_path,
+            r#"
+[build]
+entry = "web/src/routes"
+
+[inspect.budgets]
+unknown_metric = 123
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            KelvaConfig::load(&toml_path),
+            Err(ConfigError::Parse { .. })
+        ));
+
+        // Negative float threshold is rejected.
+        fs::write(
+            &toml_path,
+            r#"
+[build]
+entry = "web/src/routes"
+
+[inspect.budgets]
+lcp_ms = -10.0
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            KelvaConfig::load(&toml_path),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_budget_override_merges_and_validates() {
+        let mut budgets = InspectBudgetsConfig {
+            lcp_ms: Some(2500.0),
+            console_errors: Some(2),
+            ..InspectBudgetsConfig::default()
+        };
+        budgets.apply_cli_override("lcp_ms=1200.5").unwrap();
+        budgets.apply_cli_override("console_errors=0").unwrap();
+        budgets.apply_cli_override("max-wire-bytes=32768").unwrap();
+
+        assert_eq!(budgets.lcp_ms, Some(1200.5));
+        assert_eq!(budgets.console_errors, Some(0));
+        assert_eq!(budgets.max_wire_bytes, Some(32768));
+
+        assert!(budgets.apply_cli_override("not_a_metric=10").is_err());
+        assert!(budgets.apply_cli_override("lcp_ms=-1").is_err());
+        assert!(budgets.apply_cli_override("missing_equals").is_err());
     }
 }

@@ -4,9 +4,19 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::inspect::record::{DiffReport, FlightRecord, PhaseSummary};
+use crate::config::InspectBudgetsConfig;
+use crate::inspect::record::{
+    DiffReport, FlightRecord, LongTaskEntry, PhaseSummary, evaluate_budget_rows,
+};
 
 pub fn format_terminal_report(record: &FlightRecord) -> String {
+    format_terminal_report_with_budgets(record, None)
+}
+
+pub fn format_terminal_report_with_budgets(
+    record: &FlightRecord,
+    checked_budgets: Option<&InspectBudgetsConfig>,
+) -> String {
     let mut out = String::with_capacity(4096);
 
     let _ = writeln!(out, "kelvac inspect  {}", record.url);
@@ -100,10 +110,7 @@ pub fn format_terminal_report(record: &FlightRecord) -> String {
         let count = record.vitals.long_tasks.len();
         let plural = if count == 1 { "" } else { "s" };
         if let Some(w) = worst {
-            let loc = w
-                .script_url
-                .as_deref()
-                .map_or_else(String::new, |u| format!(" in {}", short_name(u)));
+            let loc = format_long_task_location(w);
             format!(
                 "   {count} task{plural} > 50 ms ({:.1} ms at {:.1} ms{loc})",
                 w.duration_ms, w.ts_ms
@@ -212,6 +219,48 @@ pub fn format_terminal_report(record: &FlightRecord) -> String {
     }
     if let Some(filmstrip) = &record.summary.filmstrip_dir {
         let _ = writeln!(out, "  Filmstrip screenshots written to {filmstrip}");
+    }
+
+    if let Some(budgets) = checked_budgets {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "BUDGETS");
+        let rows = evaluate_budget_rows(record, budgets);
+        if rows.is_empty() {
+            let _ = writeln!(out, "  No budget thresholds configured");
+        } else {
+            let mut passed = 0usize;
+            let mut failed = 0usize;
+            for row in &rows {
+                let status = if row.violated {
+                    failed += 1;
+                    "FAIL"
+                } else {
+                    passed += 1;
+                    "PASS"
+                };
+                let op = if row.violated { ">" } else { "<=" };
+                let actual_str = format_metric_value(row.actual, row.unit);
+                let limit_str = format_metric_value(Some(row.limit), row.unit);
+                let _ = writeln!(
+                    out,
+                    "  {status:<5} {:<26} {:>12} {op} {:<12}",
+                    row.metric, actual_str, limit_str
+                );
+            }
+            let _ = writeln!(out, "  Result: {passed} passed, {failed} failed");
+        }
+    } else if !record.budget_violations.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "BUDGETS");
+        for v in &record.budget_violations {
+            let actual_str = format_metric_value(Some(v.actual), &v.unit);
+            let limit_str = format_metric_value(Some(v.limit), &v.unit);
+            let _ = writeln!(
+                out,
+                "  FAIL  {:<26} {:>12} > {:<12}",
+                v.metric, actual_str, limit_str
+            );
+        }
     }
 
     out
@@ -363,6 +412,25 @@ fn format_metric_delta(v: Option<f64>, unit: &str) -> String {
         }
         "count" => format!("{sign}{val:.0}"),
         _ => format!("{sign}{val:.2}"),
+    }
+}
+
+fn format_long_task_location(w: &LongTaskEntry) -> String {
+    let file_loc = w.script_url.as_deref().map(|u| {
+        let mut s = short_name(u).to_owned();
+        if let Some(line) = w.line {
+            let _ = write!(s, ":{line}");
+            if let Some(col) = w.column {
+                let _ = write!(s, ":{col}");
+            }
+        }
+        s
+    });
+    match (w.function_name.as_deref(), file_loc) {
+        (Some(fn_name), Some(fl)) => format!(" in {fn_name} ({fl})"),
+        (Some(fn_name), None) => format!(" in {fn_name}"),
+        (None, Some(fl)) => format!(" in {fl}"),
+        (None, None) => String::new(),
     }
 }
 

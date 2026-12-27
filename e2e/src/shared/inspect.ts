@@ -64,6 +64,13 @@ export interface MemorySnapshot {
 	js_event_listeners: number;
 }
 
+export interface BudgetViolation {
+	metric: string;
+	unit: string;
+	limit: number;
+	actual: number;
+}
+
 export interface FlightRecord {
 	schema_version: number;
 	url: string;
@@ -99,6 +106,7 @@ export interface FlightRecord {
 		trace_path?: string;
 		filmstrip_dir?: string;
 	};
+	budget_violations?: BudgetViolation[];
 }
 
 export interface DiffMetric {
@@ -128,11 +136,20 @@ export interface InspectOptions {
 	cpu?: number;
 	viewport?: string;
 	steps?: string[];
+	check?: boolean;
+	budgets?: string[];
 	tracePath?: string;
 	timeoutMs?: number;
 }
 
-export async function runInspect(url: string, opts: InspectOptions = {}): Promise<FlightRecord> {
+export interface RawInspectResult {
+	code: number | null;
+	stdout: string;
+	stderr: string;
+	record: FlightRecord;
+}
+
+export async function runInspectRaw(url: string, opts: InspectOptions = {}): Promise<RawInspectResult> {
 	const kelvac = resolveKelvacBin();
 	const args: string[] = ['--json'];
 	if (opts.configPath) {
@@ -165,15 +182,32 @@ export async function runInspect(url: string, opts: InspectOptions = {}): Promis
 	for (const step of opts.steps ?? []) {
 		args.push('--do', step);
 	}
+	if (opts.check) {
+		args.push('--check');
+	}
+	for (const budget of opts.budgets ?? []) {
+		args.push('--budget', budget);
+	}
 	if (opts.tracePath) {
 		args.push('--trace', opts.tracePath);
 	}
 
 	const result = await runCmd(kelvac, args, { cwd: opts.cwd, timeoutMs: opts.timeoutMs ?? 90_000 });
+	let record: FlightRecord;
+	try {
+		record = JSON.parse(result.stdout) as FlightRecord;
+	} catch {
+		throw new Error(`kelvac inspect produced non-JSON stdout (exit ${String(result.code)}):\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`);
+	}
+	return { code: result.code, stdout: result.stdout, stderr: result.stderr, record };
+}
+
+export async function runInspect(url: string, opts: InspectOptions = {}): Promise<FlightRecord> {
+	const result = await runInspectRaw(url, opts);
 	if (result.code !== 0) {
 		throw new Error(`kelvac inspect failed (exit ${String(result.code)}):\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`);
 	}
-	return JSON.parse(result.stdout) as FlightRecord;
+	return result.record;
 }
 
 export async function runInspectDiff(beforePath: string, afterPath: string): Promise<DiffReport> {

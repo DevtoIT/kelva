@@ -27,7 +27,9 @@ use kelvac_ir::{
 };
 use serde::Serialize;
 
-pub use config::{ConfigError, DevConfig, KelvaConfig, PluginConfig};
+pub use config::{
+    ConfigError, DevConfig, InspectBudgetsConfig, InspectConfig, KelvaConfig, PluginConfig,
+};
 pub use plugin_runner::PluginRegistry;
 use writer::{WriteOutcome, sync_generated_files, write_if_changed};
 

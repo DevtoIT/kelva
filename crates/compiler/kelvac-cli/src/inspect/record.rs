@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::InspectBudgetsConfig;
+
 pub const FLIGHT_RECORD_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +19,25 @@ pub struct FlightRecord {
     pub console: ConsoleRecord,
     pub memory: MemoryRecord,
     pub summary: SummaryRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_violations: Vec<BudgetViolation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetViolation {
+    pub metric: String,
+    pub unit: String,
+    pub limit: f64,
+    pub actual: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BudgetCheckRow {
+    pub metric: &'static str,
+    pub unit: &'static str,
+    pub limit: f64,
+    pub actual: Option<f64>,
+    pub violated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -560,4 +581,81 @@ fn short_url_name(url: &str) -> &str {
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(without_query)
+}
+
+pub fn evaluate_budget_rows(
+    record: &FlightRecord,
+    budgets: &InspectBudgetsConfig,
+) -> Vec<BudgetCheckRow> {
+    let mut rows = Vec::new();
+    let mut check =
+        |metric: &'static str, unit: &'static str, limit_opt: Option<f64>, actual: Option<f64>| {
+            if let Some(limit) = limit_opt {
+                let violated = actual.is_some_and(|act| act > limit);
+                rows.push(BudgetCheckRow {
+                    metric,
+                    unit,
+                    limit,
+                    actual,
+                    violated,
+                });
+            }
+        };
+
+    check("ttfb_ms", "ms", budgets.ttfb_ms, record.vitals.ttfb_ms);
+    check("fcp_ms", "ms", budgets.fcp_ms, record.vitals.fcp_ms);
+    check("lcp_ms", "ms", budgets.lcp_ms, record.vitals.lcp_ms);
+    check("cls", "score", budgets.cls, Some(record.vitals.cls));
+    check("tbt_ms", "ms", budgets.tbt_ms, Some(record.vitals.tbt_ms));
+    check("inp_ms", "ms", budgets.inp_ms, record.vitals.inp_ms);
+    check(
+        "pre_fcp_external_js",
+        "count",
+        budgets.pre_fcp_external_js.map(|v| v as f64),
+        Some(f64::from(record.phases.pre_fcp.external_js_files)),
+    );
+    check(
+        "duplicate_origin_fetches",
+        "count",
+        budgets.duplicate_origin_fetches.map(|v| v as f64),
+        Some(f64::from(record.summary.duplicate_origin_fetches)),
+    );
+    check(
+        "max_wire_bytes",
+        "bytes",
+        budgets.max_wire_bytes.map(|v| v as f64),
+        Some(record.phases.total.wire_bytes as f64),
+    );
+    check(
+        "console_errors",
+        "count",
+        budgets.console_errors.map(|v| v as f64),
+        Some(record.console.errors.len() as f64),
+    );
+    check(
+        "csp_violations",
+        "count",
+        budgets.csp_violations.map(|v| v as f64),
+        Some(record.console.csp_violations.len() as f64),
+    );
+
+    rows
+}
+
+pub fn evaluate_budgets(
+    record: &FlightRecord,
+    budgets: &InspectBudgetsConfig,
+) -> Vec<BudgetViolation> {
+    evaluate_budget_rows(record, budgets)
+        .into_iter()
+        .filter(|row| row.violated)
+        .filter_map(|row| {
+            Some(BudgetViolation {
+                metric: row.metric.to_owned(),
+                unit: row.unit.to_owned(),
+                limit: row.limit,
+                actual: row.actual?,
+            })
+        })
+        .collect()
 }

@@ -47,7 +47,7 @@ enum SubCommand {
     /// Watch sources, run dev proxy/SSE, and hot-reload SSR-IR
     #[cfg(feature = "dev-server")]
     Dev(DevArgs),
-    /// Inspect runtime network, streaming, vitals, and Kelva attribution
+    /// Inspect runtime network, streaming, vitals, Kelva attribution, and CI budgets
     #[cfg(feature = "inspect")]
     Inspect(Box<InspectArgs>),
     /// Scaffold a new Kelva project (Layer 0, Layer 1, or Layer 2)
@@ -70,5 +70,37 @@ fn main() -> ExitCode {
         #[cfg(feature = "inspect")]
         SubCommand::Inspect(args) => run_inspect(&cli.config, &args, opts),
         SubCommand::New(args) => run_new(&args, opts),
+    }
+}
+
+#[cfg(all(test, feature = "inspect"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_inspect_check_and_repeatable_budget_flags() {
+        let cli = Cli::try_parse_from([
+            "kelvac",
+            "--json",
+            "inspect",
+            "http://127.0.0.1:4173/",
+            "--check",
+            "--budget",
+            "lcp_ms=1500",
+            "--budget",
+            "cls=0.05",
+            "--do",
+            r#"type ".card input" "hello world""#,
+        ])
+        .expect("parse inspect flags");
+
+        assert!(cli.json);
+        let SubCommand::Inspect(args) = cli.command else {
+            panic!("expected Inspect subcommand");
+        };
+        assert_eq!(args.url.as_deref(), Some("http://127.0.0.1:4173/"));
+        assert!(args.check);
+        assert_eq!(args.budgets, vec!["lcp_ms=1500", "cls=0.05"]);
+        assert_eq!(args.steps, vec![r#"type ".card input" "hello world""#]);
     }
 }
