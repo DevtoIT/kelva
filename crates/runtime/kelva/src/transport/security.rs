@@ -1,10 +1,109 @@
 use http::header::{self, HeaderName};
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, Response};
 
 use crate::assets::AssetConfig;
 use crate::head::write_script_body_safe;
 
 const DEFAULT_HSTS: &str = "max-age=63072000; includeSubDomains";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteCspHashes(pub Vec<String>);
+
+#[derive(Debug, Clone)]
+pub struct CompiledSecurityHeaders {
+    non_csp_entries: Vec<(HeaderName, HeaderValue)>,
+    base_csp: Option<HeaderValue>,
+    csp_template: Option<String>,
+    startup_script_hashes: Vec<String>,
+    csp_script_hashes: bool,
+}
+
+impl CompiledSecurityHeaders {
+    pub fn from_assets(security: &SecurityHeaders, assets: &AssetConfig) -> Self {
+        let non_csp_entries = security.compiled_non_csp_entries();
+        let startup_script_hashes = if security.csp_script_hashes && security.csp.is_some() {
+            collect_inline_script_hashes(assets)
+        } else {
+            Vec::new()
+        };
+        let base_csp = security.csp.as_deref().and_then(|csp| {
+            let resolved = if security.csp_script_hashes {
+                inject_script_hashes(csp, &startup_script_hashes)
+            } else {
+                csp.to_owned()
+            };
+            HeaderValue::from_str(&resolved).ok()
+        });
+        Self {
+            non_csp_entries,
+            base_csp,
+            csp_template: security.csp.clone(),
+            startup_script_hashes,
+            csp_script_hashes: security.csp_script_hashes,
+        }
+    }
+
+    pub fn apply_headers(&self, headers: &mut HeaderMap, extra_script_hashes: &[String]) {
+        for (name, val) in &self.non_csp_entries {
+            if !headers.contains_key(name) {
+                headers.insert(name.clone(), val.clone());
+            }
+        }
+        if headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+            return;
+        }
+        if self.csp_script_hashes
+            && !extra_script_hashes.is_empty()
+            && let Some(template) = self.csp_template.as_deref()
+        {
+            let merged = merge_unique_hashes(&self.startup_script_hashes, extra_script_hashes);
+            let policy = inject_script_hashes(template, &merged);
+            if let Ok(val) = HeaderValue::from_str(&policy) {
+                headers.insert(header::CONTENT_SECURITY_POLICY, val);
+            }
+        } else if let Some(base_csp) = &self.base_csp {
+            headers.insert(header::CONTENT_SECURITY_POLICY, base_csp.clone());
+        }
+    }
+
+    pub fn apply_response<B>(&self, resp: &mut Response<B>) {
+        let extra = resp
+            .extensions()
+            .get::<RouteCspHashes>()
+            .map_or_default(|h| h.0.clone());
+        self.apply_headers(resp.headers_mut(), &extra);
+    }
+
+    pub fn apply_response_with_assets<B>(&self, resp: &mut Response<B>, assets: &AssetConfig) {
+        #[cfg(debug_assertions)]
+        if self.csp_script_hashes
+            && let Some(template) = self.csp_template.as_deref()
+        {
+            for (name, val) in &self.non_csp_entries {
+                if !resp.headers().contains_key(name) {
+                    resp.headers_mut().insert(name.clone(), val.clone());
+                }
+            }
+            if !resp.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
+                let extra = resp
+                    .extensions()
+                    .get::<RouteCspHashes>()
+                    .map_or_default(|h| h.0.clone());
+                let live_hashes = collect_inline_script_hashes(assets);
+                let merged = merge_unique_hashes(&live_hashes, &extra);
+                let policy = inject_script_hashes(template, &merged);
+                if let Ok(val) = HeaderValue::from_str(&policy) {
+                    resp.headers_mut()
+                        .insert(header::CONTENT_SECURITY_POLICY, val);
+                }
+            }
+            return;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = assets;
+        self.apply_response(resp);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityHeaders {
@@ -74,25 +173,66 @@ impl SecurityHeaders {
         self
     }
 
+    pub fn hash_inline_script(script: &str) -> String {
+        let mut buf = Vec::with_capacity(script.len());
+        write_script_body_safe(&mut buf, script);
+        format!("'sha256-{}'", base64_standard(&sha256(&buf)))
+    }
+
+    pub fn hash_inline_scripts<S: AsRef<str>>(scripts: &[S]) -> Vec<String> {
+        let mut hashes = Vec::with_capacity(scripts.len());
+        let mut buf = Vec::new();
+        for script in scripts {
+            push_script_hash(&mut hashes, &mut buf, script.as_ref());
+        }
+        hashes
+    }
+
+    pub fn compile_with_assets(&self, assets: &AssetConfig) -> CompiledSecurityHeaders {
+        CompiledSecurityHeaders::from_assets(self, assets)
+    }
+
     pub fn compiled_entries(&self) -> Vec<(HeaderName, HeaderValue)> {
-        self.compiled_entries_inner(self.csp.as_deref())
+        self.compiled_entries_with_hashes(&[])
     }
 
     pub fn compiled_entries_with_assets(
         &self,
         assets: &AssetConfig,
     ) -> Vec<(HeaderName, HeaderValue)> {
-        let resolved_csp = self.csp.as_deref().map(|csp| {
-            if !self.csp_script_hashes {
-                return csp.to_owned();
-            }
-            let hashes = collect_inline_script_hashes(assets);
-            inject_script_hashes(csp, &hashes)
-        });
-        self.compiled_entries_inner(resolved_csp.as_deref())
+        let hashes = if self.csp_script_hashes && self.csp.is_some() {
+            collect_inline_script_hashes(assets)
+        } else {
+            Vec::new()
+        };
+        self.compiled_entries_with_hashes(&hashes)
     }
 
-    fn compiled_entries_inner(&self, csp: Option<&str>) -> Vec<(HeaderName, HeaderValue)> {
+    pub fn compiled_entries_with_hashes(
+        &self,
+        script_hashes: &[String],
+    ) -> Vec<(HeaderName, HeaderValue)> {
+        let resolved_csp = self.resolve_csp_with_hashes(script_hashes);
+        let mut out = self.compiled_non_csp_entries();
+        if let Some(raw) = resolved_csp.as_deref()
+            && let Ok(val) = HeaderValue::from_str(raw)
+        {
+            out.push((header::CONTENT_SECURITY_POLICY, val));
+        }
+        out
+    }
+
+    fn resolve_csp_with_hashes(&self, script_hashes: &[String]) -> Option<String> {
+        self.csp.as_deref().map(|csp| {
+            if self.csp_script_hashes && !script_hashes.is_empty() {
+                inject_script_hashes(csp, script_hashes)
+            } else {
+                csp.to_owned()
+            }
+        })
+    }
+
+    fn compiled_non_csp_entries(&self) -> Vec<(HeaderName, HeaderValue)> {
         let candidates = [
             (
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -105,9 +245,8 @@ impl SecurityHeaders {
                 self.coop.as_deref(),
             ),
             (header::STRICT_TRANSPORT_SECURITY, self.hsts.as_deref()),
-            (header::CONTENT_SECURITY_POLICY, csp),
         ];
-        let mut out = Vec::with_capacity(candidates.len());
+        let mut out = Vec::with_capacity(candidates.len() + 1);
         for (name, value) in candidates {
             if let Some(raw) = value
                 && let Ok(val) = HeaderValue::from_str(raw)
@@ -119,71 +258,89 @@ impl SecurityHeaders {
     }
 
     pub fn apply(&self, headers: &mut HeaderMap) {
-        insert_if_missing(
-            headers,
-            header::X_CONTENT_TYPE_OPTIONS,
-            self.content_type_options.as_deref(),
-        );
-        insert_if_missing(
-            headers,
-            header::REFERRER_POLICY,
-            self.referrer_policy.as_deref(),
-        );
-        insert_if_missing(
-            headers,
-            header::X_FRAME_OPTIONS,
-            self.frame_options.as_deref(),
-        );
-        insert_if_missing(
-            headers,
-            HeaderName::from_static("cross-origin-opener-policy"),
-            self.coop.as_deref(),
-        );
-        insert_if_missing(
-            headers,
-            header::STRICT_TRANSPORT_SECURITY,
-            self.hsts.as_deref(),
-        );
-        insert_if_missing(
-            headers,
-            header::CONTENT_SECURITY_POLICY,
-            self.csp.as_deref(),
-        );
+        self.apply_with_hashes(headers, &[]);
+    }
+
+    pub fn apply_with_assets(&self, headers: &mut HeaderMap, assets: &AssetConfig) {
+        let hashes = if self.csp_script_hashes && self.csp.is_some() {
+            collect_inline_script_hashes(assets)
+        } else {
+            Vec::new()
+        };
+        self.apply_with_hashes(headers, &hashes);
+    }
+
+    pub fn apply_with_inline_scripts<S: AsRef<str>>(
+        &self,
+        headers: &mut HeaderMap,
+        assets: Option<&AssetConfig>,
+        inline_scripts: &[S],
+    ) {
+        let hashes = if self.csp_script_hashes && self.csp.is_some() {
+            let startup = assets.map_or_default(collect_inline_script_hashes);
+            let extra = Self::hash_inline_scripts(inline_scripts);
+            merge_unique_hashes(&startup, &extra)
+        } else {
+            Vec::new()
+        };
+        self.apply_with_hashes(headers, &hashes);
+    }
+
+    pub fn apply_with_hashes(&self, headers: &mut HeaderMap, script_hashes: &[String]) {
+        for (name, val) in self.compiled_entries_with_hashes(script_hashes) {
+            if !headers.contains_key(&name) {
+                headers.insert(name, val);
+            }
+        }
+    }
+
+    pub fn apply_response<B>(&self, resp: &mut Response<B>, assets: Option<&AssetConfig>) {
+        let extra = resp
+            .extensions()
+            .get::<RouteCspHashes>()
+            .map_or_default(|h| h.0.clone());
+        let hashes = if self.csp_script_hashes && self.csp.is_some() {
+            let startup = assets.map_or_default(collect_inline_script_hashes);
+            merge_unique_hashes(&startup, &extra)
+        } else {
+            Vec::new()
+        };
+        self.apply_with_hashes(resp.headers_mut(), &hashes);
     }
 }
 
-fn insert_if_missing(headers: &mut HeaderMap, name: HeaderName, value: Option<&str>) {
-    if headers.contains_key(&name) {
-        return;
+fn merge_unique_hashes(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(base.len() + extra.len());
+    for h in base.iter().chain(extra.iter()) {
+        if !merged.contains(h) {
+            merged.push(h.clone());
+        }
     }
-    if let Some(raw) = value
-        && let Ok(val) = HeaderValue::from_str(raw)
-    {
-        headers.insert(name, val);
+    merged
+}
+
+fn push_script_hash(hashes: &mut Vec<String>, buf: &mut Vec<u8>, script: &str) {
+    buf.clear();
+    write_script_body_safe(buf, script);
+    let token = format!("'sha256-{}'", base64_standard(&sha256(buf)));
+    if !hashes.contains(&token) {
+        hashes.push(token);
     }
 }
 
 fn collect_inline_script_hashes(assets: &AssetConfig) -> Vec<String> {
     let mut hashes = Vec::new();
     let mut buf = Vec::new();
-
     if let Some(head) = assets.default_head() {
         for script in &head.inline_scripts {
-            buf.clear();
-            write_script_body_safe(&mut buf, script);
-            hashes.push(format!("'sha256-{}'", base64_standard(&sha256(&buf))));
+            push_script_hash(&mut hashes, &mut buf, script);
         }
     }
-
-    if let Some(manifest) = assets.manifest() {
-        let snap = manifest.snapshot();
-        if let Some(loader) = snap.inline_loader() {
-            buf.clear();
-            write_script_body_safe(&mut buf, loader);
-            hashes.push(format!("'sha256-{}'", base64_standard(&sha256(&buf))));
-        }
+    if let Some(manifest) = assets.manifest()
+        && let Some(loader) = manifest.snapshot().inline_loader()
+    {
+        push_script_hash(&mut hashes, &mut buf, loader);
     }
-
     hashes
 }
 
@@ -192,8 +349,10 @@ fn inject_script_hashes(csp: &str, hashes: &[String]) -> String {
         return csp.to_owned();
     }
     let suffix = hashes.join(" ");
-    let mut injected = false;
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    let mut script_src_elem_idx: Option<usize> = None;
+    let mut script_src_idx: Option<usize> = None;
+    let mut default_src_idx: Option<usize> = None;
 
     for raw in csp.split(';') {
         let trimmed = raw.trim();
@@ -201,15 +360,40 @@ fn inject_script_hashes(csp: &str, hashes: &[String]) -> String {
             continue;
         }
         let directive_name = trimmed.split_ascii_whitespace().next().unwrap_or("");
-        if directive_name.eq_ignore_ascii_case("script-src") {
-            parts.push(format!("{trimmed} {suffix}"));
-            injected = true;
-        } else {
-            parts.push(trimmed.to_owned());
+        let idx = parts.len();
+        if directive_name.eq_ignore_ascii_case("script-src-elem") && script_src_elem_idx.is_none() {
+            script_src_elem_idx = Some(idx);
+        } else if directive_name.eq_ignore_ascii_case("script-src") && script_src_idx.is_none() {
+            script_src_idx = Some(idx);
+        } else if directive_name.eq_ignore_ascii_case("default-src") && default_src_idx.is_none() {
+            default_src_idx = Some(idx);
         }
+        parts.push(trimmed.to_owned());
     }
 
-    if !injected {
+    if let Some(idx) = script_src_elem_idx.or(script_src_idx) {
+        let mut tokens = parts[idx].split_ascii_whitespace();
+        let name = tokens.next().unwrap_or("script-src");
+        let kept: Vec<&str> = tokens
+            .filter(|tok| !tok.eq_ignore_ascii_case("'none'"))
+            .collect();
+        parts[idx] = if kept.is_empty() {
+            format!("{name} {suffix}")
+        } else {
+            format!("{name} {} {suffix}", kept.join(" "))
+        };
+    } else if let Some(idx) = default_src_idx {
+        let inherited: Vec<&str> = parts[idx]
+            .split_ascii_whitespace()
+            .skip(1)
+            .filter(|tok| !tok.eq_ignore_ascii_case("'none'"))
+            .collect();
+        if inherited.is_empty() {
+            parts.push(format!("script-src {suffix}"));
+        } else {
+            parts.push(format!("script-src {} {suffix}", inherited.join(" ")));
+        }
+    } else {
         parts.push(format!("script-src 'self' {suffix}"));
     }
 

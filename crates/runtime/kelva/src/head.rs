@@ -19,44 +19,23 @@ impl HeadLink {
         Self {
             rel: rel.into(),
             href: href.into(),
-            r#as: None,
-            r#type: None,
-            crossorigin: None,
-            fetchpriority: None,
+            ..Self::default()
         }
     }
 
     pub fn preload_font(href: impl Into<String>) -> Self {
-        Self {
-            rel: "preload".to_owned(),
-            href: href.into(),
-            r#as: Some("font".to_owned()),
-            r#type: Some("font/woff2".to_owned()),
-            crossorigin: Some(String::new()),
-            fetchpriority: None,
-        }
+        Self::new("preload", href)
+            .with_as("font")
+            .with_type("font/woff2")
+            .with_crossorigin("")
     }
 
     pub fn icon(href: impl Into<String>, mime_type: impl Into<String>) -> Self {
-        Self {
-            rel: "icon".to_owned(),
-            href: href.into(),
-            r#as: None,
-            r#type: Some(mime_type.into()),
-            crossorigin: None,
-            fetchpriority: None,
-        }
+        Self::new("icon", href).with_type(mime_type)
     }
 
     pub fn preconnect(href: impl Into<String>) -> Self {
-        Self {
-            rel: "preconnect".to_owned(),
-            href: href.into(),
-            r#as: None,
-            r#type: None,
-            crossorigin: Some(String::new()),
-            fetchpriority: None,
-        }
+        Self::new("preconnect", href).with_crossorigin("")
     }
 
     #[must_use]
@@ -116,36 +95,26 @@ impl HeadLink {
     }
 
     fn write_html(&self, href: &str, out: &mut Vec<u8>) {
-        out.extend_from_slice(b"<link rel=\"");
-        write_escaped(out, &self.rel);
-        out.extend_from_slice(b"\" href=\"");
-        write_escaped(out, href);
-        out.extend_from_slice(b"\"");
+        out.extend_from_slice(b"<link");
+        write_html_attr(out, b" rel", &self.rel);
+        write_html_attr(out, b" href", href);
         if let Some(as_val) = &self.r#as {
-            out.extend_from_slice(b" as=\"");
-            write_escaped(out, as_val);
-            out.extend_from_slice(b"\"");
+            write_html_attr(out, b" as", as_val);
         }
         if let Some(ty) = &self.r#type {
-            out.extend_from_slice(b" type=\"");
-            write_escaped(out, ty);
-            out.extend_from_slice(b"\"");
+            write_html_attr(out, b" type", ty);
         }
         if let Some(co) = &self.crossorigin {
             if co.is_empty() {
                 out.extend_from_slice(b" crossorigin");
             } else {
-                out.extend_from_slice(b" crossorigin=\"");
-                write_escaped(out, co);
-                out.extend_from_slice(b"\"");
+                write_html_attr(out, b" crossorigin", co);
             }
         }
         if let Some(fp) = &self.fetchpriority {
-            out.extend_from_slice(b" fetchpriority=\"");
-            write_escaped(out, fp);
-            out.extend_from_slice(b"\"");
+            write_html_attr(out, b" fetchpriority", fp);
         }
-        out.extend_from_slice(b">");
+        out.push(b'>');
     }
 }
 
@@ -265,36 +234,6 @@ impl DocumentHead {
 
     #[must_use]
     pub fn merge_with_parent(&self, parent: &Self) -> Self {
-        let mut meta = Vec::with_capacity(parent.meta.len() + self.meta.len());
-        for (name, content) in &parent.meta {
-            if !self.meta.iter().any(|(n, _)| n == name) {
-                meta.push((name.clone(), content.clone()));
-            }
-        }
-        meta.extend(self.meta.iter().cloned());
-
-        let mut meta_properties =
-            Vec::with_capacity(parent.meta_properties.len() + self.meta_properties.len());
-        for (prop, content) in &parent.meta_properties {
-            if !self.meta_properties.iter().any(|(p, _)| p == prop) {
-                meta_properties.push((prop.clone(), content.clone()));
-            }
-        }
-        meta_properties.extend(self.meta_properties.iter().cloned());
-
-        let mut links = Vec::with_capacity(parent.links.len() + self.links.len());
-        links.extend(parent.links.iter().cloned());
-        links.extend(self.links.iter().cloned());
-
-        let mut inline_scripts =
-            Vec::with_capacity(parent.inline_scripts.len() + self.inline_scripts.len());
-        inline_scripts.extend(parent.inline_scripts.iter().cloned());
-        inline_scripts.extend(self.inline_scripts.iter().cloned());
-
-        let mut json_ld = Vec::with_capacity(parent.json_ld.len() + self.json_ld.len());
-        json_ld.extend(parent.json_ld.iter().cloned());
-        json_ld.extend(self.json_ld.iter().cloned());
-
         Self {
             lang: self.lang.clone().or_else(|| parent.lang.clone()),
             title: compose_title(self.title.as_deref(), parent.title.as_deref())
@@ -304,11 +243,11 @@ impl DocumentHead {
                 .clone()
                 .or_else(|| parent.description.clone()),
             canonical: self.canonical.clone().or_else(|| parent.canonical.clone()),
-            meta,
-            meta_properties,
-            links,
-            inline_scripts,
-            json_ld,
+            meta: merge_keyed_pairs(&parent.meta, &self.meta),
+            meta_properties: merge_keyed_pairs(&parent.meta_properties, &self.meta_properties),
+            links: concat_cloned(&parent.links, &self.links),
+            inline_scripts: concat_cloned(&parent.inline_scripts, &self.inline_scripts),
+            json_ld: concat_cloned(&parent.json_ld, &self.json_ld),
         }
     }
 
@@ -374,51 +313,21 @@ impl DocumentHead {
             out.extend_from_slice(b"\">");
         }
 
-        if let Some(def) = defaults {
-            for (name, content) in &def.meta {
-                if !self.meta.iter().any(|(n, _)| n == name) {
-                    write_meta_name(out, name, content);
-                }
-            }
+        for (name, content) in iter_merged_pairs(defaults.map(|d| d.meta.as_slice()), &self.meta) {
+            write_meta_tag(out, b"name", name, content);
         }
-        for (name, content) in &self.meta {
-            write_meta_name(out, name, content);
+        for (prop, content) in iter_merged_pairs(
+            defaults.map(|d| d.meta_properties.as_slice()),
+            &self.meta_properties,
+        ) {
+            write_meta_tag(out, b"property", prop, content);
         }
-
-        if let Some(def) = defaults {
-            for (prop, content) in &def.meta_properties {
-                if !self.meta_properties.iter().any(|(p, _)| p == prop) {
-                    write_meta_property(out, prop, content);
-                }
-            }
-        }
-        for (prop, content) in &self.meta_properties {
-            write_meta_property(out, prop, content);
-        }
-
-        if let Some(def) = defaults {
-            for link in &def.links {
-                if link.is_early_hint()
-                    && let Some(href) = resolve_href(&link.href)
-                {
-                    link.write_html(&href, out);
-                }
-            }
-        }
-        for link in &self.links {
-            if link.is_early_hint()
-                && let Some(href) = resolve_href(&link.href)
-            {
-                link.write_html(&href, out);
-            }
-        }
-
-        if let Some(def) = defaults {
-            for script in &def.inline_scripts {
-                write_inline_script(out, script);
-            }
-        }
-        for script in &self.inline_scripts {
+        write_filtered_links(defaults, &self.links, true, resolve_href, out);
+        for script in defaults
+            .iter()
+            .flat_map(|d| &d.inline_scripts)
+            .chain(&self.inline_scripts)
+        {
             write_inline_script(out, script);
         }
     }
@@ -430,30 +339,20 @@ impl DocumentHead {
         seen: &mut std::collections::HashSet<String>,
         out: &mut String,
     ) {
-        let mut push_link = |link: &HeadLink| {
-            if !link.is_early_hint() {
-                return;
+        for link in defaults
+            .iter()
+            .flat_map(|d| &d.links)
+            .chain(&self.links)
+            .filter(|l| l.is_early_hint())
+        {
+            if let Some(href) = resolve_href(&link.href)
+                && seen.insert(format!("{}:{href}", link.rel))
+            {
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                link.write_http_link(&href, out);
             }
-            let Some(href) = resolve_href(&link.href) else {
-                return;
-            };
-            let key = format!("{}:{href}", link.rel);
-            if !seen.insert(key) {
-                return;
-            }
-            if !out.is_empty() {
-                out.push_str(", ");
-            }
-            link.write_http_link(&href, out);
-        };
-
-        if let Some(def) = defaults {
-            for link in &def.links {
-                push_link(link);
-            }
-        }
-        for link in &self.links {
-            push_link(link);
         }
     }
 
@@ -463,29 +362,12 @@ impl DocumentHead {
         resolve_href: &dyn for<'a> Fn(&'a str) -> Option<Cow<'a, str>>,
         out: &mut Vec<u8>,
     ) {
-        if let Some(def) = defaults {
-            for link in &def.links {
-                if !link.is_early_hint()
-                    && let Some(href) = resolve_href(&link.href)
-                {
-                    link.write_html(&href, out);
-                }
-            }
-        }
-        for link in &self.links {
-            if !link.is_early_hint()
-                && let Some(href) = resolve_href(&link.href)
-            {
-                link.write_html(&href, out);
-            }
-        }
-
-        if let Some(def) = defaults {
-            for json in &def.json_ld {
-                write_json_ld_script(out, json);
-            }
-        }
-        for json in &self.json_ld {
+        write_filtered_links(defaults, &self.links, false, resolve_href, out);
+        for json in defaults
+            .iter()
+            .flat_map(|d| &d.json_ld)
+            .chain(&self.json_ld)
+        {
             write_json_ld_script(out, json);
         }
     }
@@ -520,13 +402,23 @@ impl DocumentHead {
             .as_deref()
             .or_else(|| defaults.and_then(|d| d.canonical.as_deref()));
 
-        if defaults.is_none() && extra_links.is_empty() {
-            let links: Vec<HeadLink> = self
-                .links
+        let mut links: Vec<HeadLink> = defaults
+            .iter()
+            .flat_map(|d| &d.links)
+            .chain(&self.links)
+            .filter(|link| !link.is_early_hint())
+            .cloned()
+            .collect();
+        for link in extra_links {
+            if !links
                 .iter()
-                .filter(|link| !link.is_early_hint())
-                .cloned()
-                .collect();
+                .any(|existing| existing.rel == link.rel && existing.href == link.href)
+            {
+                links.push(link.clone());
+            }
+        }
+
+        if defaults.is_none() {
             return build_full_head_header_value(
                 &title,
                 description,
@@ -537,51 +429,9 @@ impl DocumentHead {
                 &links,
             );
         }
-
-        let mut meta = Vec::new();
-        if let Some(def) = defaults {
-            for (name, content) in &def.meta {
-                if !self.meta.iter().any(|(n, _)| n == name) {
-                    meta.push((name.clone(), content.clone()));
-                }
-            }
-        }
-        meta.extend(self.meta.iter().cloned());
-
-        let mut meta_properties = Vec::new();
-        if let Some(def) = defaults {
-            for (prop, content) in &def.meta_properties {
-                if !self.meta_properties.iter().any(|(p, _)| p == prop) {
-                    meta_properties.push((prop.clone(), content.clone()));
-                }
-            }
-        }
-        meta_properties.extend(self.meta_properties.iter().cloned());
-
-        let mut links = Vec::new();
-        if let Some(def) = defaults {
-            links.extend(
-                def.links
-                    .iter()
-                    .filter(|link| !link.is_early_hint())
-                    .cloned(),
-            );
-        }
-        links.extend(
-            self.links
-                .iter()
-                .filter(|link| !link.is_early_hint())
-                .cloned(),
-        );
-        for link in extra_links {
-            if !links
-                .iter()
-                .any(|existing| existing.rel == link.rel && existing.href == link.href)
-            {
-                links.push(link.clone());
-            }
-        }
-
+        let def = defaults.unwrap();
+        let meta = merge_keyed_pairs(&def.meta, &self.meta);
+        let meta_properties = merge_keyed_pairs(&def.meta_properties, &self.meta_properties);
         build_full_head_header_value(
             &title,
             description,
@@ -594,20 +444,70 @@ impl DocumentHead {
     }
 }
 
-fn write_meta_name(out: &mut Vec<u8>, name: &str, content: &str) {
-    out.extend_from_slice(b"<meta name=\"");
-    write_escaped(out, name);
-    out.extend_from_slice(b"\" content=\"");
-    write_escaped(out, content);
-    out.extend_from_slice(b"\">");
+fn write_html_attr(out: &mut Vec<u8>, name: &[u8], val: &str) {
+    out.extend_from_slice(name);
+    out.extend_from_slice(b"=\"");
+    write_escaped(out, val);
+    out.push(b'"');
 }
 
-fn write_meta_property(out: &mut Vec<u8>, prop: &str, content: &str) {
-    out.extend_from_slice(b"<meta property=\"");
-    write_escaped(out, prop);
-    out.extend_from_slice(b"\" content=\"");
-    write_escaped(out, content);
-    out.extend_from_slice(b"\">");
+fn merge_keyed_pairs(
+    parent: &[(String, String)],
+    child: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(parent.len() + child.len());
+    for (k, v) in parent {
+        if !child.iter().any(|(ck, _)| ck == k) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out.extend(child.iter().cloned());
+    out
+}
+
+fn iter_merged_pairs<'a>(
+    parent: Option<&'a [(String, String)]>,
+    child: &'a [(String, String)],
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    parent
+        .into_iter()
+        .flatten()
+        .filter(move |(k, _)| !child.iter().any(|(ck, _)| ck == k))
+        .chain(child.iter())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+}
+
+fn concat_cloned<T: Clone>(a: &[T], b: &[T]) -> Vec<T> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    out
+}
+
+fn write_filtered_links(
+    defaults: Option<&DocumentHead>,
+    self_links: &[HeadLink],
+    early_hint: bool,
+    resolve_href: &dyn for<'a> Fn(&'a str) -> Option<Cow<'a, str>>,
+    out: &mut Vec<u8>,
+) {
+    for link in defaults
+        .iter()
+        .flat_map(|d| &d.links)
+        .chain(self_links)
+        .filter(|l| l.is_early_hint() == early_hint)
+    {
+        if let Some(href) = resolve_href(&link.href) {
+            link.write_html(&href, out);
+        }
+    }
+}
+
+fn write_meta_tag(out: &mut Vec<u8>, attr: &[u8], key: &str, content: &str) {
+    out.extend_from_slice(b"<meta ");
+    write_html_attr(out, attr, key);
+    write_html_attr(out, b" content", content);
+    out.push(b'>');
 }
 
 pub(crate) fn write_script_body_safe(out: &mut Vec<u8>, body: &str) {
@@ -678,6 +578,13 @@ pub fn build_head_header_value(
     build_full_head_header_value(title, description, None, None, meta, &[], &[])
 }
 
+fn write_opt_json_field(out: &mut String, key: &str, value: Option<&str>) {
+    if let Some(val) = value {
+        out.push_str(key);
+        write_ascii_json_str(out, val);
+    }
+}
+
 pub(crate) fn build_full_head_header_value(
     title: &str,
     description: Option<&str>,
@@ -690,18 +597,9 @@ pub(crate) fn build_full_head_header_value(
     let mut out = String::with_capacity(128);
     out.push_str("{\"title\":");
     write_ascii_json_str(&mut out, title);
-    if let Some(desc) = description {
-        out.push_str(",\"description\":");
-        write_ascii_json_str(&mut out, desc);
-    }
-    if let Some(lang) = lang {
-        out.push_str(",\"lang\":");
-        write_ascii_json_str(&mut out, lang);
-    }
-    if let Some(canonical) = canonical {
-        out.push_str(",\"canonical\":");
-        write_ascii_json_str(&mut out, canonical);
-    }
+    write_opt_json_field(&mut out, ",\"description\":", description);
+    write_opt_json_field(&mut out, ",\"lang\":", lang);
+    write_opt_json_field(&mut out, ",\"canonical\":", canonical);
     if !meta.is_empty() || !meta_properties.is_empty() {
         out.push_str(",\"meta\":[");
         let mut first = true;
@@ -739,22 +637,14 @@ pub(crate) fn build_full_head_header_value(
             write_ascii_json_str(&mut out, &link.rel);
             out.push_str(",\"href\":");
             write_ascii_json_str(&mut out, &link.href);
-            if let Some(as_val) = &link.r#as {
-                out.push_str(",\"as\":");
-                write_ascii_json_str(&mut out, as_val);
-            }
-            if let Some(ty) = &link.r#type {
-                out.push_str(",\"type\":");
-                write_ascii_json_str(&mut out, ty);
-            }
-            if let Some(co) = &link.crossorigin {
-                out.push_str(",\"crossorigin\":");
-                write_ascii_json_str(&mut out, co);
-            }
-            if let Some(fp) = &link.fetchpriority {
-                out.push_str(",\"fetchpriority\":");
-                write_ascii_json_str(&mut out, fp);
-            }
+            write_opt_json_field(&mut out, ",\"as\":", link.r#as.as_deref());
+            write_opt_json_field(&mut out, ",\"type\":", link.r#type.as_deref());
+            write_opt_json_field(&mut out, ",\"crossorigin\":", link.crossorigin.as_deref());
+            write_opt_json_field(
+                &mut out,
+                ",\"fetchpriority\":",
+                link.fetchpriority.as_deref(),
+            );
             out.push('}');
         }
         out.push(']');

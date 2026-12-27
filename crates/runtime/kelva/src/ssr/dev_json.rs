@@ -14,59 +14,30 @@ pub trait ToDevIrJson {
     }
 }
 
-impl ToDevIrJson for () {
-    fn write_dev_ir_json_with_handles(&self, _handles: &[&[u8]], out: &mut String) {
-        write_dev_val_null(out);
-    }
+macro_rules! impl_dev_json_val {
+    ($($ty:ty => |$v:ident, $h:ident, $out:ident| $body:expr),* $(,)?) => {
+        $(
+            impl ToDevIrJson for $ty {
+                fn write_dev_ir_json_with_handles(&self, $h: &[&[u8]], $out: &mut String) {
+                    let $v = self;
+                    $body
+                }
+            }
+        )*
+    };
 }
 
-impl ToDevIrJson for bool {
-    fn write_dev_ir_json_with_handles(&self, _handles: &[&[u8]], out: &mut String) {
-        write_dev_val_bool(out, *self);
-    }
-}
-
-impl ToDevIrJson for i32 {
-    fn write_dev_ir_json_with_handles(&self, _handles: &[&[u8]], out: &mut String) {
-        write_dev_val_i32(out, *self);
-    }
-}
-
-impl ToDevIrJson for i64 {
-    fn write_dev_ir_json_with_handles(&self, _handles: &[&[u8]], out: &mut String) {
-        write_dev_val_i64(out, *self);
-    }
-}
-
-impl ToDevIrJson for f64 {
-    fn write_dev_ir_json_with_handles(&self, _handles: &[&[u8]], out: &mut String) {
-        write_dev_val_f64(out, *self);
-    }
-}
-
-impl ToDevIrJson for str {
-    fn write_dev_ir_json_with_handles(&self, _handles: &[&[u8]], out: &mut String) {
-        write_dev_val_str(out, self);
-    }
-}
-
-impl ToDevIrJson for String {
-    fn write_dev_ir_json_with_handles(&self, _handles: &[&[u8]], out: &mut String) {
-        write_dev_val_str(out, self);
-    }
-}
-
-impl ToDevIrJson for TrustedHtml {
-    fn write_dev_ir_json_with_handles(&self, _handles: &[&[u8]], out: &mut String) {
-        write_dev_val_str(out, self.as_str());
-    }
-}
-
-impl ToDevIrJson for TaggedSlot {
-    fn write_dev_ir_json_with_handles(&self, handles: &[&[u8]], out: &mut String) {
-        write_dev_val_handle(out, *self, handles);
-    }
-}
+impl_dev_json_val!(
+    () => |_v, _h, out| write_dev_val_null(out),
+    bool => |v, _h, out| write_dev_val_bool(out, *v),
+    i32 => |v, _h, out| write_dev_val_i32(out, *v),
+    i64 => |v, _h, out| write_dev_val_i64(out, *v),
+    f64 => |v, _h, out| write_dev_val_f64(out, *v),
+    str => |v, _h, out| write_dev_val_str(out, v),
+    String => |v, _h, out| write_dev_val_str(out, v),
+    TrustedHtml => |v, _h, out| write_dev_val_str(out, v.as_str()),
+    TaggedSlot => |v, h, out| write_dev_val_handle(out, *v, h),
+);
 
 impl<T> ToDevIrJson for SealedHandle<T> {
     fn write_dev_ir_json_with_handles(&self, handles: &[&[u8]], out: &mut String) {
@@ -83,76 +54,68 @@ impl<T: ToDevIrJson> ToDevIrJson for Option<T> {
     }
 }
 
+fn write_dev_seq<'a, T: ToDevIrJson + 'a>(
+    tag: &str,
+    items: impl IntoIterator<Item = &'a T>,
+    handles: &[&[u8]],
+    out: &mut String,
+) {
+    out.push_str(tag);
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        item.write_dev_ir_json_with_handles(handles, out);
+    }
+    out.push_str("]}");
+}
+
+fn write_dev_map<'a, K: ToDevIrJson + 'a, V: ToDevIrJson + 'a>(
+    entries: impl IntoIterator<Item = (&'a K, &'a V)>,
+    handles: &[&[u8]],
+    out: &mut String,
+) {
+    out.push_str("{\"Map\":[");
+    for (idx, (k, v)) in entries.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        k.write_dev_ir_json_with_handles(handles, out);
+        out.push(',');
+        v.write_dev_ir_json_with_handles(handles, out);
+        out.push(']');
+    }
+    out.push_str("]}");
+}
+
 impl<T: ToDevIrJson> ToDevIrJson for Vec<T> {
     fn write_dev_ir_json_with_handles(&self, handles: &[&[u8]], out: &mut String) {
-        out.push_str("{\"List\":[");
-        for (idx, item) in self.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            item.write_dev_ir_json_with_handles(handles, out);
-        }
-        out.push_str("]}");
+        write_dev_seq("{\"List\":[", self, handles, out);
     }
 }
 
 impl<K: ToDevIrJson, V: ToDevIrJson> ToDevIrJson for BTreeMap<K, V> {
     fn write_dev_ir_json_with_handles(&self, handles: &[&[u8]], out: &mut String) {
-        out.push_str("{\"Map\":[");
-        for (idx, (k, v)) in self.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push('[');
-            k.write_dev_ir_json_with_handles(handles, out);
-            out.push(',');
-            v.write_dev_ir_json_with_handles(handles, out);
-            out.push(']');
-        }
-        out.push_str("]}");
+        write_dev_map(self, handles, out);
     }
 }
 
 impl<K: ToDevIrJson, V: ToDevIrJson, S> ToDevIrJson for HashMap<K, V, S> {
     fn write_dev_ir_json_with_handles(&self, handles: &[&[u8]], out: &mut String) {
-        out.push_str("{\"Map\":[");
-        for (idx, (k, v)) in self.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push('[');
-            k.write_dev_ir_json_with_handles(handles, out);
-            out.push(',');
-            v.write_dev_ir_json_with_handles(handles, out);
-            out.push(']');
-        }
-        out.push_str("]}");
+        write_dev_map(self, handles, out);
     }
 }
 
 impl<T: ToDevIrJson> ToDevIrJson for BTreeSet<T> {
     fn write_dev_ir_json_with_handles(&self, handles: &[&[u8]], out: &mut String) {
-        out.push_str("{\"Set\":[");
-        for (idx, item) in self.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            item.write_dev_ir_json_with_handles(handles, out);
-        }
-        out.push_str("]}");
+        write_dev_seq("{\"Set\":[", self, handles, out);
     }
 }
 
 impl<T: ToDevIrJson, S> ToDevIrJson for HashSet<T, S> {
     fn write_dev_ir_json_with_handles(&self, handles: &[&[u8]], out: &mut String) {
-        out.push_str("{\"Set\":[");
-        for (idx, item) in self.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            item.write_dev_ir_json_with_handles(handles, out);
-        }
-        out.push_str("]}");
+        write_dev_seq("{\"Set\":[", self, handles, out);
     }
 }
 

@@ -144,16 +144,19 @@ impl SsrContext {
         self.frame_id
     }
 
+    fn new_kbp_with_handles(&self, frame_id: u16) -> KbpBuilder {
+        let mut kbp = KbpBuilder::new(frame_id, self.build_hash());
+        for (mode, blob) in &self.sealed_handles {
+            kbp.push_handle(*mode, blob);
+        }
+        kbp
+    }
+
     pub fn set_frame_id(&mut self, frame_id: u16) {
         if self.frame_id != frame_id {
-            let build_hash = self.build_hash();
             self.frame_id = frame_id;
             self.next_local_node_id = 0;
-            let mut kbp = KbpBuilder::new(frame_id, build_hash);
-            for (mode, blob) in &self.sealed_handles {
-                kbp.push_handle(*mode, blob);
-            }
-            self.kbp = kbp;
+            self.kbp = self.new_kbp_with_handles(frame_id);
         }
     }
 
@@ -161,11 +164,7 @@ impl SsrContext {
         if self.frame_id == frame_id {
             return f(self);
         }
-        let build_hash = self.build_hash();
-        let mut child_kbp = KbpBuilder::new(frame_id, build_hash);
-        for (mode, blob) in &self.sealed_handles {
-            child_kbp.push_handle(*mode, blob);
-        }
+        let child_kbp = self.new_kbp_with_handles(frame_id);
         let prev = SavedFrame {
             frame_id: self.frame_id,
             next_local_node_id: self.next_local_node_id,
@@ -331,16 +330,8 @@ impl SsrContext {
     }
 
     pub fn write_kbp_script_tag(&mut self) {
-        let frames = self.drain_sorted_frames();
-        for (fid, kbp) in frames {
-            if kbp.is_empty() {
-                continue;
-            }
-            self.write_raw(b"<script type=\"application/x-kelva-b85\" data-kv-delta=\"");
-            self.write_u32(u32::from(fid));
-            self.write_raw(b"\">");
-            kbp.into_kelva_b85_into(&mut self.html_buf);
-            self.write_raw(b"</script><!--/kv-->");
+        for (fid, kbp) in self.drain_sorted_frames() {
+            write_b85_delta_script(&mut self.html_buf, fid, kbp, b"</script><!--/kv-->");
         }
     }
 
@@ -355,14 +346,7 @@ impl SsrContext {
         let frames = self.drain_sorted_frames();
         let mut out = Vec::with_capacity(body_html.len() + 160);
         for (fid, kbp) in frames {
-            if kbp.is_empty() {
-                continue;
-            }
-            out.extend_from_slice(b"<script type=\"application/x-kelva-b85\" data-kv-delta=\"");
-            format::write_u32(&mut out, u32::from(fid));
-            out.extend_from_slice(b"\">");
-            kbp.into_kelva_b85_into(&mut out);
-            out.extend_from_slice(b"</script>");
+            write_b85_delta_script(&mut out, fid, kbp, b"</script>");
         }
         out.extend_from_slice(b"<template data-kv-replace=\"");
         format::write_u32(&mut out, u32::from(slot_id));
@@ -377,9 +361,13 @@ impl SsrContext {
     }
 
     #[cfg(feature = "http")]
-    pub fn take_stream_chunks(&mut self, include_stream_end: bool) -> Bytes {
+    fn take_stream_with_kind(
+        &mut self,
+        kind: StreamChunkKind,
+        frame_id: u16,
+        include_stream_end: bool,
+    ) -> Bytes {
         let html = mem::take(&mut self.html_buf);
-        let shell_frame_id = self.frame_id;
         let frames: Vec<(u16, Vec<u8>)> = self
             .drain_sorted_frames()
             .into_iter()
@@ -395,13 +383,7 @@ impl SsrContext {
             0
         };
         let mut out = Vec::with_capacity(padded_chunk_len(html.len()) + frames_len + end_len);
-        write_chunk(
-            &mut out,
-            StreamChunkKind::HtmlShell,
-            0,
-            shell_frame_id,
-            &html,
-        );
+        write_chunk(&mut out, kind, 0, frame_id, &html);
         for (fid, kbp_frame) in &frames {
             write_chunk(&mut out, StreamChunkKind::KbpFrame, 0, *fid, kbp_frame);
         }
@@ -409,6 +391,12 @@ impl SsrContext {
             write_chunk(&mut out, StreamChunkKind::StreamEnd, 0, 0, &[]);
         }
         Bytes::from(out)
+    }
+
+    #[cfg(feature = "http")]
+    pub fn take_stream_chunks(&mut self, include_stream_end: bool) -> Bytes {
+        let fid = self.frame_id;
+        self.take_stream_with_kind(StreamChunkKind::HtmlShell, fid, include_stream_end)
     }
 
     #[cfg(feature = "http")]
@@ -446,23 +434,19 @@ impl SsrContext {
 
     #[cfg(feature = "http")]
     pub fn take_async_delta_stream(&mut self, slot_id: u16) -> Bytes {
-        let html = mem::take(&mut self.html_buf);
-        let frames: Vec<(u16, Vec<u8>)> = self
-            .drain_sorted_frames()
-            .into_iter()
-            .map(|(fid, kbp)| (fid, kbp.into_bytes()))
-            .collect();
-        let frames_len: usize = frames
-            .iter()
-            .map(|(_, bytes)| padded_chunk_len(bytes.len()))
-            .sum();
-        let mut out = Vec::with_capacity(padded_chunk_len(html.len()) + frames_len);
-        write_chunk(&mut out, StreamChunkKind::AsyncHtmlSwap, 0, slot_id, &html);
-        for (fid, kbp_frame) in &frames {
-            write_chunk(&mut out, StreamChunkKind::KbpFrame, 0, *fid, kbp_frame);
-        }
-        Bytes::from(out)
+        self.take_stream_with_kind(StreamChunkKind::AsyncHtmlSwap, slot_id, false)
     }
+}
+
+fn write_b85_delta_script(out: &mut Vec<u8>, fid: u16, kbp: KbpBuilder, suffix: &[u8]) {
+    if kbp.is_empty() {
+        return;
+    }
+    out.extend_from_slice(b"<script type=\"application/x-kelva-b85\" data-kv-delta=\"");
+    format::write_u32(out, u32::from(fid));
+    out.extend_from_slice(b"\">");
+    kbp.into_kelva_b85_into(out);
+    out.extend_from_slice(suffix);
 }
 
 #[cfg(feature = "http")]

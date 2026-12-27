@@ -107,33 +107,26 @@ impl ParsedManifest {
             return Some(mapped.as_str());
         }
         let logical = match trimmed {
-            "loader.js" | "loader" => Some("loader"),
-            "nav.js" | "nav" => Some("nav"),
-            "prefetch.js" | "prefetch" => Some("prefetch"),
-            "prefetch-worker.js" | "prefetchWorker" => Some("prefetchWorker"),
-            "prefetch-sw.js" | "prefetchSw" => Some("prefetchSw"),
-            "style.css" | "style" => Some("style"),
+            "loader.js" | "loader" => Some(("loader", self.loader.as_deref())),
+            "nav.js" | "nav" => Some(("nav", self.nav.as_deref())),
+            "prefetch.js" | "prefetch" => Some(("prefetch", self.prefetch.as_deref())),
+            "prefetch-worker.js" | "prefetchWorker" => {
+                Some(("prefetchWorker", self.prefetch_worker.as_deref()))
+            }
+            "prefetch-sw.js" | "prefetchSw" => Some(("prefetchSw", self.prefetch_sw.as_deref())),
+            "style.css" | "style" | "global.css" => Some(("style", self.style.as_deref())),
             _ => None,
         };
-        if let Some(key) = logical {
-            if let Some(mapped) = self.entries.get(key) {
-                return Some(mapped.as_str());
-            }
-            match key {
-                "loader" => return self.loader.as_deref(),
-                "nav" => return self.nav.as_deref(),
-                "prefetch" => return self.prefetch.as_deref(),
-                "prefetchWorker" => return self.prefetch_worker.as_deref(),
-                "prefetchSw" => return self.prefetch_sw.as_deref(),
-                "style" => return self.style.as_deref(),
-                _ => {}
-            }
+        if let Some((key, fallback)) = logical {
+            return self.entries.get(key).map(String::as_str).or(fallback);
         }
-        if let Some(mapped) = self.assets.get(trimmed) {
-            return Some(mapped.as_str());
-        }
-        let chunk_key = trimmed.strip_suffix(".js").unwrap_or(trimmed);
-        self.chunks.get(chunk_key).map(String::as_str)
+        self.assets
+            .get(trimmed)
+            .or_else(|| {
+                self.chunks
+                    .get(trimmed.strip_suffix(".js").unwrap_or(trimmed))
+            })
+            .map(String::as_str)
     }
 
     pub(crate) fn route_stylesheets(&self, route_path: &str) -> Option<&[String]> {
@@ -357,39 +350,9 @@ pub(crate) fn build_head_assets(
     }
 
     let crossorigin = assets.config.crossorigin_attr();
-    let inline_loader = snap
-        .and_then(|m| m.inline_loader.as_deref())
-        .filter(|s| !s.is_empty());
+    let inline_loader = snap.and_then(ParsedManifest::inline_loader);
     let mut preloaded_urls = HashSet::new();
-
-    let loader_url = if inline_loader.is_none() {
-        let url = resolve_url(assets.loader);
-        preloaded_urls.insert(url.clone());
-
-        html.extend_from_slice(b"<link rel=\"modulepreload\" href=\"");
-        write_escaped(&mut html, &url);
-        html.extend_from_slice(b"\"");
-        html.extend_from_slice(crossorigin.as_bytes());
-        html.extend_from_slice(b">");
-        Some(url)
-    } else {
-        None
-    };
-
-    if let Some(manifest) = snap {
-        for rel in manifest.route_preloads_with_hash(assets.route_path, assets.build_hash) {
-            let href = assets.config.url_for(&rel);
-            if preloaded_urls.insert(href.clone()) {
-                html.extend_from_slice(b"<link rel=\"modulepreload\" href=\"");
-                write_escaped(&mut html, &href);
-                html.extend_from_slice(b"\"");
-                html.extend_from_slice(crossorigin.as_bytes());
-                html.extend_from_slice(b">");
-            }
-        }
-    }
-    for spec in assets.preloads {
-        let href = resolve_url(spec);
+    let mut emit_preload = |href: String| {
         if preloaded_urls.insert(href.clone()) {
             html.extend_from_slice(b"<link rel=\"modulepreload\" href=\"");
             write_escaped(&mut html, &href);
@@ -397,14 +360,26 @@ pub(crate) fn build_head_assets(
             html.extend_from_slice(crossorigin.as_bytes());
             html.extend_from_slice(b">");
         }
+    };
+
+    let loader_url = inline_loader.is_none().then(|| {
+        let url = resolve_url(assets.loader);
+        emit_preload(url.clone());
+        url
+    });
+    if let Some(manifest) = snap {
+        for rel in manifest.route_preloads_with_hash(assets.route_path, assets.build_hash) {
+            emit_preload(assets.config.url_for(&rel));
+        }
+    }
+    for spec in assets.preloads {
+        emit_preload(resolve_url(spec));
     }
 
     let nav_url = assets.nav.and_then(|spec| {
         if let Some(manifest) = snap
             && manifest.is_loaded()
-            && !spec.starts_with("http://")
-            && !spec.starts_with("https://")
-            && !spec.starts_with("//")
+            && !is_external_url(spec)
             && manifest.resolve_entry(spec).is_none()
         {
             return None;
@@ -412,8 +387,14 @@ pub(crate) fn build_head_assets(
         Some(resolve_url(spec))
     });
 
-    if let Some(code) = inline_loader {
-        html.extend_from_slice(b"<script type=\"module\" data-kv-base=\"");
+    if inline_loader.is_some() || loader_url.is_some() {
+        html.extend_from_slice(b"<script type=\"module\"");
+        if let Some(ref url) = loader_url {
+            html.extend_from_slice(b" src=\"");
+            write_escaped(&mut html, url);
+            html.extend_from_slice(b"\"");
+        }
+        html.extend_from_slice(b" data-kv-base=\"");
         write_escaped(&mut html, assets.config.asset_base());
         html.extend_from_slice(b"\" data-kv-hash=\"");
         kelva_kbp::format::write_u32(&mut html, assets.build_hash);
@@ -428,29 +409,14 @@ pub(crate) fn build_head_assets(
             write_escaped(&mut html, url);
             html.extend_from_slice(b"\"");
         }
-        html.extend_from_slice(b">");
-        write_script_body_safe(&mut html, code);
-        html.extend_from_slice(b"</script>");
-    } else if let Some(ref loader_url) = loader_url {
-        html.extend_from_slice(b"<script type=\"module\" src=\"");
-        write_escaped(&mut html, loader_url);
-        html.extend_from_slice(b"\" data-kv-base=\"");
-        write_escaped(&mut html, assets.config.asset_base());
-        html.extend_from_slice(b"\" data-kv-hash=\"");
-        kelva_kbp::format::write_u32(&mut html, assets.build_hash);
-        html.extend_from_slice(b"\"");
-        if !assets.events.is_empty() {
-            html.extend_from_slice(b" data-kv-ev=\"");
-            write_escaped(&mut html, assets.events);
-            html.extend_from_slice(b"\"");
+        if let Some(code) = inline_loader {
+            html.extend_from_slice(b">");
+            write_script_body_safe(&mut html, code);
+            html.extend_from_slice(b"</script>");
+        } else {
+            html.extend_from_slice(crossorigin.as_bytes());
+            html.extend_from_slice(b" async></script>");
         }
-        if let Some(ref url) = nav_url {
-            html.extend_from_slice(b" data-kv-nav=\"");
-            write_escaped(&mut html, url);
-            html.extend_from_slice(b"\"");
-        }
-        html.extend_from_slice(crossorigin.as_bytes());
-        html.extend_from_slice(b" async></script>");
     }
 
     if let Some(prefetch) = assets.prefetch {
@@ -465,17 +431,19 @@ pub(crate) fn build_head_assets(
     html
 }
 
+fn is_external_url(spec: &str) -> bool {
+    spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with("//")
+}
+
 pub(crate) fn resolve_asset_url_with_snapshot(
     config: &AssetConfig,
     snap: Option<&ParsedManifest>,
     spec: &str,
 ) -> String {
-    if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with("//") {
+    if is_external_url(spec) {
         return spec.to_owned();
     }
-    if let Some(manifest) = snap
-        && let Some(resolved) = manifest.resolve_entry(spec)
-    {
+    if let Some(resolved) = snap.and_then(|m| m.resolve_entry(spec)) {
         return config.url_for(resolved);
     }
     config.url_for(spec)

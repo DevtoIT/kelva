@@ -49,67 +49,36 @@ impl DynamicAttrValue for bool {
     }
 }
 
-impl DynamicAttrValue for str {
-    fn write_dynamic_attr(&self, ctx: &mut SsrContext, name: &str) {
-        ctx.write_raw(b" ");
-        ctx.write_raw(name.as_bytes());
-        ctx.write_raw(b"=\"");
-        ctx.write_escaped(self);
-        ctx.write_raw(b"\"");
-    }
+fn write_quoted_attr(ctx: &mut SsrContext, name: &str, write_val: impl FnOnce(&mut SsrContext)) {
+    ctx.write_raw(b" ");
+    ctx.write_raw(name.as_bytes());
+    ctx.write_raw(b"=\"");
+    write_val(ctx);
+    ctx.write_raw(b"\"");
 }
 
-impl DynamicAttrValue for String {
-    fn write_dynamic_attr(&self, ctx: &mut SsrContext, name: &str) {
-        self.as_str().write_dynamic_attr(ctx, name);
-    }
+macro_rules! impl_quoted_dynamic_attr {
+    ($($ty:ty => |$v:ident, $ctx:ident| $body:expr),* $(,)?) => {
+        $(
+            impl DynamicAttrValue for $ty {
+                fn write_dynamic_attr(&self, $ctx: &mut SsrContext, name: &str) {
+                    let $v = self;
+                    write_quoted_attr($ctx, name, |$ctx| $body);
+                }
+            }
+        )*
+    };
 }
 
-impl DynamicAttrValue for TrustedHtml {
-    fn write_dynamic_attr(&self, ctx: &mut SsrContext, name: &str) {
-        self.as_str().write_dynamic_attr(ctx, name);
-    }
-}
-
-impl DynamicAttrValue for i32 {
-    fn write_dynamic_attr(&self, ctx: &mut SsrContext, name: &str) {
-        ctx.write_raw(b" ");
-        ctx.write_raw(name.as_bytes());
-        ctx.write_raw(b"=\"");
-        ctx.write_i32(*self);
-        ctx.write_raw(b"\"");
-    }
-}
-
-impl DynamicAttrValue for i64 {
-    fn write_dynamic_attr(&self, ctx: &mut SsrContext, name: &str) {
-        ctx.write_raw(b" ");
-        ctx.write_raw(name.as_bytes());
-        ctx.write_raw(b"=\"");
-        ctx.write_i64(*self);
-        ctx.write_raw(b"\"");
-    }
-}
-
-impl DynamicAttrValue for u32 {
-    fn write_dynamic_attr(&self, ctx: &mut SsrContext, name: &str) {
-        ctx.write_raw(b" ");
-        ctx.write_raw(name.as_bytes());
-        ctx.write_raw(b"=\"");
-        ctx.write_u32(*self);
-        ctx.write_raw(b"\"");
-    }
-}
-
-impl DynamicAttrValue for f64 {
-    fn write_dynamic_attr(&self, ctx: &mut SsrContext, name: &str) {
-        ctx.write_raw(b" ");
-        ctx.write_raw(name.as_bytes());
-        ctx.write_raw(b"=\"");
-        ctx.write_f64(*self);
-        ctx.write_raw(b"\"");
-    }
-}
+impl_quoted_dynamic_attr!(
+    str => |v, ctx| ctx.write_escaped(v),
+    String => |v, ctx| ctx.write_escaped(v),
+    TrustedHtml => |v, ctx| ctx.write_escaped(v.as_str()),
+    i32 => |v, ctx| ctx.write_i32(*v),
+    i64 => |v, ctx| ctx.write_i64(*v),
+    u32 => |v, ctx| ctx.write_u32(*v),
+    f64 => |v, ctx| ctx.write_f64(*v),
+);
 
 impl<T: DynamicAttrValue> DynamicAttrValue for Option<T> {
     fn write_dynamic_attr(&self, ctx: &mut SsrContext, name: &str) {
@@ -211,23 +180,13 @@ pub fn js_to_number(s: &str) -> f64 {
         "-Infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        return parse_unsigned_radix(hex, 16);
-    }
-    if let Some(bin) = trimmed
-        .strip_prefix("0b")
-        .or_else(|| trimmed.strip_prefix("0B"))
-    {
-        return parse_unsigned_radix(bin, 2);
-    }
-    if let Some(oct) = trimmed
-        .strip_prefix("0o")
-        .or_else(|| trimmed.strip_prefix("0O"))
-    {
-        return parse_unsigned_radix(oct, 8);
+    for (lo, hi, radix) in [("0x", "0X", 16), ("0b", "0B", 2), ("0o", "0O", 8)] {
+        if let Some(digits) = trimmed
+            .strip_prefix(lo)
+            .or_else(|| trimmed.strip_prefix(hi))
+        {
+            return parse_unsigned_radix(digits, radix);
+        }
     }
     trimmed
         .parse::<f64>()

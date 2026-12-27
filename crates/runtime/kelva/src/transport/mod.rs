@@ -23,13 +23,13 @@ pub use cookie::{
     is_stream_request, parse_layouts_header, resolve_client_id, resolve_swap_depth,
 };
 pub use dev::{dev_props_json_response, is_dev_props_request};
+pub use dispatch::{
+    CatchUnwindFuture, DocumentAssets, RouteMeta, catch_unwind_future, finalize_route_response,
+    route_error_response, run_after_guard_route, run_after_guard_streaming_route,
+    run_immediate_head_route, write_document_head,
+};
 #[cfg(any(debug_assertions, feature = "dev-json"))]
 pub use dispatch::{DevPropsMeta, run_dev_props_route};
-pub use dispatch::{
-    DocumentAssets, RouteMeta, finalize_route_response, route_error_response,
-    run_after_guard_route, run_after_guard_streaming_route, run_immediate_head_route,
-    write_document_head,
-};
 pub use manifest::AssetManifest;
 pub use response::{
     CONTENT_TYPE_HTML, CONTENT_TYPE_KELVA_RPC, CONTENT_TYPE_KELVA_STREAM, CONTENT_TYPE_TEXT,
@@ -46,7 +46,7 @@ pub use rpc::{
     DEFAULT_MAX_RPC_BODY_BYTES, DEFAULT_RPC_BODY_TIMEOUT_SECS, RpcConfig, RpcDispatchError,
     consume_rpc_budget, dispatch_rpc,
 };
-pub use security::SecurityHeaders;
+pub use security::{CompiledSecurityHeaders, RouteCspHashes, SecurityHeaders};
 pub use static_files::{
     StaticDir, serve_dir_for_method_async, serve_dir_for_method_with_headers_async, serve_embedded,
     serve_embedded_for_method, serve_embedded_root_with_headers, serve_embedded_with_headers,

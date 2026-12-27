@@ -1,15 +1,24 @@
+use std::any::Any;
 use std::borrow::Cow;
+use std::fmt;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::header::{self, HeaderName};
 use http::{HeaderMap, HeaderValue, Response, StatusCode, Uri};
 use kelva_kbp::HandleCodec;
+use kelva_kbp::stream::{encode_boundary_error, encode_stream_end};
 use tokio::sync::mpsc;
 
 use crate::assets::AssetConfig;
-use crate::context::PageContext;
+use crate::context::{
+    PageContext, current_incoming_extensions, current_incoming_peer_addr,
+    with_incoming_request_scope_shared,
+};
 use crate::error::{Error, Result};
 use crate::head::{DocumentHead, HeadLink, RouteOutput, resolve_title};
 use crate::ssr::SsrContext;
@@ -23,6 +32,7 @@ use crate::transport::response::{
     apply_extra_headers, redirect_response, status_text_response, stream_response_with_cache,
     title_header_value,
 };
+use crate::transport::security::{RouteCspHashes, SecurityHeaders};
 
 #[cfg(any(debug_assertions, feature = "dev-json"))]
 use std::fmt::Write as _;
@@ -35,6 +45,52 @@ use crate::ssr::dev_json::{ToDevIrJson, write_dev_json_str};
 
 #[cfg(any(debug_assertions, feature = "dev-json"))]
 use crate::transport::dev::dev_props_json_response;
+
+pub struct CatchUnwindFuture<F> {
+    inner: Option<Pin<Box<F>>>,
+}
+
+impl<F> fmt::Debug for CatchUnwindFuture<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatchUnwindFuture")
+            .field("active", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl<F: Future> CatchUnwindFuture<F> {
+    pub fn new(fut: F) -> Self {
+        Self {
+            inner: Some(Box::pin(fut)),
+        }
+    }
+}
+
+impl<F: Future> Future for CatchUnwindFuture<F> {
+    type Output = std::result::Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(mut fut) = this.inner.take() else {
+            return Poll::Pending;
+        };
+        match catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Ok(Poll::Pending) => {
+                this.inner = Some(fut);
+                Poll::Pending
+            }
+            Err(payload) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(fut)));
+                Poll::Ready(Err(payload))
+            }
+        }
+    }
+}
+
+pub fn catch_unwind_future<F: Future>(f: F) -> CatchUnwindFuture<F> {
+    CatchUnwindFuture::new(f)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DocumentAssets<'a> {
@@ -50,6 +106,21 @@ pub struct DocumentAssets<'a> {
     pub preloads: &'a [&'a str],
 }
 
+fn resolve_head_link_href<'a>(
+    assets: &AssetConfig,
+    snap: Option<&super::manifest::ParsedManifest>,
+    href: &'a str,
+) -> Option<Cow<'a, str>> {
+    if href.starts_with('/')
+        || href.starts_with("http://")
+        || href.starts_with("https://")
+        || href.starts_with("//")
+    {
+        return Some(Cow::Borrowed(href));
+    }
+    Some(Cow::Owned(assets.url_for(snap?.resolve_entry(href)?)))
+}
+
 pub fn write_document_head(
     ctx: &mut SsrContext,
     default_title: &str,
@@ -62,17 +133,8 @@ pub fn write_document_head(
         .config
         .manifest()
         .map(super::manifest::AssetManifest::snapshot);
-    let resolve_link_href: &dyn for<'a> Fn(&'a str) -> Option<Cow<'a, str>> = &|href| {
-        if href.starts_with('/')
-            || href.starts_with("http://")
-            || href.starts_with("https://")
-            || href.starts_with("//")
-        {
-            return Some(Cow::Borrowed(href));
-        }
-        let resolved = snap.as_deref()?.resolve_entry(href)?;
-        Some(Cow::Owned(assets.config.url_for(resolved)))
-    };
+    let resolve_link_href: &dyn for<'a> Fn(&'a str) -> Option<Cow<'a, str>> =
+        &|href| resolve_head_link_href(assets.config, snap.as_deref(), href);
 
     let lang = head
         .and_then(|h| h.lang.as_deref())
@@ -151,6 +213,7 @@ struct RouteResponseParts<'a> {
     cache_control: Option<&'a str>,
     cache_ttl_secs: Option<u32>,
     uses_handles: bool,
+    inline_script_hashes: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +241,7 @@ pub fn finalize_route_response(
         cache_control: None,
         cache_ttl_secs: None,
         uses_handles: false,
+        inline_script_hashes: Vec::new(),
     })
 }
 
@@ -194,6 +258,10 @@ fn finalize_route_response_parts(parts: RouteResponseParts<'_>) -> Response<SsrS
     );
     *resp.status_mut() = parts.status;
     apply_extra_headers(resp.headers_mut(), parts.extra_headers);
+    if !parts.inline_script_hashes.is_empty() {
+        resp.extensions_mut()
+            .insert(RouteCspHashes(parts.inline_script_hashes));
+    }
     if let Some(layout) = parts.layout_header {
         resp.headers_mut().insert(
             HeaderName::from_static(LAYOUT_RESPONSE_HEADER),
@@ -226,7 +294,20 @@ fn finalize_route_response_parts(parts: RouteResponseParts<'_>) -> Response<SsrS
             resp.headers_mut()
                 .insert(HeaderName::from_static(HEAD_RESPONSE_HEADER), head_val);
         }
-        if !has_set_cookie && let Some(ttl) = parts.cache_ttl_secs {
+        let cc_forbids_cache = resp
+            .headers()
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .any(|dir| {
+                let name = dir.split('=').next().unwrap_or("").trim();
+                name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache")
+            });
+        if !no_store
+            && !cc_forbids_cache
+            && let Some(ttl) = parts.cache_ttl_secs
+        {
             resp.headers_mut().insert(
                 HeaderName::from_static(CACHE_TTL_RESPONSE_HEADER),
                 HeaderValue::from(ttl),
@@ -234,6 +315,23 @@ fn finalize_route_response_parts(parts: RouteResponseParts<'_>) -> Response<SsrS
         }
     }
     resp
+}
+
+fn compute_route_script_hashes(
+    is_stream: bool,
+    head: Option<&DocumentHead>,
+    static_head: Option<&DocumentHead>,
+) -> Vec<String> {
+    if is_stream {
+        return Vec::new();
+    }
+    let Some(effective) = head.or(static_head) else {
+        return Vec::new();
+    };
+    if effective.inline_scripts.is_empty() {
+        return Vec::new();
+    }
+    SecurityHeaders::hash_inline_scripts(&effective.inline_scripts)
 }
 
 fn compute_head_header(meta: &RouteMeta<'_>, head: Option<&DocumentHead>) -> Option<HeaderValue> {
@@ -252,17 +350,8 @@ fn compute_link_header(meta: &RouteMeta<'_>, head: Option<&DocumentHead>) -> Opt
     let snap = assets
         .manifest()
         .map(super::manifest::AssetManifest::snapshot);
-    let resolve_link_href: &dyn for<'a> Fn(&'a str) -> Option<Cow<'a, str>> = &|href| {
-        if href.starts_with('/')
-            || href.starts_with("http://")
-            || href.starts_with("https://")
-            || href.starts_with("//")
-        {
-            return Some(Cow::Borrowed(href));
-        }
-        let resolved = snap.as_deref()?.resolve_entry(href)?;
-        Some(Cow::Owned(assets.url_for(resolved)))
-    };
+    let resolve_link_href: &dyn for<'a> Fn(&'a str) -> Option<Cow<'a, str>> =
+        &|href| resolve_head_link_href(assets, snap.as_deref(), href);
 
     let mut out = String::new();
     let mut seen = std::collections::HashSet::new();
@@ -281,19 +370,16 @@ fn compute_link_header(meta: &RouteMeta<'_>, head: Option<&DocumentHead>) -> Opt
     }
 
     let empty = DocumentHead::default();
-    let effective = head.unwrap_or(&empty);
-    effective.write_early_hint_links_with_defaults(
+    head.unwrap_or(&empty).write_early_hint_links_with_defaults(
         default_head,
         resolve_link_href,
         &mut seen,
         &mut out,
     );
 
-    if out.is_empty() {
-        None
-    } else {
-        HeaderValue::from_str(&out).ok()
-    }
+    (!out.is_empty())
+        .then(|| HeaderValue::from_str(&out).ok())
+        .flatten()
 }
 
 fn compute_head_header_parts(
@@ -332,6 +418,76 @@ fn compute_head_header_parts(
         default_description,
         &route_stylesheet_links,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_route_render(
+    meta: &RouteMeta<'_>,
+    is_stream: bool,
+    body: SsrStreamBody,
+    set_cookie: Option<HeaderValue>,
+    extra_headers: HeaderMap,
+    head: Option<&DocumentHead>,
+    status: Option<StatusCode>,
+    swap_depth: usize,
+) -> Response<SsrStreamBody> {
+    let default_head = meta.assets.and_then(AssetConfig::default_head);
+    let effective_head = head.or(meta.static_head);
+    let resolved_title = resolve_title(
+        effective_head.and_then(|h| h.title.as_deref()),
+        default_head,
+        meta.default_title,
+    );
+    let resolved_status = status.unwrap_or(if meta.not_found {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    });
+    finalize_route_response_parts(RouteResponseParts {
+        is_stream,
+        body,
+        set_cookie,
+        extra_headers,
+        status: resolved_status,
+        layout_header: meta.layout_header,
+        title: Some(resolved_title.as_ref()),
+        head_header: is_stream
+            .then(|| compute_head_header(meta, effective_head))
+            .flatten(),
+        link_header: (!is_stream)
+            .then(|| compute_link_header(meta, effective_head))
+            .flatten(),
+        swap_depth: is_stream.then_some(swap_depth),
+        events: meta.events,
+        cache_control: meta.cache_control,
+        cache_ttl_secs: meta.cache_ttl_secs,
+        uses_handles: meta.uses_handles,
+        inline_script_hashes: compute_route_script_hashes(is_stream, head, meta.static_head),
+    })
+}
+
+fn spawn_stream_task(
+    peer_addr: Option<std::net::SocketAddr>,
+    incoming_extensions: Arc<http::Extensions>,
+    frame_id: u16,
+    is_stream: bool,
+    err_tx: mpsc::Sender<Bytes>,
+    fut: impl Future<Output = ()> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let res = with_incoming_request_scope_shared(
+            peer_addr,
+            incoming_extensions,
+            catch_unwind_future(fut),
+        )
+        .await;
+        if res.is_err() && is_stream {
+            let _ = err_tx
+                .send(encode_boundary_error(frame_id, "Internal Server Error"))
+                .await;
+            let _ = err_tx.send(encode_stream_end()).await;
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,54 +542,26 @@ where
             headers,
         }) => {
             apply_extra_headers(&mut extra_headers, headers);
-            let default_head = meta.assets.and_then(AssetConfig::default_head);
-            let resolved_title = resolve_title(
-                head.as_ref().and_then(|h| h.title.as_deref()),
-                default_head,
-                meta.default_title,
-            );
-            let head_header = if is_stream {
-                compute_head_header(&meta, head.as_ref())
-            } else {
-                None
-            };
-            let link_header = if is_stream {
-                None
-            } else {
-                compute_link_header(&meta, head.as_ref())
-            };
-            let resolved_status = status.unwrap_or(if meta.not_found {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::OK
-            });
-
+            let effective_head = head.as_ref().or(meta.static_head);
             if !is_stream {
                 write_head(
                     &mut ctx,
                     meta.default_title,
                     meta.default_description,
-                    head.as_ref(),
+                    effective_head,
                 );
             }
             let body = build_body(ctx, props, is_stream, swap_depth);
-
-            finalize_route_response_parts(RouteResponseParts {
+            finish_route_render(
+                &meta,
                 is_stream,
                 body,
-                set_cookie: client.set_cookie,
+                client.set_cookie,
                 extra_headers,
-                status: resolved_status,
-                layout_header: meta.layout_header,
-                title: Some(resolved_title.as_ref()),
-                head_header,
-                link_header,
-                swap_depth: is_stream.then_some(swap_depth),
-                events: meta.events,
-                cache_control: meta.cache_control,
-                cache_ttl_secs: meta.cache_ttl_secs,
-                uses_handles: meta.uses_handles,
-            })
+                head.as_ref(),
+                status,
+                swap_depth,
+            )
         }
     }
 }
@@ -498,6 +626,9 @@ where
     RFut: Future<Output = ()> + Send + 'static,
 {
     let channel_capacity = meta.channel_capacity.max(8);
+    let peer_addr = current_incoming_peer_addr();
+    let incoming_extensions =
+        current_incoming_extensions().unwrap_or_else(|| Arc::new(http::Extensions::new()));
     run_after_guard_inner(
         meta,
         req_headers,
@@ -509,7 +640,17 @@ where
         load,
         |ctx, props, is_stream, swap_depth| {
             let (tx, body) = SsrStreamBody::channel(channel_capacity);
-            tokio::spawn(render_async(ctx, props, is_stream, swap_depth, tx));
+            let err_tx = tx.clone();
+            let fut = render_async(ctx, props, is_stream, swap_depth, tx);
+            let frame_id = u16::try_from(swap_depth).unwrap_or(0);
+            spawn_stream_task(
+                peer_addr,
+                incoming_extensions,
+                frame_id,
+                is_stream,
+                err_tx,
+                fut,
+            );
             body
         },
     )
@@ -531,62 +672,45 @@ where
 {
     let (tx, body) = SsrStreamBody::channel(meta.channel_capacity.max(8));
     let mut ctx = SsrContext::with_handles(0, meta.build_hash, handle_codec, client.actor_hash);
-    let initial_head_bytes = if is_stream {
-        None
-    } else {
+    let initial_head_bytes = (!is_stream).then(|| {
         write_head(
             &mut ctx,
             meta.default_title,
             meta.default_description,
             meta.static_head,
         );
-        Some(ctx.take_html_bytes())
-    };
-    tokio::spawn(async move {
-        if let Some(head_bytes) = initial_head_bytes
-            && tx.send(head_bytes).await.is_err()
-        {
-            return;
-        }
-        stream_task(ctx, tx).await;
+        ctx.take_html_bytes()
     });
-
-    let default_status = if meta.not_found {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::OK
-    };
-    let resolved_title = resolve_title(
-        meta.static_head.and_then(|h| h.title.as_deref()),
-        meta.assets.and_then(AssetConfig::default_head),
-        meta.default_title,
+    let peer_addr = current_incoming_peer_addr();
+    let incoming_extensions =
+        current_incoming_extensions().unwrap_or_else(|| Arc::new(http::Extensions::new()));
+    let err_tx = tx.clone();
+    spawn_stream_task(
+        peer_addr,
+        incoming_extensions,
+        0,
+        is_stream,
+        err_tx,
+        async move {
+            if let Some(head_bytes) = initial_head_bytes
+                && tx.send(head_bytes).await.is_err()
+            {
+                return;
+            }
+            stream_task(ctx, tx).await;
+        },
     );
-    let head_header = if is_stream {
-        compute_head_header(&meta, meta.static_head)
-    } else {
-        None
-    };
-    let link_header = if is_stream {
-        None
-    } else {
-        compute_link_header(&meta, meta.static_head)
-    };
-    finalize_route_response_parts(RouteResponseParts {
+
+    finish_route_render(
+        &meta,
         is_stream,
         body,
-        set_cookie: client.set_cookie,
-        extra_headers: HeaderMap::new(),
-        status: default_status,
-        layout_header: meta.layout_header,
-        title: Some(resolved_title.as_ref()),
-        head_header,
-        link_header,
-        swap_depth: is_stream.then_some(0),
-        events: meta.events,
-        cache_control: meta.cache_control,
-        cache_ttl_secs: meta.cache_ttl_secs,
-        uses_handles: meta.uses_handles,
-    })
+        client.set_cookie,
+        HeaderMap::new(),
+        None,
+        None,
+        0,
+    )
 }
 
 #[cfg(any(debug_assertions, feature = "dev-json"))]
