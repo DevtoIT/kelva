@@ -16,6 +16,10 @@ enum BodyInner {
         remaining: u64,
     },
     Stream(mpsc::Receiver<Bytes>),
+    PrefixedStream {
+        prefix: Option<Bytes>,
+        rx: mpsc::Receiver<Bytes>,
+    },
 }
 
 pub(crate) enum BodyKind {
@@ -51,7 +55,31 @@ impl SsrStreamBody {
                     BodyKind::Buffered(Bytes::from(buf))
                 }
             }
-            BodyInner::Stream(rx) => BodyKind::Stream(rx),
+            BodyInner::Stream(rx)
+            | BodyInner::PrefixedStream {
+                prefix: None, rx, ..
+            } => BodyKind::Stream(rx),
+            BodyInner::PrefixedStream {
+                prefix: Some(p),
+                mut rx,
+            } => {
+                if p.is_empty() {
+                    BodyKind::Stream(rx)
+                } else {
+                    let (tx, bridged_rx) = mpsc::channel(16);
+                    tokio::spawn(async move {
+                        if tx.send(p).await.is_err() {
+                            return;
+                        }
+                        while let Some(chunk) = rx.recv().await {
+                            if tx.send(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    BodyKind::Stream(bridged_rx)
+                }
+            }
         }
     }
 
@@ -105,6 +133,57 @@ impl SsrStreamBody {
             },
         }
     }
+
+    #[must_use]
+    pub fn prepend_bytes(self, prefix: impl Into<Bytes>) -> Self {
+        let prefix = prefix.into();
+        if prefix.is_empty() {
+            return self;
+        }
+        match self.inner {
+            BodyInner::Empty | BodyInner::Once(None) => Self::from_bytes(prefix),
+            BodyInner::Once(Some(existing)) => {
+                if existing.is_empty() {
+                    Self::from_bytes(prefix)
+                } else {
+                    Self::from_chunks([prefix, existing])
+                }
+            }
+            BodyInner::Chunks {
+                mut chunks,
+                remaining,
+            } => {
+                let remaining = remaining.saturating_add(prefix.len() as u64);
+                chunks.push_front(prefix);
+                Self {
+                    inner: BodyInner::Chunks { chunks, remaining },
+                }
+            }
+            BodyInner::Stream(rx)
+            | BodyInner::PrefixedStream {
+                prefix: None, rx, ..
+            } => Self {
+                inner: BodyInner::PrefixedStream {
+                    prefix: Some(prefix),
+                    rx,
+                },
+            },
+            BodyInner::PrefixedStream {
+                prefix: Some(existing),
+                rx,
+            } => {
+                let mut combined = Vec::with_capacity(prefix.len() + existing.len());
+                combined.extend_from_slice(&prefix);
+                combined.extend_from_slice(&existing);
+                Self {
+                    inner: BodyInner::PrefixedStream {
+                        prefix: Some(Bytes::from(combined)),
+                        rx,
+                    },
+                }
+            }
+        }
+    }
 }
 
 impl Default for SsrStreamBody {
@@ -151,6 +230,18 @@ impl Body for SsrStreamBody {
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
+            BodyInner::PrefixedStream { prefix, rx } => {
+                if let Some(chunk) = prefix.take()
+                    && !chunk.is_empty()
+                {
+                    return Poll::Ready(Some(Ok(Frame::data(chunk))));
+                }
+                match rx.poll_recv(cx) {
+                    Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
         }
     }
 
@@ -159,7 +250,7 @@ impl Body for SsrStreamBody {
             BodyInner::Empty => true,
             BodyInner::Once(slot) => slot.as_ref().is_none_or(Bytes::is_empty),
             BodyInner::Chunks { chunks, .. } => chunks.is_empty(),
-            BodyInner::Stream(_) => false,
+            BodyInner::Stream(_) | BodyInner::PrefixedStream { .. } => false,
         }
     }
 
@@ -168,7 +259,7 @@ impl Body for SsrStreamBody {
             BodyInner::Once(Some(chunk)) => SizeHint::with_exact(chunk.len() as u64),
             BodyInner::Empty | BodyInner::Once(None) => SizeHint::with_exact(0),
             BodyInner::Chunks { remaining, .. } => SizeHint::with_exact(*remaining),
-            BodyInner::Stream(_) => SizeHint::default(),
+            BodyInner::Stream(_) | BodyInner::PrefixedStream { .. } => SizeHint::default(),
         }
     }
 }

@@ -1,6 +1,6 @@
 mod body;
 mod compression;
-mod cookie;
+pub mod cookie;
 mod dev;
 mod dispatch;
 mod manifest;
@@ -10,17 +10,24 @@ mod rpc;
 mod security;
 mod static_files;
 
+pub use crate::context::{
+    PeerAddr, RequestMeta, RpcMutationEffect, current_incoming_extensions,
+    current_incoming_peer_addr, with_incoming_peer_addr, with_incoming_request_scope,
+    with_incoming_request_scope_shared,
+};
+pub use crate::route::match_route_path as match_route_path_ref;
 pub use body::SsrStreamBody;
 #[cfg(feature = "compression")]
 pub use compression::compress_response;
 pub use compression::{ContentEncoding, ensure_vary_accept_encoding, preferred_encodings};
 pub use cookie::{
-    CACHE_TTL_RESPONSE_HEADER, ClientIdResolution, DEV_CLIENT_COOKIE_NAME, EVENTS_RESPONSE_HEADER,
-    HEAD_RESPONSE_HEADER, LAYOUT_RESPONSE_HEADER, LAYOUTS_REQUEST_HEADER,
-    SECURE_CLIENT_COOKIE_NAME, SKEW_RESPONSE_HEADER, STREAM_REQUEST_HEADER,
-    SWAP_DEPTH_RESPONSE_HEADER, TITLE_RESPONSE_HEADER, anonymous_client_id, client_cookie_name,
-    compute_layout_lcp, extract_or_mint_signed_client_id, extract_signed_client_id,
-    is_stream_request, parse_layouts_header, resolve_client_id, resolve_swap_depth,
+    CACHE_TTL_RESPONSE_HEADER, COOKIE_PAYLOAD_PREFIX, ClientIdResolution, Cookie, CookieBuilder,
+    DEV_CLIENT_COOKIE_NAME, EVENTS_RESPONSE_HEADER, HEAD_RESPONSE_HEADER, LAYOUT_RESPONSE_HEADER,
+    LAYOUTS_REQUEST_HEADER, SECURE_CLIENT_COOKIE_NAME, SKEW_RESPONSE_HEADER, STREAM_REQUEST_HEADER,
+    SWAP_DEPTH_RESPONSE_HEADER, SameSite, TITLE_RESPONSE_HEADER, anonymous_client_id,
+    client_cookie_name, compute_layout_lcp, extract_or_mint_signed_client_id,
+    extract_signed_client_id, is_stream_request, parse_cookie, parse_layouts_header,
+    resolve_client_id, resolve_swap_depth,
 };
 pub use dev::{dev_props_json_response, is_dev_props_request};
 pub use dispatch::{

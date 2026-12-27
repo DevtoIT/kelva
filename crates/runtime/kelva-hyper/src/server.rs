@@ -5,30 +5,32 @@ use std::fmt;
 use std::future::Future;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
-use http::header::{self, HeaderName};
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use kelva::transport::{
-    AssetManifest, CacheServeResult, DEFAULT_PUBLIC_CACHE_CONTROL, ResponseCacheKey,
-    SecurityHeaders, SsrStreamBody, StaticDir, StaticResponseCache, ensure_vary_accept_encoding,
-    is_dev_props_request, serve_embedded_root_with_headers, serve_embedded_with_headers,
-    status_response, status_text_response,
+    AssetManifest, CacheServeResult, CompiledSecurityHeaders, DEFAULT_PUBLIC_CACHE_CONTROL,
+    ResponseCacheConfig, ResponseCacheKey, SecurityHeaders, SsrStreamBody, StaticDir,
+    StaticResponseCache, catch_unwind_future, ensure_vary_accept_encoding, is_dev_props_request,
+    serve_embedded_root_with_headers, serve_embedded_with_headers, status_response,
+    status_text_response, with_incoming_request_scope_shared,
 };
-use kelva::{AssetConfig, DocumentHead, Error, Result};
+use kelva::{AssetConfig, DocumentHead, Error, PeerAddr, Result};
 use kelva_kbp::{HandleCodec, KEY_LEN, Keyring, decode_hex_array, derive_key};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
+
+use crate::router::{
+    CustomRouter, DispatchOutcome, IntoRouteResponse, Middleware, Next, RouteContext,
+};
 
 const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const DEFAULT_PORT: u16 = 4173;
@@ -62,79 +64,165 @@ enum ResolvedStaticAssets {
     Embedded(&'static [(&'static str, &'static [u8])]),
 }
 
-struct HandlerState<S> {
-    app: Arc<S>,
-    runtime: Arc<ServerRuntime>,
-    static_assets: Option<ResolvedStaticAssets>,
-    public_assets: Option<ResolvedStaticAssets>,
-    static_prefix: String,
-    healthz_path: Option<String>,
-    security_headers: Vec<(HeaderName, HeaderValue)>,
-    default_cache_control: Option<HeaderValue>,
-    response_cache: StaticResponseCache,
-}
+impl ResolvedStaticAssets {
+    fn from_static(assets: StaticAssets) -> Self {
+        match assets {
+            StaticAssets::Dir(dir) => Self::Dir(StaticDir::new(dir)),
+            StaticAssets::Embedded(files) => Self::Embedded(files),
+        }
+    }
 
-fn apply_security_headers(headers: &mut HeaderMap, entries: &[(HeaderName, HeaderValue)]) {
-    for (name, val) in entries {
-        if !headers.contains_key(name) {
-            headers.insert(name.clone(), val.clone());
+    async fn serve(
+        &self,
+        prefix: Option<&str>,
+        req: &Request<Incoming>,
+    ) -> Option<Response<SsrStreamBody>> {
+        match (self, prefix) {
+            (Self::Dir(dir), Some(p)) => {
+                dir.serve_async_with_headers(p, req.method(), req.uri().path(), req.headers())
+                    .await
+            }
+            (Self::Dir(dir), None) => {
+                dir.serve_root_async_with_headers(req.method(), req.uri().path(), req.headers())
+                    .await
+            }
+            (Self::Embedded(files), Some(p)) => {
+                serve_embedded_with_headers(p, files, req.method(), req.uri().path(), req.headers())
+            }
+            (Self::Embedded(files), None) => serve_embedded_root_with_headers(
+                files,
+                req.method(),
+                req.uri().path(),
+                req.headers(),
+            ),
         }
     }
 }
 
-async fn handle_request<S: KelvaService>(
+struct HandlerState<S> {
+    app: Arc<S>,
+    runtime: Arc<ServerRuntime>,
+    router: CustomRouter,
+    middlewares: Arc<[Arc<dyn Middleware>]>,
+    static_assets: Option<ResolvedStaticAssets>,
+    public_assets: Option<ResolvedStaticAssets>,
+    static_prefix: String,
+    healthz_path: Option<String>,
+    security_headers: Option<CompiledSecurityHeaders>,
+    default_cache_control: Option<HeaderValue>,
+    response_cache: StaticResponseCache,
+}
+
+impl<S> HandlerState<S> {
+    fn apply_security<B>(&self, resp: &mut Response<B>) {
+        if let Some(sec) = &self.security_headers {
+            sec.apply_response_with_assets(resp, &self.runtime.assets);
+        }
+    }
+}
+
+fn extract_peer_addr(req: &Request<Incoming>, fallback: Option<SocketAddr>) -> Option<SocketAddr> {
+    req.extensions()
+        .get::<PeerAddr>()
+        .map(|p| p.0)
+        .or_else(|| req.extensions().get::<SocketAddr>().copied())
+        .or(fallback)
+}
+
+async fn handle_request_with_peer<S: KelvaService>(
     state: Arc<HandlerState<S>>,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
+    peer_addr: Option<SocketAddr>,
 ) -> std::result::Result<Response<SsrStreamBody>, Infallible> {
+    let resolved_peer = extract_peer_addr(&req, peer_addr);
+    if let Some(addr) = resolved_peer {
+        if req.extensions().get::<SocketAddr>().is_none() {
+            req.extensions_mut().insert(addr);
+        }
+        if req.extensions().get::<PeerAddr>().is_none() {
+            req.extensions_mut().insert(PeerAddr(addr));
+        }
+    }
+
+    let mut resp = if state.middlewares.is_empty() {
+        dispatch_core(Arc::clone(&state), req, resolved_peer).await
+    } else {
+        let inner_state = Arc::clone(&state);
+        let next = Next::new(
+            Arc::clone(&state.middlewares),
+            Arc::new(move |inner_req| {
+                let st = Arc::clone(&inner_state);
+                Box::pin(async move { dispatch_core(st, inner_req, resolved_peer).await })
+            }),
+        );
+        next.run(req).await
+    };
+
+    state.apply_security(&mut resp);
+    Ok(resp)
+}
+
+async fn dispatch_core<S: KelvaService>(
+    state: Arc<HandlerState<S>>,
+    mut req: Request<Incoming>,
+    fallback_peer: Option<SocketAddr>,
+) -> Response<SsrStreamBody> {
+    let effective_peer = extract_peer_addr(&req, fallback_peer);
     let is_head = *req.method() == Method::HEAD;
 
-    if matches!(*req.method(), Method::GET | Method::HEAD) {
-        if let Some(healthz) = &state.healthz_path
-            && req.uri().path() == healthz.as_str()
+    if matches!(*req.method(), Method::GET | Method::HEAD)
+        && let Some(healthz) = &state.healthz_path
+        && req.uri().path() == healthz.as_str()
+    {
+        let mut resp = status_text_response(StatusCode::OK, if is_head { "" } else { "ok" });
+        state.apply_security(&mut resp);
+        return resp;
+    }
+
+    if !state.router.is_empty() {
+        let req_accept_encoding = (!is_head && cfg!(feature = "compression")).then(|| {
+            let mut headers = HeaderMap::new();
+            for val in req.headers().get_all(header::ACCEPT_ENCODING) {
+                headers.append(header::ACCEPT_ENCODING, val.clone());
+            }
+            headers
+        });
+        match state
+            .router
+            .try_dispatch(req, effective_peer, &state.runtime)
+            .await
         {
-            let body = if is_head { "" } else { "ok" };
-            return Ok(status_text_response(StatusCode::OK, body));
-        }
-        if let Some(assets) = &state.static_assets {
-            let resp = match assets {
-                ResolvedStaticAssets::Dir(dir) => {
-                    dir.serve_async_with_headers(
-                        &state.static_prefix,
-                        req.method(),
-                        req.uri().path(),
-                        req.headers(),
-                    )
-                    .await
+            DispatchOutcome::Matched(mut resp) => {
+                state.apply_security(&mut resp);
+                if is_head {
+                    ensure_vary_accept_encoding(resp.headers_mut());
+                    resp = resp.map(|_| SsrStreamBody::empty());
+                } else {
+                    #[cfg(feature = "compression")]
+                    if let Some(neg) = &req_accept_encoding {
+                        resp = kelva::transport::compress_response(resp, neg).await;
+                    }
+                    #[cfg(not(feature = "compression"))]
+                    let _ = req_accept_encoding;
                 }
-                ResolvedStaticAssets::Embedded(files) => serve_embedded_with_headers(
-                    &state.static_prefix,
-                    files,
-                    req.method(),
-                    req.uri().path(),
-                    req.headers(),
-                ),
-            };
-            if let Some(mut resp) = resp {
-                apply_security_headers(resp.headers_mut(), &state.security_headers);
-                return Ok(resp);
+                return resp;
+            }
+            DispatchOutcome::Unmatched(unmatched_req) => {
+                req = unmatched_req;
             }
         }
-        if let Some(public_assets) = &state.public_assets {
-            let resp = match public_assets {
-                ResolvedStaticAssets::Dir(dir) => {
-                    dir.serve_root_async_with_headers(req.method(), req.uri().path(), req.headers())
-                        .await
-                }
-                ResolvedStaticAssets::Embedded(files) => serve_embedded_root_with_headers(
-                    files,
-                    req.method(),
-                    req.uri().path(),
-                    req.headers(),
-                ),
-            };
-            if let Some(mut resp) = resp {
-                apply_security_headers(resp.headers_mut(), &state.security_headers);
-                return Ok(resp);
+    }
+
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
+        for (assets, prefix) in [
+            (&state.static_assets, Some(state.static_prefix.as_str())),
+            (&state.public_assets, None),
+        ] {
+            if let Some(assets) = assets
+                && let Some(mut resp) = assets.serve(prefix, &req).await
+            {
+                state.apply_security(&mut resp);
+                return resp;
             }
         }
     }
@@ -143,8 +231,9 @@ async fn handle_request<S: KelvaService>(
     let is_get = *req.method() == Method::GET;
     let cache_key = if (is_get || is_head) && !has_auth && !is_dev_props_request(req.headers()) {
         let key = ResponseCacheKey::from_request(req.uri(), req.headers());
-        if let Some(resp) = state.response_cache.get(&key, req.headers(), is_head) {
-            return Ok(resp);
+        if let Some(mut resp) = state.response_cache.get(&key, req.headers(), is_head) {
+            state.apply_security(&mut resp);
+            return resp;
         }
         is_get.then_some(key)
     } else {
@@ -168,8 +257,29 @@ async fn handle_request<S: KelvaService>(
         None
     };
 
-    let fut = Arc::clone(&state.app).handle(req, Arc::clone(&state.runtime));
-    let mut resp = match CatchUnwindFuture::new(fut).await {
+    let mut scoped_extensions = std::mem::take(req.extensions_mut());
+    if let Some(addr) = effective_peer {
+        if scoped_extensions.get::<SocketAddr>().is_none() {
+            scoped_extensions.insert(addr);
+        }
+        if scoped_extensions.get::<PeerAddr>().is_none() {
+            scoped_extensions.insert(PeerAddr(addr));
+        }
+        req.extensions_mut().insert(addr);
+        req.extensions_mut().insert(PeerAddr(addr));
+    }
+    let shared_extensions = Arc::new(scoped_extensions);
+    req.extensions_mut().insert(Arc::clone(&shared_extensions));
+
+    let app = Arc::clone(&state.app);
+    let runtime = Arc::clone(&state.runtime);
+    let mut resp = match with_incoming_request_scope_shared(
+        effective_peer,
+        shared_extensions,
+        catch_unwind_future(async move { app.handle(req, runtime).await }),
+    )
+    .await
+    {
         Ok(resp) => resp,
         Err(_) => status_response(StatusCode::INTERNAL_SERVER_ERROR),
     };
@@ -185,7 +295,7 @@ async fn handle_request<S: KelvaService>(
             .insert(header::CACHE_CONTROL, default_cc.clone());
     }
 
-    apply_security_headers(resp.headers_mut(), &state.security_headers);
+    state.apply_security(&mut resp);
 
     if is_head {
         ensure_vary_accept_encoding(resp.headers_mut());
@@ -215,18 +325,23 @@ async fn handle_request<S: KelvaService>(
         }
     }
 
-    Ok(resp)
+    resp
 }
 
 #[derive(Debug, Clone)]
 pub struct ServerRuntime {
     pub assets: AssetConfig,
     pub handle_codec: Arc<HandleCodec>,
+    pub secure_cookie: bool,
 }
 
 pub trait KelvaService: Send + Sync + 'static {
     fn default_asset_base(&self) -> &'static str {
         "/_kv/"
+    }
+
+    fn default_secure_cookie(&self) -> bool {
+        true
     }
 
     fn handle(
@@ -238,12 +353,15 @@ pub trait KelvaService: Send + Sync + 'static {
 
 pub struct Server<S: KelvaService> {
     app: S,
+    router: CustomRouter,
+    middlewares: Vec<Arc<dyn Middleware>>,
     addr: SocketAddr,
     host_error: Option<String>,
     port_error: Option<String>,
     assets: AssetConfig,
     default_head: Option<DocumentHead>,
     handle_codec: Option<Arc<HandleCodec>>,
+    secure_cookie: bool,
     static_assets: Option<StaticAssets>,
     public_assets: Option<StaticAssets>,
     static_prefix: Option<String>,
@@ -251,6 +369,7 @@ pub struct Server<S: KelvaService> {
     security_headers: Option<SecurityHeaders>,
     default_cache_control: Option<HeaderValue>,
     cache_control_error: Option<String>,
+    response_cache_config: ResponseCacheConfig,
     max_connections: usize,
     header_read_timeout: Duration,
     keep_alive_timeout: Duration,
@@ -262,15 +381,19 @@ impl<S: KelvaService> fmt::Debug for Server<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Server")
             .field("addr", &self.addr)
+            .field("router", &self.router)
+            .field("middleware_count", &self.middlewares.len())
             .field("assets", &self.assets)
             .field("default_head", &self.default_head)
             .field("handle_codec", &self.handle_codec)
+            .field("secure_cookie", &self.secure_cookie)
             .field("static_assets", &self.static_assets)
             .field("public_assets", &self.public_assets)
             .field("static_prefix", &self.static_prefix)
             .field("healthz_path", &self.healthz_path)
             .field("security_headers", &self.security_headers)
             .field("default_cache_control", &self.default_cache_control)
+            .field("response_cache_config", &self.response_cache_config)
             .field("max_connections", &self.max_connections)
             .field("header_read_timeout", &self.header_read_timeout)
             .field("keep_alive_timeout", &self.keep_alive_timeout)
@@ -281,38 +404,24 @@ impl<S: KelvaService> fmt::Debug for Server<S> {
 
 impl<S: KelvaService> Server<S> {
     pub fn new(app: S) -> Self {
-        let (host, host_error) = match env::var("HOST") {
-            Ok(val) if !val.is_empty() => match val.parse::<IpAddr>() {
-                Ok(ip) => (ip, None),
-                Err(err) => (
-                    DEFAULT_HOST,
-                    Some(format!("invalid HOST environment variable '{val}': {err}")),
-                ),
-            },
-            _ => (DEFAULT_HOST, None),
-        };
-        let (port, port_error) = match env::var("PORT") {
-            Ok(val) if !val.is_empty() => match val.parse::<u16>() {
-                Ok(p) => (p, None),
-                Err(err) => (
-                    DEFAULT_PORT,
-                    Some(format!("invalid PORT environment variable '{val}': {err}")),
-                ),
-            },
-            _ => (DEFAULT_PORT, None),
-        };
+        let (host, host_error) = parse_env_or("HOST", DEFAULT_HOST);
+        let (port, port_error) = parse_env_or("PORT", DEFAULT_PORT);
         let addr = SocketAddr::new(host, port);
         let assets = AssetConfig::from_env_or(app.default_asset_base());
+        let secure_cookie = app.default_secure_cookie();
         let handle_codec = default_handle_codec();
 
         Self {
             app,
+            router: CustomRouter::default(),
+            middlewares: Vec::new(),
             addr,
             host_error,
             port_error,
             assets,
             default_head: None,
             handle_codec,
+            secure_cookie,
             static_assets: None,
             public_assets: None,
             static_prefix: None,
@@ -320,12 +429,41 @@ impl<S: KelvaService> Server<S> {
             security_headers: Some(SecurityHeaders::default()),
             default_cache_control: None,
             cache_control_error: None,
+            response_cache_config: ResponseCacheConfig::default(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             header_read_timeout: Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECS),
             keep_alive_timeout: Duration::from_secs(DEFAULT_KEEP_ALIVE_TIMEOUT_SECS),
             shutdown_grace_period: Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS),
             shutdown_signal: None,
         }
+    }
+
+    #[must_use]
+    pub fn route<F, Fut, Res>(
+        mut self,
+        method: Method,
+        pattern: impl Into<String>,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(Request<Incoming>, RouteContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoRouteResponse,
+    {
+        self.router
+            .push(method, normalize_leading_slash(pattern.into()), handler);
+        self
+    }
+
+    #[must_use]
+    pub fn middleware<F, Fut, Res>(mut self, middleware: F) -> Self
+    where
+        F: Fn(Request<Incoming>, Next) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoRouteResponse,
+    {
+        self.middlewares.push(Arc::new(middleware));
+        self
     }
 
     #[must_use]
@@ -355,19 +493,13 @@ impl<S: KelvaService> Server<S> {
 
     #[must_use]
     pub fn static_assets(mut self, assets: StaticAssets) -> Self {
-        self.static_assets = Some(match assets {
-            StaticAssets::Dir(dir) => StaticAssets::Dir(resolve_static_dir(dir)),
-            StaticAssets::Embedded(files) => StaticAssets::Embedded(files),
-        });
+        self.static_assets = Some(resolve_static_assets(assets));
         self
     }
 
     #[must_use]
     pub fn public_assets(mut self, assets: StaticAssets) -> Self {
-        self.public_assets = Some(match assets {
-            StaticAssets::Dir(dir) => StaticAssets::Dir(resolve_static_dir(dir)),
-            StaticAssets::Embedded(files) => StaticAssets::Embedded(files),
-        });
+        self.public_assets = Some(resolve_static_assets(assets));
         self
     }
 
@@ -420,6 +552,18 @@ impl<S: KelvaService> Server<S> {
     }
 
     #[must_use]
+    pub const fn response_cache(mut self, config: ResponseCacheConfig) -> Self {
+        self.response_cache_config = config;
+        self
+    }
+
+    #[must_use]
+    pub const fn disable_response_cache(mut self) -> Self {
+        self.response_cache_config = ResponseCacheConfig::disabled();
+        self
+    }
+
+    #[must_use]
     pub fn healthz_path(mut self, path: impl Into<String>) -> Self {
         self.healthz_path = Some(normalize_leading_slash(path.into()));
         self
@@ -440,6 +584,12 @@ impl<S: KelvaService> Server<S> {
     #[must_use]
     pub fn handle_codec(mut self, codec: Arc<HandleCodec>) -> Self {
         self.handle_codec = Some(codec);
+        self
+    }
+
+    #[must_use]
+    pub const fn secure_cookie(mut self, secure_cookie: bool) -> Self {
+        self.secure_cookie = secure_cookie;
         self
     }
 
@@ -484,74 +634,50 @@ impl<S: KelvaService> Server<S> {
         self,
     ) -> Result<impl Fn(Request<Incoming>) -> BoxHandlerFuture + Clone + Send + Sync + 'static>
     {
+        let (state, _, _, _, _, _, _) = self.into_state_parts()?;
+        Ok(move |req: Request<Incoming>| {
+            Box::pin(handle_request_with_peer(Arc::clone(&state), req, None)) as BoxHandlerFuture
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn into_state_parts(
+        self,
+    ) -> Result<(
+        Arc<HandlerState<S>>,
+        SocketAddr,
+        usize,
+        Duration,
+        Duration,
+        Duration,
+        Option<BoxShutdownFuture>,
+    )> {
         if let Some(err) = self.cache_control_error {
             return Err(Error::internal(err));
         }
         let Some(handle_codec) = self.handle_codec else {
             return Err(Error::internal(MISSING_KEY_MSG));
         };
-        let state = Self::build_handler_state(
-            self.app,
-            self.assets,
-            self.default_head,
-            handle_codec,
-            self.static_assets,
-            self.public_assets,
-            self.static_prefix,
-            self.healthz_path,
-            self.security_headers,
-            self.default_cache_control,
-        );
-        Ok(move |req: Request<Incoming>| {
-            Box::pin(handle_request(Arc::clone(&state), req)) as BoxHandlerFuture
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_handler_state(
-        app: S,
-        assets: AssetConfig,
-        default_head: Option<DocumentHead>,
-        handle_codec: Arc<HandleCodec>,
-        static_assets: Option<StaticAssets>,
-        public_assets: Option<StaticAssets>,
-        static_prefix: Option<String>,
-        healthz_path: Option<String>,
-        security_headers: Option<SecurityHeaders>,
-        default_cache_control: Option<HeaderValue>,
-    ) -> Arc<HandlerState<S>> {
-        let app = Arc::new(app);
-        let manifest = static_assets.as_ref().map(|sa| match sa {
+        let manifest = self.static_assets.as_ref().map(|sa| match sa {
             StaticAssets::Dir(dir) => AssetManifest::from_dir(dir),
             StaticAssets::Embedded(files) => AssetManifest::from_embedded(files),
         });
-        let assets = if assets.manifest().is_none()
+        let mut assets = self.assets;
+        if assets.manifest().is_none()
             && let Some(manifest) = manifest
         {
-            assets.with_manifest(manifest)
-        } else {
-            assets
-        };
-        let assets = if let Some(head) = default_head {
-            assets.with_default_head(head)
-        } else {
-            assets
-        };
+            assets = assets.with_manifest(manifest);
+        }
+        if let Some(head) = self.default_head {
+            assets = assets.with_default_head(head);
+        }
         let serve_static =
             !assets.is_external_origin() && env::var(SERVE_STATIC_ENV).as_deref() != Ok("0");
-        let static_assets = if serve_static {
-            static_assets.map(|assets| match assets {
-                StaticAssets::Dir(dir) => ResolvedStaticAssets::Dir(StaticDir::new(dir)),
-                StaticAssets::Embedded(files) => ResolvedStaticAssets::Embedded(files),
-            })
-        } else {
-            None
-        };
-        let public_assets = public_assets.map(|assets| match assets {
-            StaticAssets::Dir(dir) => ResolvedStaticAssets::Dir(StaticDir::new(dir)),
-            StaticAssets::Embedded(files) => ResolvedStaticAssets::Embedded(files),
-        });
-        let static_prefix = static_prefix.unwrap_or_else(|| {
+        let static_assets = serve_static
+            .then(|| self.static_assets.map(ResolvedStaticAssets::from_static))
+            .flatten();
+        let public_assets = self.public_assets.map(ResolvedStaticAssets::from_static);
+        let static_prefix = self.static_prefix.unwrap_or_else(|| {
             if assets.is_external_origin() || assets.asset_base().is_empty() {
                 "/_kv/".to_owned()
             } else {
@@ -561,20 +687,33 @@ impl<S: KelvaService> Server<S> {
         let runtime = Arc::new(ServerRuntime {
             assets,
             handle_codec,
+            secure_cookie: self.secure_cookie,
         });
-        let security_headers = security_headers
-            .map_or_default(|headers| headers.compiled_entries_with_assets(&runtime.assets));
-        Arc::new(HandlerState {
-            app,
+        let security_headers = self
+            .security_headers
+            .map(|headers| headers.compile_with_assets(&runtime.assets));
+        let state = Arc::new(HandlerState {
+            app: Arc::new(self.app),
             runtime,
+            router: self.router,
+            middlewares: Arc::from(self.middlewares),
             static_assets,
             public_assets,
             static_prefix,
-            healthz_path,
+            healthz_path: self.healthz_path,
             security_headers,
-            default_cache_control,
-            response_cache: StaticResponseCache::default(),
-        })
+            default_cache_control: self.default_cache_control,
+            response_cache: StaticResponseCache::with_config(self.response_cache_config),
+        });
+        Ok((
+            state,
+            self.addr,
+            self.max_connections,
+            self.header_read_timeout,
+            self.keep_alive_timeout,
+            self.shutdown_grace_period,
+            self.shutdown_signal,
+        ))
     }
 
     pub async fn serve(self) -> Result<()> {
@@ -595,30 +734,16 @@ impl<S: KelvaService> Server<S> {
     }
 
     pub async fn serve_with_listener(self, listener: TcpListener) -> Result<()> {
-        if let Some(err) = self.cache_control_error {
-            return Err(Error::internal(err));
-        }
-        let Some(handle_codec) = self.handle_codec else {
-            return Err(Error::internal(MISSING_KEY_MSG));
-        };
-        let max_connections = self.max_connections;
-        let header_read_timeout = self.header_read_timeout;
-        let keep_alive_timeout = self.keep_alive_timeout;
-        let shutdown_grace_period = self.shutdown_grace_period;
-        let custom_shutdown = self.shutdown_signal;
-        let state = Self::build_handler_state(
-            self.app,
-            self.assets,
-            self.default_head,
-            handle_codec,
-            self.static_assets,
-            self.public_assets,
-            self.static_prefix,
-            self.healthz_path,
-            self.security_headers,
-            self.default_cache_control,
-        );
-        let local_addr = listener.local_addr().unwrap_or(self.addr);
+        let (
+            state,
+            addr,
+            max_connections,
+            header_read_timeout,
+            keep_alive_timeout,
+            shutdown_grace_period,
+            custom_shutdown,
+        ) = self.into_state_parts()?;
+        let local_addr = listener.local_addr().unwrap_or(addr);
         println!("Kelva server listening on http://{local_addr}");
 
         let conn_sem = Arc::new(Semaphore::new(max_connections));
@@ -640,7 +765,7 @@ impl<S: KelvaService> Server<S> {
                 }
             };
 
-            let stream = tokio::select! {
+            let (stream, peer_addr) = tokio::select! {
                 () = &mut shutdown_fut => {
                     drop(permit);
                     let _ = shutdown_tx.send(true);
@@ -648,7 +773,7 @@ impl<S: KelvaService> Server<S> {
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
-                        Ok((stream, _peer)) => stream,
+                        Ok(pair) => pair,
                         Err(err) => {
                             drop(permit);
                             eprintln!("TCP accept error: {err}");
@@ -665,7 +790,9 @@ impl<S: KelvaService> Server<S> {
             tokio::spawn(async move {
                 let _permit = permit;
                 let io = TokioIo::new(stream);
-                let service = service_fn(move |req| handle_request(Arc::clone(&state), req));
+                let service = service_fn(move |req| {
+                    handle_request_with_peer(Arc::clone(&state), req, Some(peer_addr))
+                });
                 let mut builder = auto::Builder::new(TokioExecutor::new());
                 builder
                     .http1()
@@ -705,29 +832,6 @@ impl<S: KelvaService> Server<S> {
         let drain_all = conn_sem.acquire_many(u32::try_from(max_connections).unwrap_or(u32::MAX));
         let _ = tokio::time::timeout(shutdown_grace_period, drain_all).await;
         Ok(())
-    }
-}
-
-struct CatchUnwindFuture<F> {
-    fut: F,
-}
-
-impl<F> CatchUnwindFuture<F> {
-    const fn new(fut: F) -> Self {
-        Self { fut }
-    }
-}
-
-impl<F: Future + Unpin> Future for CatchUnwindFuture<F> {
-    type Output = std::result::Result<F::Output, Box<dyn std::any::Any + Send>>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let fut = &mut self.get_mut().fut;
-        match catch_unwind(AssertUnwindSafe(|| Pin::new(fut).poll(cx))) {
-            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(payload) => Poll::Ready(Err(payload)),
-        }
     }
 }
 
@@ -774,6 +878,30 @@ async fn dev_stdin_eof() {
             let _ = tx.send(());
         });
     let _ = rx.await;
+}
+
+fn parse_env_or<T>(var: &str, default: T) -> (T, Option<String>)
+where
+    T: std::str::FromStr,
+    T::Err: fmt::Display,
+{
+    match env::var(var) {
+        Ok(val) if !val.is_empty() => match val.parse::<T>() {
+            Ok(parsed) => (parsed, None),
+            Err(err) => (
+                default,
+                Some(format!("invalid {var} environment variable '{val}': {err}")),
+            ),
+        },
+        _ => (default, None),
+    }
+}
+
+fn resolve_static_assets(assets: StaticAssets) -> StaticAssets {
+    match assets {
+        StaticAssets::Dir(dir) => StaticAssets::Dir(resolve_static_dir(dir)),
+        StaticAssets::Embedded(files) => StaticAssets::Embedded(files),
+    }
 }
 
 fn normalize_leading_slash(mut path: String) -> String {

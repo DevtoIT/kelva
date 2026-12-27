@@ -21,7 +21,9 @@ pub use kelva_macros::{HandlePayload, VaultPayload, action, embed_dir};
 
 pub use assets::{ASSET_BASE_ENV, AssetConfig};
 #[cfg(feature = "http")]
-pub use context::{PageContext, RequestContext};
+pub use context::{
+    PageContext, PeerAddr, QueryPairs, RequestContext, RequestMeta, RpcMutationEffect,
+};
 #[cfg(feature = "http")]
 pub use error::{Error, Result};
 pub use handle::{
@@ -34,7 +36,9 @@ pub use kelva_kbp::{HandleCodec, HandleMode, Keyring, ServerHandle, TaggedSlot};
 pub use route::{match_not_found_prefix, match_route_path, percent_decode_segment};
 pub use ssr::{SsrContext, SsrHandleError, TrustedHtml};
 #[cfg(feature = "http")]
-pub use transport::{AssetManifest, ResponseCacheConfig, SecurityHeaders};
+pub use transport::{
+    AssetManifest, Cookie, CookieBuilder, ResponseCacheConfig, SameSite, SecurityHeaders,
+};
 pub use vault::{DEFAULT_MAX_VAULT_ENTRIES, Vault, VaultError};
 
 pub mod prelude {
@@ -45,8 +49,10 @@ pub mod prelude {
 
     #[cfg(feature = "http")]
     pub use crate::{
-        DocumentHead, Error, HeadLink, PageContext, RequestContext, ResponseCacheConfig, Result,
-        RouteOutput, SecurityHeaders, http::StatusCode,
+        Cookie, CookieBuilder, DocumentHead, Error, HeadLink, PageContext, PeerAddr,
+        RequestContext, ResponseCacheConfig, Result, RouteOutput, RpcMutationEffect, SameSite,
+        SecurityHeaders,
+        http::{Method, StatusCode},
     };
 }
 
