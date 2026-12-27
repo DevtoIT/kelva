@@ -34,7 +34,7 @@ pub use kelva_kbp::{HandleCodec, HandleMode, Keyring, ServerHandle, TaggedSlot};
 pub use route::{match_not_found_prefix, match_route_path, percent_decode_segment};
 pub use ssr::{SsrContext, SsrHandleError, TrustedHtml};
 #[cfg(feature = "http")]
-pub use transport::{AssetManifest, SecurityHeaders};
+pub use transport::{AssetManifest, ResponseCacheConfig, SecurityHeaders};
 pub use vault::{DEFAULT_MAX_VAULT_ENTRIES, Vault, VaultError};
 
 pub mod prelude {
@@ -45,8 +45,8 @@ pub mod prelude {
 
     #[cfg(feature = "http")]
     pub use crate::{
-        DocumentHead, Error, HeadLink, PageContext, RequestContext, Result, RouteOutput,
-        SecurityHeaders, http::StatusCode,
+        DocumentHead, Error, HeadLink, PageContext, RequestContext, ResponseCacheConfig, Result,
+        RouteOutput, SecurityHeaders, http::StatusCode,
     };
 }
 

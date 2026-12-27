@@ -37,7 +37,11 @@ pub use response::{
     redirect_response, rpc_stream_response, skew_response, status_response, status_text_response,
     stream_response, stream_response_with_cache, title_header_value,
 };
-pub use response_cache::{CacheServeResult, ResponseCacheKey, StaticResponseCache};
+pub use response_cache::{
+    CacheServeResult, DEFAULT_RESPONSE_CACHE_MAX_ENTRIES, DEFAULT_RESPONSE_CACHE_MAX_ENTRY_BYTES,
+    DEFAULT_RESPONSE_CACHE_MAX_TOTAL_BYTES, ResponseCacheConfig, ResponseCacheKey,
+    StaticResponseCache,
+};
 pub use rpc::{
     DEFAULT_MAX_RPC_BODY_BYTES, DEFAULT_RPC_BODY_TIMEOUT_SECS, RpcConfig, RpcDispatchError,
     consume_rpc_budget, dispatch_rpc,

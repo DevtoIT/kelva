@@ -127,6 +127,14 @@ enum StaticRequest<'a> {
     Respond(Response<SsrStreamBody>),
 }
 
+fn is_valid_static_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && (!seg.starts_with('.') || seg == ".well-known")
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+}
+
 fn prepare_static_request<'a>(
     prefix: &str,
     method: &Method,
@@ -138,25 +146,19 @@ fn prepare_static_request<'a>(
         _ => return None,
     };
     let raw_rel = strip_prefix_path(prefix, req_path)?;
-    if raw_rel.is_empty() || raw_rel.starts_with('/') {
-        return Some(StaticRequest::Respond(static_error(
+    let not_found = || {
+        Some(StaticRequest::Respond(static_error(
             StatusCode::NOT_FOUND,
             head_only,
-        )));
+        )))
+    };
+    if raw_rel.is_empty() || raw_rel.starts_with('/') {
+        return not_found();
     }
 
     if !raw_rel.contains('%') {
-        for raw_seg in raw_rel.split('/') {
-            if raw_seg.is_empty()
-                || (raw_seg.starts_with('.') && raw_seg != ".well-known")
-                || raw_seg.contains('\\')
-                || raw_seg.contains('\0')
-            {
-                return Some(StaticRequest::Respond(static_error(
-                    StatusCode::NOT_FOUND,
-                    head_only,
-                )));
-            }
+        if !raw_rel.split('/').all(is_valid_static_segment) {
+            return not_found();
         }
         return Some(StaticRequest::Ready {
             rel: Cow::Borrowed(raw_rel),
@@ -167,16 +169,8 @@ fn prepare_static_request<'a>(
     let mut decoded_segments = Vec::new();
     for raw_seg in raw_rel.split('/') {
         let decoded = percent_decode_segment(raw_seg);
-        if decoded.is_empty()
-            || (decoded.starts_with('.') && decoded != ".well-known")
-            || decoded.contains('/')
-            || decoded.contains('\\')
-            || decoded.contains('\0')
-        {
-            return Some(StaticRequest::Respond(static_error(
-                StatusCode::NOT_FOUND,
-                head_only,
-            )));
+        if !is_valid_static_segment(&decoded) {
+            return not_found();
         }
         decoded_segments.push(decoded);
     }
@@ -338,78 +332,51 @@ async fn serve_from_canonical_root(
         return Some(build_range_not_satisfiable(total_len, head_only));
     }
 
-    if let ByteRangeParse::Valid { start, end } = range {
-        let range_len = end - start + 1;
-        let body = if head_only {
-            SsrStreamBody::empty()
-        } else {
-            let Ok(mut file) = tokio::fs::File::open(&serve_path).await else {
-                return Some(static_error(StatusCode::NOT_FOUND, false));
-            };
-            if file.seek(SeekFrom::Start(start)).await.is_err() {
-                return Some(static_error(StatusCode::INTERNAL_SERVER_ERROR, false));
-            }
-            if range_len <= STREAM_THRESHOLD_BYTES {
-                let mut buf = vec![0u8; usize::try_from(range_len).unwrap_or(0)];
-                if file.read_exact(&mut buf).await.is_err() {
+    let (range_pair, body_len, body) = match range {
+        ByteRangeParse::Valid { start, end } => {
+            let range_len = end - start + 1;
+            let body = if head_only {
+                SsrStreamBody::empty()
+            } else {
+                let Ok(mut file) = tokio::fs::File::open(&serve_path).await else {
+                    return Some(static_error(StatusCode::NOT_FOUND, false));
+                };
+                if file.seek(SeekFrom::Start(start)).await.is_err() {
                     return Some(static_error(StatusCode::INTERNAL_SERVER_ERROR, false));
                 }
-                SsrStreamBody::from_bytes(buf)
-            } else {
-                stream_file_range(file, range_len)
-            }
-        };
-        return Some(build_file_response(
-            orig_path,
-            Some((start, end)),
-            total_len,
-            body,
-            encoding,
-            compressible,
-            hashed,
-            etag.as_deref(),
-        ));
-    }
-
-    if head_only {
-        return Some(build_file_response(
-            orig_path,
-            None,
-            total_len,
-            SsrStreamBody::empty(),
-            encoding,
-            compressible,
-            hashed,
-            etag.as_deref(),
-        ));
-    }
-
-    if total_len > STREAM_THRESHOLD_BYTES {
-        let Ok(file) = tokio::fs::File::open(&serve_path).await else {
-            return Some(static_error(StatusCode::NOT_FOUND, false));
-        };
-        let body = stream_file_range(file, total_len);
-        return Some(build_file_response(
-            orig_path,
-            None,
-            total_len,
-            body,
-            encoding,
-            compressible,
-            hashed,
-            etag.as_deref(),
-        ));
-    }
-
-    let Ok(bytes) = tokio::fs::read(&serve_path).await else {
-        return Some(static_error(StatusCode::NOT_FOUND, false));
+                if range_len <= STREAM_THRESHOLD_BYTES {
+                    let mut buf = vec![0u8; usize::try_from(range_len).unwrap_or(0)];
+                    if file.read_exact(&mut buf).await.is_err() {
+                        return Some(static_error(StatusCode::INTERNAL_SERVER_ERROR, false));
+                    }
+                    SsrStreamBody::from_bytes(buf)
+                } else {
+                    stream_file_range(file, range_len)
+                }
+            };
+            (Some((start, end)), total_len, body)
+        }
+        _ if head_only => (None, total_len, SsrStreamBody::empty()),
+        _ if total_len > STREAM_THRESHOLD_BYTES => {
+            let Ok(file) = tokio::fs::File::open(&serve_path).await else {
+                return Some(static_error(StatusCode::NOT_FOUND, false));
+            };
+            (None, total_len, stream_file_range(file, total_len))
+        }
+        _ => {
+            let Ok(bytes) = tokio::fs::read(&serve_path).await else {
+                return Some(static_error(StatusCode::NOT_FOUND, false));
+            };
+            let len = bytes.len() as u64;
+            (None, len, SsrStreamBody::from_bytes(bytes))
+        }
     };
-    let len = bytes.len() as u64;
+
     Some(build_file_response(
         orig_path,
-        None,
-        len,
-        SsrStreamBody::from_bytes(bytes),
+        range_pair,
+        body_len,
+        body,
         encoding,
         compressible,
         hashed,
@@ -585,33 +552,21 @@ fn serve_embedded_inner(
     if range == ByteRangeParse::Unsatisfiable {
         return Some(build_range_not_satisfiable(total_len, head_only));
     }
-    if let ByteRangeParse::Valid { start, end } = range {
-        let slice = &data[usize::try_from(start).unwrap_or(0)..=usize::try_from(end).unwrap_or(0)];
-        let body = if head_only {
-            SsrStreamBody::empty()
-        } else {
-            SsrStreamBody::from_bytes(Bytes::from_static(slice))
-        };
-        return Some(build_file_response(
-            orig_path,
+    let (range_pair, slice) = match range {
+        ByteRangeParse::Valid { start, end } => (
             Some((start, end)),
-            total_len,
-            body,
-            encoding,
-            compressible,
-            hashed,
-            etag,
-        ));
-    }
-
+            &data[usize::try_from(start).unwrap_or(0)..=usize::try_from(end).unwrap_or(0)],
+        ),
+        _ => (None, data),
+    };
     let body = if head_only {
         SsrStreamBody::empty()
     } else {
-        SsrStreamBody::from_bytes(Bytes::from_static(data))
+        SsrStreamBody::from_bytes(Bytes::from_static(slice))
     };
     Some(build_file_response(
         orig_path,
-        None,
+        range_pair,
         total_len,
         body,
         encoding,
@@ -677,25 +632,25 @@ fn is_prefetch_sw(file_name: Option<&str>) -> bool {
     })
 }
 
-fn build_not_modified_response(
+fn apply_common_static_headers(
+    mut builder: http::response::Builder,
     path: &Path,
-    etag: &str,
     encoding: Option<ContentEncoding>,
     compressible: bool,
     hashed: bool,
-) -> Response<SsrStreamBody> {
-    let file_name = path.file_name().and_then(OsStr::to_str);
-    let cache_control = if hashed {
-        CACHE_IMMUTABLE
-    } else {
-        CACHE_NO_CACHE
-    };
-
-    let mut builder = Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header(header::CACHE_CONTROL, cache_control);
-
-    if let Ok(tag_val) = HeaderValue::from_str(etag) {
+    etag: Option<&str>,
+) -> http::response::Builder {
+    builder = builder.header(
+        header::CACHE_CONTROL,
+        if hashed {
+            CACHE_IMMUTABLE
+        } else {
+            CACHE_NO_CACHE
+        },
+    );
+    if let Some(tag) = etag
+        && let Ok(tag_val) = HeaderValue::from_str(tag)
+    {
         builder = builder.header(header::ETAG, tag_val);
     }
     if let Some(enc) = encoding {
@@ -704,13 +659,29 @@ fn build_not_modified_response(
     if compressible || encoding.is_some() {
         builder = builder.header(header::VARY, "Accept-Encoding");
     }
-    if is_prefetch_sw(file_name) {
+    if is_prefetch_sw(path.file_name().and_then(OsStr::to_str)) {
         builder = builder.header("service-worker-allowed", "/");
     }
-
     builder
-        .body(SsrStreamBody::empty())
-        .expect("valid HTTP 304 response")
+}
+
+fn build_not_modified_response(
+    path: &Path,
+    etag: &str,
+    encoding: Option<ContentEncoding>,
+    compressible: bool,
+    hashed: bool,
+) -> Response<SsrStreamBody> {
+    apply_common_static_headers(
+        Response::builder().status(StatusCode::NOT_MODIFIED),
+        path,
+        encoding,
+        compressible,
+        hashed,
+        Some(etag),
+    )
+    .body(SsrStreamBody::empty())
+    .expect("valid HTTP 304 response")
 }
 
 fn build_range_not_satisfiable(total_len: u64, head_only: bool) -> Response<SsrStreamBody> {
@@ -740,14 +711,6 @@ fn build_file_response(
     hashed: bool,
     etag: Option<&str>,
 ) -> Response<SsrStreamBody> {
-    let content_type = content_type_for_path(path);
-    let file_name = path.file_name().and_then(OsStr::to_str);
-    let cache_control = if hashed {
-        CACHE_IMMUTABLE
-    } else {
-        CACHE_NO_CACHE
-    };
-
     let (status, content_length) = match range {
         Some((start, end)) => (StatusCode::PARTIAL_CONTENT, end - start + 1),
         None => (StatusCode::OK, total_len),
@@ -755,11 +718,10 @@ fn build_file_response(
 
     let mut builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_TYPE, content_type_for_path(path))
         .header(header::CONTENT_LENGTH, content_length)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CACHE_CONTROL, cache_control);
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
 
     if let Some((start, end)) = range {
         builder = builder.header(
@@ -767,22 +729,7 @@ fn build_file_response(
             format!("bytes {start}-{end}/{total_len}"),
         );
     }
-    if let Some(enc) = encoding {
-        builder = builder.header(header::CONTENT_ENCODING, enc.header_value());
-    }
-    if compressible || encoding.is_some() {
-        builder = builder.header(header::VARY, "Accept-Encoding");
-    }
-    if let Some(tag) = etag
-        && let Ok(tag_val) = HeaderValue::from_str(tag)
-    {
-        builder = builder.header(header::ETAG, tag_val);
-    }
-    if is_prefetch_sw(file_name) {
-        builder = builder.header("service-worker-allowed", "/");
-    }
-
-    builder
+    apply_common_static_headers(builder, path, encoding, compressible, hashed, etag)
         .body(body)
         .expect("valid HTTP static asset response")
 }
@@ -807,21 +754,35 @@ fn strip_prefix_path<'a>(prefix: &str, req_path: &'a str) -> Option<&'a str> {
     }
 }
 
+fn lower_ext<'a>(path: &Path, buf: &'a mut [u8; 16]) -> Option<&'a str> {
+    let ext = path.extension()?.to_str()?;
+    let bytes = ext.as_bytes();
+    if bytes.len() > buf.len() || !bytes.is_ascii() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
 fn is_compressible_path(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
-        return false;
-    };
-    ext.eq_ignore_ascii_case("js")
-        || ext.eq_ignore_ascii_case("mjs")
-        || ext.eq_ignore_ascii_case("css")
-        || ext.eq_ignore_ascii_case("html")
-        || ext.eq_ignore_ascii_case("htm")
-        || ext.eq_ignore_ascii_case("json")
-        || ext.eq_ignore_ascii_case("svg")
-        || ext.eq_ignore_ascii_case("txt")
-        || ext.eq_ignore_ascii_case("xml")
-        || ext.eq_ignore_ascii_case("webmanifest")
-        || ext.eq_ignore_ascii_case("wasm")
+    let mut buf = [0u8; 16];
+    matches!(
+        lower_ext(path, &mut buf),
+        Some(
+            "js" | "mjs"
+                | "css"
+                | "html"
+                | "htm"
+                | "json"
+                | "svg"
+                | "txt"
+                | "xml"
+                | "webmanifest"
+                | "wasm"
+        )
+    )
 }
 
 fn dir_weak_etag(meta: &fs::Metadata, encoding: Option<ContentEncoding>) -> String {
@@ -923,54 +884,30 @@ fn is_hashed_asset(file_name: &str) -> bool {
 }
 
 fn content_type_for_path(path: &Path) -> &'static str {
-    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
-        return "application/octet-stream";
-    };
-    if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") {
-        "text/javascript; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("css") {
-        "text/css; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
-        "text/html; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("txt") {
-        "text/plain; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("map") {
-        "application/json; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("webmanifest") {
-        "application/manifest+json; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("xml") {
-        "application/xml; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("svg") {
-        "image/svg+xml"
-    } else if ext.eq_ignore_ascii_case("wasm") {
-        "application/wasm"
-    } else if ext.eq_ignore_ascii_case("png") {
-        "image/png"
-    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
-        "image/jpeg"
-    } else if ext.eq_ignore_ascii_case("webp") {
-        "image/webp"
-    } else if ext.eq_ignore_ascii_case("avif") {
-        "image/avif"
-    } else if ext.eq_ignore_ascii_case("gif") {
-        "image/gif"
-    } else if ext.eq_ignore_ascii_case("woff2") {
-        "font/woff2"
-    } else if ext.eq_ignore_ascii_case("woff") {
-        "font/woff"
-    } else if ext.eq_ignore_ascii_case("ttf") {
-        "font/ttf"
-    } else if ext.eq_ignore_ascii_case("otf") {
-        "font/otf"
-    } else if ext.eq_ignore_ascii_case("ico") {
-        "image/x-icon"
-    } else if ext.eq_ignore_ascii_case("mp4") {
-        "video/mp4"
-    } else if ext.eq_ignore_ascii_case("webm") {
-        "video/webm"
-    } else if ext.eq_ignore_ascii_case("pdf") {
-        "application/pdf"
-    } else {
-        "application/octet-stream"
+    let mut buf = [0u8; 16];
+    match lower_ext(path, &mut buf) {
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("webmanifest") => "application/manifest+json; charset=utf-8",
+        Some("xml") => "application/xml; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("wasm") => "application/wasm",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("gif") => "image/gif",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("ico") => "image/x-icon",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
     }
 }

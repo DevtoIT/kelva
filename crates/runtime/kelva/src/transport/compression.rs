@@ -125,6 +125,18 @@ pub fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
 
 #[cfg(feature = "compression")]
 pub(crate) fn is_compressible_content_type(headers: &HeaderMap) -> bool {
+    const TYPES: [&str; 10] = [
+        "text/html",
+        "application/x-kelva-stream",
+        "application/x-kelva-rpc",
+        "text/plain",
+        "application/json",
+        "text/css",
+        "text/javascript",
+        "application/javascript",
+        "image/svg+xml",
+        "application/xml",
+    ];
     let Some(ct) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -132,16 +144,7 @@ pub(crate) fn is_compressible_content_type(headers: &HeaderMap) -> bool {
         return false;
     };
     let mime = ct.split(';').next().unwrap_or(ct).trim();
-    mime.eq_ignore_ascii_case("text/html")
-        || mime.eq_ignore_ascii_case("application/x-kelva-stream")
-        || mime.eq_ignore_ascii_case("application/x-kelva-rpc")
-        || mime.eq_ignore_ascii_case("text/plain")
-        || mime.eq_ignore_ascii_case("application/json")
-        || mime.eq_ignore_ascii_case("text/css")
-        || mime.eq_ignore_ascii_case("text/javascript")
-        || mime.eq_ignore_ascii_case("application/javascript")
-        || mime.eq_ignore_ascii_case("image/svg+xml")
-        || mime.eq_ignore_ascii_case("application/xml")
+    TYPES.iter().any(|&t| mime.eq_ignore_ascii_case(t))
 }
 
 #[cfg(feature = "compression")]
@@ -288,100 +291,78 @@ impl std::io::Write for SharedVecWriter {
 }
 
 #[cfg(feature = "compression")]
-async fn compress_stream_chunks<E: std::io::Write>(
-    encoder: &mut E,
+async fn run_stream_encoder<E: std::io::Write>(
+    mut encoder: E,
     mut take_buf: impl FnMut(&mut E) -> Vec<u8>,
-    rx: &mut mpsc::Receiver<Bytes>,
-    tx: &mpsc::Sender<Bytes>,
-) -> bool {
+    finish: impl FnOnce(E) -> Option<Vec<u8>>,
+    mut rx: mpsc::Receiver<Bytes>,
+    tx: mpsc::Sender<Bytes>,
+) {
     while let Some(chunk) = rx.recv().await {
         if chunk.is_empty() {
             continue;
         }
         if encoder.write_all(&chunk).is_err() || encoder.flush().is_err() {
-            return false;
+            return;
         }
-        let out = take_buf(encoder);
+        let out = take_buf(&mut encoder);
         if !out.is_empty() && tx.send(Bytes::from(out)).await.is_err() {
-            return false;
+            return;
         }
     }
-    true
+    if let Some(tail) = finish(encoder)
+        && !tail.is_empty()
+    {
+        let _ = tx.send(Bytes::from(tail)).await;
+    }
 }
 
 #[cfg(feature = "compression")]
-fn spawn_stream_compressor(
-    encoding: ContentEncoding,
-    mut rx: mpsc::Receiver<Bytes>,
-) -> SsrStreamBody {
+fn spawn_stream_compressor(encoding: ContentEncoding, rx: mpsc::Receiver<Bytes>) -> SsrStreamBody {
     let (tx, body) = SsrStreamBody::channel(16);
     tokio::spawn(async move {
         match encoding {
             ContentEncoding::Br => {
-                let mut encoder = brotli::CompressorWriter::new(
+                let enc = brotli::CompressorWriter::new(
                     SharedVecWriter::new(),
                     4096,
                     4,
                     STREAM_BROTLI_LGWIN,
                 );
-                if !compress_stream_chunks(
-                    &mut encoder,
-                    |enc| enc.get_mut().take_reusing_capacity(),
-                    &mut rx,
-                    &tx,
+                run_stream_encoder(
+                    enc,
+                    |e| e.get_mut().take_reusing_capacity(),
+                    |e| Some(e.into_inner().into_vec()),
+                    rx,
+                    tx,
                 )
-                .await
-                {
-                    return;
-                }
-                let tail = encoder.into_inner().into_vec();
-                if !tail.is_empty() {
-                    let _ = tx.send(Bytes::from(tail)).await;
-                }
+                .await;
             }
             ContentEncoding::Zstd => {
-                let Ok(mut encoder) = zstd::stream::write::Encoder::new(SharedVecWriter::new(), 3)
-                else {
-                    return;
-                };
-                if !compress_stream_chunks(
-                    &mut encoder,
-                    |enc| enc.get_mut().take_reusing_capacity(),
-                    &mut rx,
-                    &tx,
-                )
-                .await
-                {
-                    return;
-                }
-                if let Ok(writer) = encoder.finish() {
-                    let tail = writer.into_vec();
-                    if !tail.is_empty() {
-                        let _ = tx.send(Bytes::from(tail)).await;
-                    }
+                if let Ok(enc) = zstd::stream::write::Encoder::new(SharedVecWriter::new(), 3) {
+                    run_stream_encoder(
+                        enc,
+                        |e| e.get_mut().take_reusing_capacity(),
+                        |e| e.finish().ok().map(SharedVecWriter::into_vec),
+                        rx,
+                        tx,
+                    )
+                    .await;
                 }
             }
             ContentEncoding::Gzip => {
-                let mut encoder = flate2::write::GzEncoder::new(
+                let enc = flate2::write::GzEncoder::new(
                     SharedVecWriter::new(),
                     flate2::Compression::fast(),
                 );
-                if !compress_stream_chunks(
-                    &mut encoder,
-                    |enc| enc.get_mut().take_reusing_capacity(),
-                    &mut rx,
-                    &tx,
+                run_stream_encoder(
+                    enc,
+                    |e| e.get_mut().take_reusing_capacity(),
+                    |e| e.finish().ok().map(SharedVecWriter::into_vec),
+                    rx,
+                    tx,
                 )
-                .await
-                {
-                    return;
-                }
-                if let Ok(writer) = encoder.finish() {
-                    let tail = writer.into_vec();
-                    if !tail.is_empty() {
-                        let _ = tx.send(Bytes::from(tail)).await;
-                    }
-                }
+                .await;
             }
         }
     });
