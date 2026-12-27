@@ -1,6 +1,6 @@
 ---
 title: Server actions and RPC
-description: How kelvac discovers backend actions, generates typed rpc.gen.ts clients, and dispatches binary KVRQ requests over /_kv/rpc with build skew protection.
+description: How kelvac discovers backend actions, generates typed rpc.gen.ts clients, handles progressive Form submissions, and streams single-round-trip route revalidations.
 canonical: https://kelva.dev/docs/actions
 ---
 
@@ -9,11 +9,11 @@ import { CodeTab, CodeTabs } from '~/components/docs/CodeTabs';
 
 # Server actions and RPC
 
-Server actions let client event handlers call backend functions with compile-time type safety and binary framing. There are no hand-written REST endpoints, JSON schemas, or manual fetch wrappers.
+Server actions let client event handlers and forms call backend functions with compile-time type safety and binary framing. You do not write REST endpoints, JSON schemas, or manual fetch wrappers.
 
 ## Action discovery and client generation
 
-During `kelvac build`, the `[view]` plugin runs a `discover` pass over the backend source files listed in `kelva.toml`:
+During `kelvac build`, the `[view]` plugin runs a `discover` pass over the backend source files or directories listed in `kelva.toml`:
 
 ```toml
 [build]
@@ -22,23 +22,25 @@ tsconfig = "web/tsconfig.json"
 
 [view]
 plugin = "rs"
-actions = ["server/src/main.rs"]
+actions = ["server/src"]
 actions_client_out = "web/src/rpc.gen.ts"
 
 [transport]
 plugin = "rs-hyper"
 ```
 
-From the discovered signatures, `kelvac` produces two synchronized artifacts:
+Entries in `[view].actions` can point to individual files or directories. When an entry points to a directory, `kelvac` scans it recursively in sorted order, skips hidden entries and `target/`, and deduplicates matched `.rs` files.
 
-1. **Client stubs (`web/src/rpc.gen.ts`)**: TypeScript interfaces, KBP schema registrations, and typed `async` functions that call `callRpc` from `@kelva/core/rpc`.
-2. **Server dispatch (`gen/transport.gen.rs`)**: Binary `KVRQ` decoders, budget checks, action invocation glue, and `KBP` response encoders mounted at `POST /_kv/rpc`.
+From the discovered signatures, `kelvac` generates two synchronized artifacts:
+
+1. `web/src/rpc.gen.ts` contains TypeScript interfaces, `KBP` schema registrations, typed `async` functions backed by `callRpc`, and static form metadata (`rpcId`, `formPath`, and `decodeFormData`).
+2. `gen/transport.gen.rs` contains binary `KVRQ` decoders, progressive form `POST` decoders, budget checks, action invocation glue, and `KBP` response encoders mounted at `/_kv/rpc`.
 
 Each action receives a deterministic 32-bit `rpc_id` computed with `BLAKE3` over `"KLVA-RPC-V1\0"`, the source file path, and the function name.
 
 ## Calling actions from `lazy$()`
 
-Import the generated function in any TSX file and invoke it inside a `lazy$()` handler or client effect:
+Import the generated function in any TSX file and call it inside a `lazy$()` handler or client effect:
 
 <CodeTabs labels={['TSX', 'Rust']}>
 <CodeTab>
@@ -86,35 +88,98 @@ impl App {
 </CodeTab>
 </CodeTabs>
 
+## Progressive forms with `<Form>` and `useFormStatus()`
+
+Pass any generated action directly to `<Form action={...}>` from `@kelva/core`. `<Form>` renders `<form method="post" action="/_kv/rpc?id=...">` with synchronous `onSubmit$prevent` handling.
+
+<CodeTabs labels={['TSX', 'Rust']}>
+<CodeTab>
+
+```tsx
+import type { Component } from '@kelva/core';
+
+import { Form, useFormStatus } from '@kelva/core';
+
+import { createNote } from '~/rpc.gen';
+
+const SubmitButton: Component = () => {
+	const status = useFormStatus();
+	return (
+		<button type="submit" disabled={() => status.pending.value}>
+			{() => (status.pending.value ? 'Saving...' : 'Save note')}
+		</button>
+	);
+};
+
+export const NotesForm: Component = () => (
+	<Form action={createNote} resetOnSuccess>
+		<input name="title" type="text" required />
+		<SubmitButton />
+	</Form>
+);
+```
+
+</CodeTab>
+<CodeTab>
+
+```rust
+impl App {
+    #[kelva::action]
+    async fn create_note(&self, req: &mut RequestContext, title: String) -> Result<()> {
+        self.save_note(&title).await?;
+        req.revalidate();
+        Ok(())
+    }
+}
+```
+
+</CodeTab>
+</CodeTabs>
+
+- When JavaScript is active, `<Form>` intercepts submission synchronously, sets `data-kv-pending` on the `<form>` element, decodes `FormData` into typed arguments via `action.decodeFormData`, and dispatches a binary `KVRQ` request.
+- `FormProps` accepts `action`, `resetOnSuccess`, `onSuccess$`, and `onError$`, plus standard `<form>` HTML attributes.
+- `useFormStatus()` returns `{ pending: ReadonlySignal<boolean>, error: ReadonlySignal<Error | null> }` for nested controls in CSR. In SSR views without full component hydration, style pending controls with `form[data-kv-pending]`.
+- Before JavaScript loads (or when scripts are disabled), the browser submits `POST /_kv/rpc?id=<hex>` as `application/x-www-form-urlencoded`. The server checks `Origin` and `Sec-Fetch-Site` headers against `Host` to reject cross-site submissions with `403 Forbidden`, decodes primitive, string, option, list, or flat struct parameters, runs the action, and responds with `303 See Other` to `req.redirect(...)` or the request `Referer` (fallback `"/"`).
+
+## Single-round-trip redirects and revalidation
+
+Actions that mutate server state can update or redirect the active route in the same HTTP round trip through `RequestContext`:
+
+- `req.redirect("/login")` sets `x-kelva-redirect` on `KVRQ` responses (triggering soft navigation or `window.location.assign`) and sets the `303 See Other` `Location` target on progressive form `POST` requests.
+- `req.revalidate()` re-renders the caller's active route URL (sent by `callRpc` in `x-kelva-route` alongside `x-kelva-layouts`) and streams the updated view after the `RpcValue` chunk in a single response (`x-kelva-revalidated: 1`).
+- `req.revalidate_path("/notes")` re-renders an explicit path in the same response when it matches or shares the active stream view.
+
+When `x-kelva-revalidated: 1` is returned, `callRpc` resolves the action's return value for the caller and pipes subsequent `HtmlShell`, `KbpFrame`, `AsyncHtmlSwap`, `BoundaryError`, and `StreamEnd` chunks into `@kelva/router/stream`, clearing the client stream cache automatically.
+
 ## Binary `KVRQ` over `/_kv/rpc`
 
 When a generated client function runs:
 
-1. The browser encodes the arguments into a `KVRQ` binary frame containing the wire version, argument count, `build_hash`, `rpc_id`, 8-byte `TaggedSlot` descriptors, and an aligned value arena.
-2. It sends `POST /_kv/rpc` with `Content-Type: application/x-kelva-rpc`.
+1. The browser encodes the arguments into a `KVRQ` binary frame with the wire version, argument count, `build_hash`, `rpc_id`, 8-byte `TaggedSlot` descriptors, and an aligned value arena.
+2. It sends `POST /_kv/rpc` with `Content-Type: application/x-kelva-rpc` (plus `x-kelva-route` and `x-kelva-layouts` when stream navigation is installed).
 3. The server validates the media type, enforces body size (default `1 MiB`) and body read timeout (default `15 s`), parses the `KVRQ` header, and checks `build_hash`.
-4. Generated decoders enforce nesting depth (`64`) and decode budget (`65,536` units) before invoking the action.
-5. On success, the server encodes the return value into a `KBP` frame wrapped in an `application/x-kelva-stream` (`RpcValue` + `StreamEnd`) response with `Cache-Control: no-store`.
+4. Generated decoders enforce nesting depth (`64`), integer width bounds, and decode budget (`65,536` units) before calling the action.
+5. On success, the server streams an `RpcValue` chunk (followed by revalidated route chunks when `req.revalidate()` or `req.revalidate_path(...)` was called) and `StreamEnd` with `Cache-Control: no-store`.
 
 For exact byte layouts, see [Wire protocols](/docs/reference/protocols).
 
 ## Build skew handling
 
-Every `KVRQ` request carries the client's `build_hash`. If the server has been redeployed with a newer build whose `build_hash` differs:
+Every `KVRQ` request carries the client's `build_hash`. If the server runs a newer build with a different `build_hash`:
 
 - The server responds with `409 Conflict` and header `x-kelva-skew: 1`.
-- `callRpc` defaults to `onSkew: 'reload'`, which reloads the page automatically instead of decoding incompatible schemas.
-- If you override `onSkew: 'throw'` (or supply a custom `onSkew` handler), `callRpc` throws `KelvaSkewError` (exported from `@kelva/core/rpc`) so your UI can handle the mismatch.
+- `callRpc` defaults to `onSkew: 'reload'`, which reloads the page instead of decoding incompatible schemas.
+- If you pass `onSkew: 'throw'` (or a custom `onSkew` callback), `callRpc` throws `KelvaSkewError` (exported from `@kelva/core/rpc`).
 
 <Callout variant="tip" title="Handling skew in event handlers">
-You do not need to catch `KelvaSkewError` with the default `onSkew: 'reload'` behavior. Catch `KelvaSkewError` only when you pass `onSkew: 'throw'` or use a custom handler to prompt the user before reloading.
+You do not need to catch `KelvaSkewError` with the default `onSkew: 'reload'` behavior. Catch `KelvaSkewError` only when you pass `onSkew: 'throw'` or use a custom callback to prompt the user before reloading.
 </Callout>
 
 ## Boundary schema constraints
 
-Arguments and return values crossing `/_kv/rpc` must map to Kelva's `IrType` system:
+Arguments and return values crossing `/_kv/rpc` map to Kelva's `IrType` system:
 
-- **Supported**: `bool`, `i32`, `i64`, `f64`, UTF-8 strings, byte arrays (`Uint8Array` / `Vec<u8>`), `TrustedHtml`, `Option<T>` (non-nested), lists, ordered maps, ordered sets, non-empty tuples, structs, tagged enums, and [sealed handles](/docs/server-handles).
-- **Not supported**: unit/void return values (return `bool` or a serializable value instead), nested `Option<Option<T>>`, functions/closures, or cyclic references without explicit struct indirection.
+- Supported types include `void` / `()` (`Promise<void>`), `bool`, narrow and wide integers (`u8..u64`, `i8..i64`, `usize`, `isize`), `f32`, `f64`, UTF-8 strings, `Date` / `SystemTime`, byte arrays (`Uint8Array` / `Vec<u8>`), `TrustedHtml`, non-nested `Option<T>`, lists, maps, sets, non-empty tuples, structs, tagged enums, and [sealed handles](/docs/server-handles) (including `ServerHandle<T>` fields nested inside input structs, enums, and lists).
+- Unsupported types include nested `Option<Option<T>>`, `u128` / `i128`, functions or closures, and cyclic type aliases without struct indirection.
 
-For Rust-specific `#[kelva::action]` signatures, `RequestContext`, and rejected Rust types, see [Rust actions, handles, and Vault](/docs/backends/rust/actions-handles).
+For Rust-specific `#[kelva::action]` signatures, `RequestContext`, and derive macros, see [Rust actions, handles, and Vault](/docs/backends/rust/actions-handles).

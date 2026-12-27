@@ -48,14 +48,14 @@ The verifier rejects the following inside `@pure` functions with `E0303`:
 
 ## View and boundary constraints
 
-`kelvac-frontend` recognizes Kelva intrinsics (`signal`, `store`, `computed`, `ref`, `onMountClient`, `effectClient`, `lazy$`, `AsyncBoundary`, `Slot`, `Link`, `ServerHandle`, `TrustedHtml`, `i32`, `i64`, `f64`) automatically or via `@kelva/core` imports.
+`kelvac-frontend` recognizes Kelva intrinsics (`signal`, `store`, `computed`, `createEffect`, `onCleanup`, `createContext`, `useContext`, `ref`, `onMountClient`, `effectClient`, `lazy$`, `AsyncBoundary`, `AsyncComponent`, `ErrorBoundary`, `Portal`, `Form`, `useFormStatus`, `Slot`, `Link`, `ServerHandle`, `TrustedHtml`, `i32`, `i64`, `f64`) automatically or via `@kelva/core` imports.
 
 Keep these rules in mind when writing Layer 2 components:
 
-- **No live signals into `<AsyncBoundary>` (`E0202`)**: Do not pass a `Signal` or `store` prop into `<AsyncBoundary>`. Pass a resolved plain schema value or a `ServerHandle`.
-- **No cyclic `computed()` dependencies (`E0305`)**: Computed signal graphs inside a component must be acyclic.
-- **Explicit types on TS RPC exports (`E0304`)**: Every exported `async` RPC function in TypeScript must annotate all parameter types and its return type, and cannot use rest parameters (`E0303`).
-- **Static client-only code lives in hooks or `lazy$()`**: Browser APIs (`window`, `document`, `localStorage`) belong inside `onMountClient`, `effectClient`, or `lazy$()`, never in the server render body.
+- Do not pass a live `Signal` or `store` prop into `<AsyncBoundary>` (`E0202`). Pass a plain resolved schema value (`InputProps` on `AsyncComponent<LoadedProps, InputProps>`) or a `ServerHandle`.
+- Computed signal graphs inside a component must be acyclic (`E0305`).
+- Every exported `async` RPC function in TypeScript must annotate all parameter types and its return type (`E0304`), and cannot use rest parameters (`E0303`).
+- Browser APIs (`window`, `document`, `localStorage`) belong inside `onMountClient`, `effectClient`, or `lazy$()`, never in the server render body.
 
 ## Boundary schema types (`IrType`)
 
@@ -63,6 +63,7 @@ Props, signals, and RPC parameters or return values that cross the server-client
 
 | TypeScript type | `IrType` | Notes |
 | :--- | :--- | :--- |
+| `void` / `Promise<void>` | `Unit` | RPC return type for unit actions |
 | `boolean` | `Bool` | Also boolean literals |
 | `number` | `F64` | Also numeric literals |
 | `bigint` | `I64` | Also bigint literals |
@@ -98,10 +99,11 @@ The compiler rejects open or non-serializable types at boundaries:
 - Function types and constructor types (except recognized event handler props on components)
 - Tuple rest elements (`[string, ...number[]]`)
 - `this` types
-- More than 65,534 boundary schemas in a single build (`u16::MAX - 1`)
+- Ambiguous unboxed general unions whose variants cannot be distinguished at runtime in JavaScript
+- More than 65,534 boundary schemas (`u16::MAX - 1`) or more than 255 variants in an enum
 
 <Callout variant="note" title="Rust action type rules">
-  When discovering server actions from Rust via `[view].actions`, additional Rust-specific rules apply (for example, `BTreeMap` and `BTreeSet` are supported while `HashMap`, `HashSet`, `Box`, `Cow`, and `()` unit returns are rejected). See [Actions, handles, and Vault](/docs/backends/rust/actions-handles).
+  When discovering server actions from Rust via `[view].actions`, `kelvac-view-rs` supports `()`, `Result<()>`, `u8..u64`, `i8..i64`, `usize`, `isize`, `f32`, `f64`, `SystemTime`, `BTreeMap`, `HashMap`, `BTreeSet`, `HashSet`, and nested `ServerHandle<T>` fields, while rejecting `Box<T>`, `Cow<'_, T>`, `u128`/`i128`, and `Option<Option<T>>`. See [Actions, handles, and Vault](/docs/backends/rust/actions-handles).
 </Callout>
 
 ## IR optimizations and `build_hash`
@@ -142,8 +144,8 @@ This `build_hash` drives two mechanisms:
 
 ## Common errors and troubleshooting
 
-- **Top-level `onMountClient` or `effectClient`**: Call `onMountClient` and `effectClient` inside a component function body, not at module top level. Calling them at module scope disconnects them from the component scope and breaks disposal on soft navigation.
-- **Missing `KELVA_SECRET_KEY` in release builds**: Release builds of `kelva-hyper` refuse to start when `KELVA_SECRET_KEY` is unset, unless you configure a `Keyring` or `HandleCodec` explicitly on `Server`. Set `KELVA_SECRET_KEY` to a 64-character hex string (32 bytes) or any non-empty UTF-8 secret.
-- **`409 Conflict` build skew on RPC**: Occurs when a browser tab from an older deployment calls `/_kv/rpc` against a newer server (`x-kelva-skew: 1`). By default, `callRpc` reloads the page (`onSkew: 'reload'`). Override `onSkew: 'throw'` only if you want to catch `KelvaSkewError` and prompt the user manually.
-- **`<AsyncBoundary>` child prop type errors**: TypeScript expects required props on an async child component (for example, `<MetricsPanel />`) because the server loader supplies those props at request time. Add `{/* @ts-expect-error Server-loaded props are supplied by Routes::<name> */}` directly above the child element inside `<AsyncBoundary>`.
-- **Action not found or missing from `rpc.gen.ts`**: List every Rust source file containing `#[kelva::action]` under `[view].actions` in `kelva.toml`, then run `kelvac build` to regenerate `web/src/rpc.gen.ts` and `gen/transport.gen.rs`.
+- Call `onMountClient`, `effectClient`, and `onCleanup` inside a component or effect execution scope, not at module top level. Calling them at module scope disconnects them from component disposal on soft navigation.
+- Release builds of `kelva-hyper` refuse to start when `KELVA_SECRET_KEY` is unset, unless you configure a `Keyring` or `HandleCodec` explicitly on `Server`. Set `KELVA_SECRET_KEY` to a 64-character hex string (32 bytes) or any non-empty UTF-8 secret.
+- A `409 Conflict` response with `x-kelva-skew: 1` on `/_kv/rpc` occurs when an older browser tab calls a newer server deployment. By default, `callRpc` reloads the page (`onSkew: 'reload'`). Set `onSkew: 'throw'` only if you want to catch `KelvaSkewError` manually.
+- Type async boundary children with `AsyncComponent<LoadedProps, InputProps>` from `@kelva/core` so JSX call sites check only `InputProps` while the component body receives `Readonly<LoadedProps & InputProps>`.
+- Point `[view].actions` in `kelva.toml` at your Rust source directory (such as `["server/src"]`) or individual `.rs` files, then run `kelvac build` to regenerate `web/src/rpc.gen.ts` and `gen/transport.gen.rs`.

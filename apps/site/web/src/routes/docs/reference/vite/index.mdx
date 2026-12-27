@@ -1,12 +1,12 @@
 ---
 title: "@kelva/vite"
-description: API reference for @kelva/vite unified kelva() plugin modes (mpa, spa, ssr) and standalone Vite plugins.
+description: API reference for @kelva/vite unified kelva() plugin modes (mpa, spa, ssr), client lazy$() code splitting, static JSX thunk elision, and standalone plugins.
 canonical: https://kelva.dev/docs/reference/vite
 ---
 
 # `@kelva/vite`
 
-`@kelva/vite` integrates Kelva JSX transforms, MDX compilation, MPA/SPA file discovery, chunk splitting, and Layer 2 SSR asset bundling with Vite 8 and Rolldown.
+`@kelva/vite` integrates Kelva JSX transforms, client `lazy$()` code splitting, MDX compilation, MPA/SPA file discovery, SSR chunk splitting, and Layer 2 asset bundling with Vite 8 and Rolldown.
 
 ## Unified `kelva(options)` plugin
 
@@ -18,6 +18,7 @@ canonical: https://kelva.dev/docs/reference/vite
 kelva({
 	mode: 'mpa',
 	mdx: true, // KelvaMdxOptions | boolean
+	lazy: true, // KelvaClientLazyOptions | boolean
 	jsx: true, // KelvaJsxOptions | boolean
 	pages: {
 		pagesDir: 'src/pages', // falls back to 'pages'
@@ -28,7 +29,7 @@ kelva({
 });
 ```
 
-Discovers `index.tsx` and `index.mdx` under `pagesDir`, extracts static `head` or MDX frontmatter, serves HTML routes in Vite dev (`configureServer`), and emits per-page HTML files and precompressed `.br`/`.gz`/`.zst` assets on build. Pass `pages: false` to manage HTML entries manually.
+Discovers `index.tsx` and `index.mdx` under `pagesDir`, splits eligible `lazy$()` handlers into on-demand dynamic chunks, extracts static `head` or MDX frontmatter, serves HTML routes in Vite dev (`configureServer`), and emits per-page HTML files and precompressed `.br`/`.gz`/`.zst` assets on build. Pass `pages: false` to manage HTML entries manually.
 
 ### `mode: 'spa'` (Layer 1)
 
@@ -36,6 +37,7 @@ Discovers `index.tsx` and `index.mdx` under `pagesDir`, extracts static `head` o
 kelva({
 	mode: 'spa',
 	mdx: true, // KelvaMdxOptions | boolean
+	lazy: true, // KelvaClientLazyOptions | boolean
 	jsx: true, // KelvaJsxOptions | boolean
 	routes: {
 		routesDir: 'src/routes', // falls back to 'routes'
@@ -46,7 +48,7 @@ kelva({
 });
 ```
 
-Scans `routesDir` and generates `virtual:kelva/routes` with lazy route imports, nested/named layouts, `404` fallbacks, and Vite dev file watching. Pass `routes: false` to provide a manual route table.
+Scans `routesDir` and generates `virtual:kelva/routes` with lazy route imports (`default`, `head`, `loader`, `staleTime`, `cache`), nested/named layouts, `404` fallbacks, client `lazy$()` code splitting, and Vite dev file watching. Pass `routes: false` to provide a manual route table.
 
 ### `mode: 'ssr'` (Layer 2)
 
@@ -89,18 +91,25 @@ kelva({
 
 SSR mode does not run a Vite dev server proxy. Use `kelvac dev`, which supervises the backend server alongside `vite build --watch` and `css_watch`.
 
+## Client-mode `lazy$()` splitting and JSX thunk precision
+
+- `kelvaClientLazy(options?: KelvaClientLazyOptions)` runs in `mode: 'mpa'` and `mode: 'spa'` (disable with `lazy: false`). It rewrites `lazy$(fn, options?)` calls into dynamic `import('virtual:kelva/lazy/<hash>')` chunks whenever the handler body is at least `thresholdBytes` (default `1024`, exported as `DEFAULT_LAZY_THRESHOLD_BYTES`) or references external top-level imports not used outside `lazy$()`, pruning moved imports from the parent chunk and preserving `LazyEventOptions` (`preventDefault`, `stopPropagation`, `self`) and captured local `Signal`, `store`, or `ref` bindings.
+- `kelvaJsx(options?: KelvaJsxOptions)` tracks top-level `import` bindings, unmutated module-scope `const` literals, lexical shadowing, and `$prevent`/`$stop`/`$self` event handler props so static attributes like `class={styles.card}` emit directly without `() => ...` reactive thunk wrappers.
+
 ## Standalone plugins and helpers
 
 `@kelva/vite` exports each sub-plugin and helper individually:
 
 | Export | Purpose |
 | :--- | :--- |
-| `kelvaJsx(options?)` | Wraps reactive JSX expressions in thunks for fine-grained updates. Options: `include`, `exclude`, `allowVirtualPrefixes`. |
-| `kelvaMdx(options?)` | Compiles `.mdx` files to Kelva TSX and parses flat YAML frontmatter into `export const meta`. Options: `include`, `exclude`, `jsxImportSource`, `remarkPlugins`, `rehypePlugins`. |
+| `kelvaClientLazy(options?)` | Splits eligible MPA/SPA `lazy$(fn, options?)` handlers into virtual dynamic chunks (`include`, `exclude`, `thresholdBytes`, `virtualPrefix`). |
+| `kelvaJsx(options?)` | Wraps dynamic JSX expressions in reactive thunks while eliding static imports and `const` bindings (`include`, `exclude`, `allowVirtualPrefixes`). |
+| `kelvaMdx(options?)` | Compiles `.mdx` files to Kelva TSX and parses flat YAML frontmatter into `export const meta` (`include`, `exclude`, `jsxImportSource`, `remarkPlugins`, `rehypePlugins`). |
 | `kelvaMpa(options?)` | Standalone Layer 0 MPA page discovery plugin. |
 | `kelvaRoutes(options?)` | Standalone Layer 1 SPA file-based route generator (`virtual:kelva/routes`). |
 | `kelvaSplit(options)` | Splits client chunks from a `kelva-manifest.json` file or inline `ClientSplitManifest`. |
 | `kelvaSsr(options?)` | Full Layer 2 SSR plugin array (`[ssrPlugin, splitPlugin, jsxPlugin]`). |
+| `transformKelvaClientLazy` | Programmatic client `lazy$()` chunk-splitting transform (`DEFAULT_LAZY_THRESHOLD_BYTES`, `DEFAULT_VIRTUAL_LAZY_PREFIX`). |
 | `transformKelvaJsx` | Programmatic JSX expression transform helper. |
 | `compileKelvaMdx` | Programmatic MDX compilation helper. |
 | `parseMdxFrontmatter` | Extracts flat YAML frontmatter and body from an MDX string. |

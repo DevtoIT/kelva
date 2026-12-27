@@ -1,6 +1,6 @@
 ---
 title: kelva.toml
-description: Complete schema, defaults, and validation rules for kelva.toml across build, view, transport, dev, mdx, and sitemap sections.
+description: Complete schema, defaults, and validation rules for kelva.toml across build, view, transport, dev, mdx, sitemap, and inspect sections.
 canonical: https://kelva.dev/docs/reference/config
 ---
 
@@ -23,7 +23,7 @@ chunk_base = "/_kv/"
 
 [view]
 plugin = "rs"
-actions = ["server/src/main.rs"]
+actions = ["server/src"]
 actions_client_out = "web/src/rpc.gen.ts"
 
 [transport]
@@ -45,6 +45,13 @@ enabled = true
 [sitemap]
 base_url = "https://example.com"
 out = "web/public/sitemap.xml"
+
+[inspect.budgets]
+lcp_ms = 2500.0
+cls = 0.05
+pre_fcp_external_js = 0
+console_errors = 0
+csp_violations = 0
 ```
 
 ## `[build]` (required)
@@ -74,7 +81,7 @@ Configures the view codegen and action discovery plugin.
 | :--- | :--- | :--- | :--- |
 | `plugin` | string | none | Named view plugin (`"rs"` built in, or `kelvac-view-<name>` on `PATH`). |
 | `cmd` | string[] | none | Explicit executable and arguments to run over stdio JSON. |
-| `actions` | path[] | `[]` | Backend source files scanned during the `discover` phase (deduplicated). |
+| `actions` | path[] | `[]` | Backend source files or directories scanned during `discover` (directories recursively collect `*.rs` in sorted order, skipping dotfiles and `target/`, deduplicated). |
 | `actions_client_out` | path | `<out_dir>/rpc.gen.ts` | Output path for the generated TypeScript RPC client when RPCs are discovered. |
 | `<extra keys>` | TOML values | `{}` | Converted to JSON and passed to the plugin in `options`. |
 
@@ -138,3 +145,23 @@ Generates an XML sitemap during `kelvac build`.
 <Callout variant="note" title="Static routes only">
   `[sitemap]` includes only static routes. `404` routes and routes with dynamic (`[param]`) or catch-all (`[...slug]`) segments are excluded automatically.
 </Callout>
+
+## `[inspect.budgets]` (optional)
+
+Configures performance, traffic, and error thresholds enforced by `kelvac inspect --check` (and overridable per run with `--budget <metric=limit>`). Unknown keys are rejected (`deny_unknown_fields`), and float metrics must be finite non-negative numbers.
+
+| Key | Type | Unit | Description |
+| :--- | :--- | :--- | :--- |
+| `ttfb_ms` | float | `ms` | Maximum Time to First Byte. |
+| `fcp_ms` | float | `ms` | Maximum First Contentful Paint. |
+| `lcp_ms` | float | `ms` | Maximum Largest Contentful Paint. |
+| `cls` | float | score | Maximum Cumulative Layout Shift. |
+| `tbt_ms` | float | `ms` | Maximum Total Blocking Time. |
+| `inp_ms` | float | `ms` | Maximum Interaction to Next Paint. |
+| `pre_fcp_external_js` | integer | files | Maximum external JS files requested before FCP. |
+| `duplicate_origin_fetches` | integer | requests | Maximum duplicate origin requests for the same URL. |
+| `max_wire_bytes` | integer | bytes | Maximum total compressed wire bytes transferred. |
+| `console_errors` | integer | count | Maximum browser `console.error` / uncaught exception count. |
+| `csp_violations` | integer | count | Maximum Content Security Policy violation count. |
+
+See [Performance inspection](/docs/inspect) for exit codes (`2` on budget violation) and `FlightRecord.budget_violations`.

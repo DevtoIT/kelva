@@ -1,6 +1,6 @@
 ---
 title: Data loading and responses
-description: How route and layout loaders supply typed props, redirects, status codes, headers, cookies, dynamic head metadata, and errors across the SSR boundary.
+description: How route, layout, and async boundary loaders supply typed props, declarative route caching, encrypted cookies, query params, dynamic head metadata, and errors.
 canonical: https://kelva.dev/docs/data-loading
 ---
 
@@ -9,13 +9,15 @@ import { CodeTab, CodeTabs } from '~/components/docs/CodeTabs';
 
 # Data loading and responses
 
-In Layer 2 SSR, TSX components declare the shape of their input props and the server supplies those props at request time. `kelvac` compiles each route, layout, and `<AsyncBoundary>` child into a typed loader contract implemented by your backend.
+In Layer 2 SSR, TSX components declare the shape of their props and the server supplies those values at request time. `kelvac` compiles each route, layout, and `<AsyncBoundary>` child into a typed loader contract implemented by your backend.
 
 ## Route and layout loaders
 
-When a route component declares props, `kelvac` generates a loader method for that route. Routes with no props receive an empty default loader so you do not need to write boilerplate for static pages.
+When a route component declares props, `kelvac` generates a loader method for that route. Routes with no props receive a default empty loader so static pages require zero backend code.
 
-Nested layouts can also declare props. On a full document load, the server runs every layout loader in the chain along with the leaf route loader. On a soft navigation (`x-kelva-stream: 1`), the client sends its active layout chain in `x-kelva-layouts`. The server computes the longest common prefix (`swap_depth`) and only loads and renders layouts deeper than the shared prefix.
+Nested layouts can also declare props. When a layout lives inside a parameterized route directory (such as `orgs/[orgId]/layout.tsx`), `kelvac` passes a typed `<Layout>Params` struct directly to `Routes::layout_<name>(&self, params: <Layout>Params, ctx: &mut PageContext<'_>)`. Matched route parameters are also available on `PageContext` inside every route, layout, and `<AsyncBoundary>` loader through `ctx.param("orgId")` and `ctx.params()`.
+
+On a full document load, the server runs every layout loader in the chain along with the leaf route loader. On a soft navigation (`x-kelva-stream: 1`), the client sends its active layout chain in `x-kelva-layouts`. The server computes the longest common prefix (`swap_depth`) and runs only the layouts and layout `<AsyncBoundary>` tasks at `depth >= swap_depth`.
 
 <CodeTabs labels={['TSX', 'Rust']}>
 <CodeTab>
@@ -59,16 +61,39 @@ impl Routes for App {
 </CodeTab>
 </CodeTabs>
 
+## Declarative route caching (`export const cache` and `staleTime`)
+
+Routes can declare HTTP `Cache-Control` and client navigation cache TTLs directly in TSX or MDX frontmatter:
+
+```tsx
+export const cache = {
+	maxAge: 60,
+	sMaxAge: 300,
+	staleWhileRevalidate: 600,
+	clientTtl: 30,
+	scope: 'public', // 'public' | 'private' | 'no-store'
+};
+```
+
+- `maxAge`, `sMaxAge`, and `staleWhileRevalidate` (in seconds) format the route's `Cache-Control` header in `RouteMeta` and feed the server's in-memory `StaticResponseCache` when `scope` is `'public'` (the default).
+- `clientTtl` (in seconds) emits `x-kelva-cache-ttl` on `x-kelva-stream: 1` responses so `@kelva/router/stream` reuses recent soft-navigation streams without re-fetching.
+- `export const staleTime = 30_000` (in milliseconds) works across both Layer 1 SPA loaders and Layer 2 SSR routes (setting `clientTtl` in seconds when `cache.clientTtl` is omitted).
+- In `.mdx` files, flat YAML frontmatter supports `maxAge`, `sMaxAge`, `staleWhileRevalidate`, `clientTtl`, `staleTime`, and `cacheScope`.
+
+<Callout variant="note" title="Automatic cache safety">
+Whenever a response emits a `Set-Cookie` header or the route uses sealed handles, the transport overrides `Cache-Control` to `no-store` and suppresses `x-kelva-cache-ttl` so user-specific data is never stored by shared caches or `StaticResponseCache`.
+</Callout>
+
 ## Dynamic head, status codes, and redirects
 
-A route that exports static `head` metadata returns props directly. When a route needs per-request `<title>`, `<meta>`, `<link>`, canonical URL, custom HTTP status code, or a redirect, export `export const head = 'dynamic'` (or use the accepted alias `export const dynamicHead = true`) and return `RouteOutput<Props>` from the generated loader.
+A route that exports static `head` metadata returns props directly. When a route needs per-request `<title>`, `<meta>`, `<link>`, canonical URL, custom HTTP status code, or a redirect, export `export const head = 'dynamic'` (or `export const dynamicHead = true`) and return `RouteOutput<Props>` from the generated loader.
 
-A loader returning `RouteOutput<P>` can produce one of two outcomes:
+`RouteOutput<P>` represents two outcomes:
 
-- **Render**: supplies `props`, optional `DocumentHead`, optional `StatusCode` (default `200 OK`, or `404 Not Found` for `404` routes), and extra response headers.
-- **Redirect**: supplies a redirect `StatusCode` (such as `302 Found` or `303 See Other`), a `Location` URL, and extra response headers. Redirect responses always set `Cache-Control: no-store`.
+- `RouteOutput::Render` supplies `props`, optional `DocumentHead`, optional `StatusCode` (default `200 OK`, or `404 Not Found` for `404` routes), and extra response headers.
+- `RouteOutput::Redirect` supplies a redirect `StatusCode` (such as `302 Found` or `303 See Other`), a `Location` URL, and extra response headers with `Cache-Control: no-store`.
 
-The dynamic `DocumentHead` returned by a Rust loader merges on top of any static `export const head` from enclosing layouts and the server `default_head`. Title templates using `%title%` in layout heads or `default_head` interpolate the dynamic title from the loader. On full page loads, the merged result renders into the HTML `<head>`. On soft navigations (`x-kelva-stream: 1`), the server serializes the merged head into the `x-kelva-head` JSON response header and `x-kelva-title` so `@kelva/router` updates `document.title`, meta tags, canonical link, and route stylesheets without a full reload.
+The dynamic `DocumentHead` returned by a Rust loader merges on top of static `export const head` declarations from enclosing layouts and the server `default_head`. Title templates containing `%title%` in layout heads or `default_head` interpolate the dynamic title from the loader. On full page loads, the merged tags render into `<head>`. On soft navigations (`x-kelva-stream: 1`), the server sends `x-kelva-head` and `x-kelva-title` so `@kelva/router` updates `document.title`, meta tags, canonical link, and route stylesheets in place.
 
 <CodeTabs labels={['Rust']}>
 <CodeTab>
@@ -76,8 +101,8 @@ The dynamic `DocumentHead` returned by a Rust loader merges on top of any static
 ```rust
 impl Routes for App {
     async fn account(&self, ctx: &mut PageContext<'_>) -> Result<RouteOutput<AccountProps>> {
-        if ctx.query().unwrap_or_default().contains("logout=1") {
-            ctx.set_cookie("session=; Path=/; HttpOnly; Max-Age=0")?;
+        if ctx.query_param("logout").as_deref() == Some("1") {
+            ctx.clear_cookie("session")?;
             return Ok(RouteOutput::see_other("/"));
         }
 
@@ -92,27 +117,24 @@ impl Routes for App {
 </CodeTab>
 </CodeTabs>
 
-## Request metadata, headers, and cookies
+## Request metadata, query params, and encrypted cookies
 
-Every loader receives a request context with read access to:
+Every `PageContext` (and action `RequestContext`) exposes shared request metadata without cloning `HeaderMap` or `Uri` across spawned tasks:
 
-- Request headers (`headers()`).
-- Full request URI and query string (`uri()`, `query()`).
-- Active layout swap depth (`swap_depth()`), which is `0` on full page loads and the shared prefix length on soft navigations.
-- The derived 32-byte `actor_hash` used to bind [sealed handles](/docs/server-handles).
+- Headers, URI, peer socket address, and request extensions: `headers()`, `uri()`, `peer_addr()`, `extensions()`, and `extensions_mut()`.
+- Percent-decoded query helpers: `query()`, `query_param("key")`, and `query_pairs()`.
+- Matched route parameters (`PageContext`): `param("id")`, `params()`, and active `swap_depth()`.
+- Plain cookies: `cookie("name")`, `set_cookie_with(Cookie::new("name", "val").max_age(3600))`, and `clear_cookie("name")`.
+- AEAD encrypted cookies: `seal_cookie("prefs", &prefs, 86_400)` (or `seal_cookie_with(...)`) and `open_cookie::<Prefs>("prefs")` encrypt and authenticate any `HandlePayload` type with `XChaCha20-Poly1305` and cookie-name AAD domain separation.
 
-Loaders can also attach response headers and `Set-Cookie` values directly on the context. Multiple `Set-Cookie` headers are appended rather than overwritten.
-
-<Callout variant="note" title="Automatic cache safety">
-Whenever a response emits a `Set-Cookie` header or the route uses sealed handles, the transport automatically sets `Cache-Control: no-store` and suppresses `x-kelva-cache-ttl` so user-specific state is never cached by intermediaries or the in-memory response cache.
-</Callout>
+In `after_guard` routes, response headers and cookies set in layout loaders and the page loader are merged into the outgoing HTTP response before headers flush.
 
 ## Error semantics
 
 Loaders return a typed `Result`. When a loader returns an error:
 
-- `4xx` errors return the status code and the error message as `text/plain; charset=utf-8` with `Cache-Control: no-store`.
-- `5xx` errors hide the internal message from clients and return only the canonical HTTP reason phrase (for example, `"Internal Server Error"`).
-- Any `Set-Cookie` or extra response headers already recorded on the context before the error are still attached to the error response.
+- `4xx` errors return the status code and error message as `text/plain; charset=utf-8` with `Cache-Control: no-store`.
+- `5xx` errors hide internal details and return only the canonical HTTP reason phrase (such as `"Internal Server Error"`).
+- Any `Set-Cookie` or extra response headers recorded on the context before the error stay attached to the error response.
 
-For Rust-specific loader signatures, `PageContext` methods, and `RouteOutput` builders, see [Rust backend overview](/docs/backends/rust).
+For Rust-specific loader signatures, `Server::route`, `Server::middleware`, and `RouteOutput` builders, see [Rust backend overview](/docs/backends/rust).

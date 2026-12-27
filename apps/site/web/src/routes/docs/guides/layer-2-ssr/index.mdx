@@ -29,7 +29,7 @@ tsconfig = "web/tsconfig.json"
 
 [view]
 plugin = "rs"
-actions = ["server/src/main.rs"]
+actions = ["server/src"]
 actions_client_out = "web/src/rpc.gen.ts"
 
 [transport]
@@ -115,7 +115,7 @@ Wrap slow server-loaded components in `<AsyncBoundary fallback={...}>`. Boundari
 
 ```tsx
 // web/src/routes/(app)/stream/index.tsx
-import type { Component, i32 } from '@kelva/core';
+import type { AsyncComponent, Component, i32 } from '@kelva/core';
 
 import { AsyncBoundary, lazy$, signal } from '@kelva/core';
 
@@ -128,7 +128,7 @@ export interface SlotAProps {
 	initialClicks: i32;
 }
 
-export const SlotA: Component<SlotAProps> = (props) => {
+export const SlotA: AsyncComponent<SlotAProps> = (props) => {
 	const clicks = signal<number>(props.initialClicks);
 
 	return (
@@ -149,7 +149,6 @@ export const StreamPage: Component<StreamShellProps> = (props) => (
 	<div>
 		<h1>Request {props.requestId}</h1>
 		<AsyncBoundary fallback={<p>Loading slot...</p>}>
-			{/* @ts-expect-error Server-loaded props are supplied by Routes::slot_a */}
 			<SlotA />
 		</AsyncBoundary>
 	</div>

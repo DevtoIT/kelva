@@ -61,19 +61,20 @@
 		"to": "/docs/reactivity",
 		"title": "Reactivity and components",
 		"section": "Core concepts",
-		"description": "Fine-grained signals, computed values, stores, client lifecycle hooks, refs, lazy$() boundaries, and Kelva JSX conventions.",
+		"description": "Fine-grained signals, computed values, effects, context, ErrorBoundary, Portal, stores, event modifiers, lazy$() boundaries, and Kelva JSX conventions.",
 		"headings": [
-			"Signals and computed values",
+			"Signals, computed values, and effects",
 			"Reactive stores",
 			"Batching and untracked reads",
-			"DOM events and JSX conventions",
+			"Context, ErrorBoundary, and Portal",
+			"DOM events, modifiers, and JSX conventions",
 			"Lazy event boundaries (lazy$) and lazy",
 			"Client lifecycle hooks, refs, and ScopeRegistry",
 			"Mount triggers",
 			"Storing non-serializable client objects",
 			"Typed numeric brands"
 		],
-		"excerpt": "@kelva/core updates DOM nodes directly from fine-grained reactive primitives. There is no virtual DOM diffing and no full-tree hydration on page load. Use signal(initialValue) for mutable state and computed(fn) for derived values. Read and write signals thr..."
+		"excerpt": "@kelva/core updates DOM nodes directly from fine-grained reactive primitives. There is no virtual DOM diffing and no full-tree hydration on page load. Use signal(initialValue) for mutable state, computed(fn) for derived values, and createEffect(fn) for reac..."
 	},
 	{
 		"to": "/docs/routing",
@@ -93,7 +94,7 @@
 			"Composed head functions (Layer 1 SPA)",
 			"Dynamic head in Layer 2 SSR",
 			"SPA router hooks and loaders",
-			"Route loaders and staleTime"
+			"Route loaders, staleTime, and cache"
 		],
 		"excerpt": "Kelva uses the same file-system routing conventions across @kelva/vite (Layer 1 SPA) and kelvac (Layer 2 SSR). Layer 0 MPA uses a simpler src/pages/ discovery model covered in Layer 0 static MPA. Routes live under src/routes by default (or the entry directo..."
 	},
@@ -104,7 +105,7 @@
 		"description": "Built-in MDX compilation, YAML frontmatter, JSX islands, syntax highlighting, and SSR heading IDs.",
 		"headings": [
 			"YAML frontmatter",
-			"How meta merges with head",
+			"How meta merges with head and cache",
 			"Frontmatter limits",
 			"ESM imports and JSX islands",
 			"Syntax highlighting",
@@ -138,28 +139,31 @@
 		"to": "/docs/data-loading",
 		"title": "Data loading and responses",
 		"section": "Full-stack concepts",
-		"description": "How route and layout loaders supply typed props, redirects, status codes, headers, cookies, dynamic head metadata, and errors across the SSR boundary.",
+		"description": "How route, layout, and async boundary loaders supply typed props, declarative route caching, encrypted cookies, query params, dynamic head metadata, and errors.",
 		"headings": [
 			"Route and layout loaders",
+			"Declarative route caching (export const cache and staleTime)",
 			"Dynamic head, status codes, and redirects",
-			"Request metadata, headers, and cookies",
+			"Request metadata, query params, and encrypted cookies",
 			"Error semantics"
 		],
-		"excerpt": "In Layer 2 SSR, TSX components declare the shape of their input props and the server supplies those props at request time. kelvac compiles each route, layout, and <AsyncBoundary> child into a typed loader contract implemented by your backend. When a route c..."
+		"excerpt": "In Layer 2 SSR, TSX components declare the shape of their props and the server supplies those values at request time. kelvac compiles each route, layout, and <AsyncBoundary> child into a typed loader contract implemented by your backend. When a route compon..."
 	},
 	{
 		"to": "/docs/actions",
 		"title": "Server actions and RPC",
 		"section": "Full-stack concepts",
-		"description": "How kelvac discovers backend actions, generates typed rpc.gen.ts clients, and dispatches binary KVRQ requests over /_kv/rpc with build skew protection.",
+		"description": "How kelvac discovers backend actions, generates typed rpc.gen.ts clients, handles progressive Form submissions, and streams single-round-trip route revalidations.",
 		"headings": [
 			"Action discovery and client generation",
 			"Calling actions from lazy$()",
+			"Progressive forms with <Form> and useFormStatus()",
+			"Single-round-trip redirects and revalidation",
 			"Binary KVRQ over /_kv/rpc",
 			"Build skew handling",
 			"Boundary schema constraints"
 		],
-		"excerpt": "Server actions let client event handlers call backend functions with compile-time type safety and binary framing. There are no hand-written REST endpoints, JSON schemas, or manual fetch wrappers. During kelvac build, the [view] plugin runs a discover pass o..."
+		"excerpt": "Server actions let client event handlers and forms call backend functions with compile-time type safety and binary framing. You do not write REST endpoints, JSON schemas, or manual fetch wrappers. During kelvac build, the [view] plugin runs a discover pass..."
 	},
 	{
 		"to": "/docs/server-handles",
@@ -180,28 +184,28 @@
 		"to": "/docs/streaming",
 		"title": "Streaming and prefetch",
 		"section": "Full-stack concepts",
-		"description": "Out-of-order HTML and KBP streaming with AsyncBoundary, flush policies, boundary error isolation, layout-preserving soft navigation, and prefetching.",
+		"description": "Out-of-order HTML and KBP streaming with AsyncComponent and AsyncBoundary, parameterized loaders, layout streaming, flush policies, and prefetching.",
 		"headings": [
-			"Parallel and nested <AsyncBoundary>",
+			"Parallel and parameterized <AsyncBoundary>",
 			"Flush policies: after_guard vs immediate_head",
-			"Layout-preserving soft navigation",
+			"Layout-preserving soft navigation and layout streaming",
 			"Prefetching and Speculation Rules"
 		],
-		"excerpt": "Kelva streams slow server data out of order without delaying the initial HTML shell, preserves shared layouts during soft navigation, and prefetches upcoming routes before the user clicks. Wrap an async child component in <AsyncBoundary fallback={...}> to r..."
+		"excerpt": "Kelva streams slow server data out of order without holding back the initial HTML shell, preserves shared layouts during soft navigation, and prefetches upcoming routes before the user clicks. Declare async child components with AsyncComponent<LoadedProps,..."
 	},
 	{
 		"to": "/docs/assets-security",
 		"title": "Assets, styling, and security",
 		"section": "Full-stack concepts",
-		"description": "Configure asset delivery modes, public static files, route-scoped CSS, precompressed assets, security headers, CSP, and HTTP Link preloads.",
+		"description": "Configure asset delivery modes, public static files, route-scoped CSS, precompressed assets, HTTP Link Early Hints, CSP script hashes, and Trusted Types.",
 		"headings": [
 			"Asset delivery modes",
 			"Public static files (public_assets)",
 			"Precompressed assets",
 			"Route-scoped CSS and inlining",
-			"HTTP Link preload headers and font preloading",
-			"Security headers and CSP",
-			"Recommended CSP directives for Kelva"
+			"HTTP Link preload headers and 103 Early Hints",
+			"Security headers, CSP script hashes, and Trusted Types",
+			"Strict CSP with SecurityHeaders::with_csp_script_hashes() and Trusted Types"
 		],
 		"excerpt": "Kelva separates compiled client bundles (/_kv/*), static public files, route-scoped CSS, and HTTP security headers so pages paint cleanly without runtime asset lookups. Layer 2 applications support three strategies for serving compiled frontend assets (web/..."
 	},
@@ -209,13 +213,13 @@
 		"to": "/docs/backends/rust",
 		"title": "Rust backend overview and routing",
 		"section": "Backends · Rust",
-		"description": "Wiring kelva::app!(App), holding application state, implementing Routes with PageContext and RouteOutput, error handling, and wrapping KelvaService.",
+		"description": "Wiring kelva::app!(App), implementing Routes with PageContext and RouteOutput, encrypted cookies, custom Server::route endpoints, and middleware.",
 		"headings": [
 			"Wiring kelva::app!(App) and state",
 			"Implementing Routes",
 			"PageContext and RouteOutput",
 			"Error handling and 5xx masking",
-			"Wrapping KelvaService for custom endpoints or middleware"
+			"Custom HTTP routes and middleware on Server"
 		],
 		"excerpt": "The Rust backend connects generated SSR views and transport dispatch to your application struct with kelva::app!, Routes, and kelva_hyper::Server. In server/src/main.rs, import the prelude, invoke kelva::app!(App), and define your App struct: kelva::app!(Ap..."
 	},
@@ -223,40 +227,40 @@
 		"to": "/docs/backends/rust/actions-handles",
 		"title": "Rust actions, handles, and Vault",
 		"section": "Backends · Rust",
-		"description": "Defining #[kelva::action] methods, Rust boundary type rules, RequestContext, HandlePayload, SealedHandle, Vault<T>, and Keyring rotation.",
+		"description": "Defining #[kelva::action] methods, Rust boundary type rules, RequestContext, derive(HandlePayload, VaultPayload), SealedHandle, Vault<T>, and Keyring rotation.",
 		"headings": [
 			"Defining #[kelva::action] methods",
-			"Rust boundary type rules and pitfalls",
+			"Rust boundary type rules",
 			"RequestContext",
-			"Stateless handles: HandlePayload and SealedHandle<T>",
-			"Stateful handles: Vault<T> and VaultPayload",
+			"Stateless handles: #[derive(HandlePayload)] and SealedHandle",
+			"Stateful handles: Vault<T> and #[derive(VaultPayload)]",
 			"Keyring rotation"
 		],
-		"excerpt": "This page covers the Rust APIs behind server actions and sealed handles. Annotate methods inside impl App with #[kelva::action] (or #[action] when using kelva_hyper::prelude::*): Rules for #[kelva::action]: The attribute takes no arguments (#[kelva::action(..."
+		"excerpt": "This page covers the Rust APIs behind server actions and sealed handles. Annotate methods inside impl App with #[kelva::action] (or #[action] when importing kelva_hyper::prelude::*): Rules for #[kelva::action]: The attribute takes no arguments and applies o..."
 	},
 	{
 		"to": "/docs/backends/rust/server",
 		"title": "kelva-hyper server",
 		"section": "Backends · Rust",
-		"description": "Configuring kelva-hyper Server, static_assets!, embed_dir!, public_assets, SecurityHeaders, StaticResponseCache, compression, timeouts, and Rust plugin options.",
+		"description": "Configuring kelva-hyper Server, custom routes and middleware, static_assets!, SecurityHeaders, sharded LRU StaticResponseCache, compression, and plugin options.",
 		"headings": [
 			"Request pipeline order",
 			"Server builder methods",
 			"Static assets: static_assets!, embed_dir!, and public_assets",
-			"SecurityHeaders",
-			"StaticResponseCache and compression",
+			"SecurityHeaders and CSP script hashes",
+			"Sharded LRU StaticResponseCache and compression",
 			"default_cache_control",
 			"rs and rs-hyper kelva.toml options",
 			"[view] (plugin = \"rs\")",
 			"[transport] (plugin = \"rs-hyper\")"
 		],
-		"excerpt": "kelva-hyper runs a KelvaService over HTTP/1.1 and HTTP/2 (hyper_util::server::conn::auto) with built-in static asset serving, precompression negotiation, in-memory response caching, security headers, health checks, and graceful shutdown. Every incoming requ..."
+		"excerpt": "kelva-hyper runs a KelvaService over HTTP/1.1 and HTTP/2 (hyper_util::server::conn::auto) with custom HTTP routes, middleware, static asset serving, precompression negotiation, a 16-shard LRU response cache, security headers, health checks, and graceful shu..."
 	},
 	{
 		"to": "/docs/backends/rust/api",
 		"title": "Rust API reference",
 		"section": "Backends · Rust",
-		"description": "Public types, traits, macros, and Cargo features for kelva, kelva-macros, kelva-hyper, and kelva-kbp.",
+		"description": "Public types, traits, derive macros, and Cargo features for kelva, kelva-macros, kelva-hyper, and kelva-kbp.",
 		"headings": [
 			"Cargo features",
 			"Macros",
@@ -268,7 +272,7 @@
 			"kelva-hyper crate",
 			"kelva-kbp crate"
 		],
-		"excerpt": "Kelva's Rust runtime is split into four crates under crates/runtime/: kelva, kelva-macros, kelva-hyper, and kelva-kbp. Most applications depend directly on kelva and kelva-hyper and import kelva_hyper::prelude::*. | Crate | Default features | Optional featu..."
+		"excerpt": "Kelva's Rust runtime splits into four crates under crates/runtime/: kelva, kelva-macros, kelva-hyper, and kelva-kbp. Most applications depend on kelva and kelva-hyper and import kelva_hyper::prelude::*. | Crate | Default features | Optional features | | kel..."
 	},
 	{
 		"to": "/docs/guides/layer-0-mpa",
@@ -343,17 +347,18 @@
 		"to": "/docs/inspect",
 		"title": "Performance inspection",
 		"section": "Operations",
-		"description": "Record network waterfalls, streamed HTML chunks, Web Vitals, Perfetto traces, and Kelva source attribution with kelvac inspect.",
+		"description": "Record network waterfalls, streamed HTML chunks, Web Vitals, script attribution, Perfetto traces, and CI performance budgets with kelvac inspect.",
 		"headings": [
 			"Prerequisites",
 			"Basic usage",
 			"CLI options",
 			"Scripting interactions (--do)",
+			"CI budgets ([inspect.budgets], --check, and --budget)",
 			"Reading the terminal report",
 			"Comparing captures (inspect diff)",
-			"FlightRecord v1 JSON and CI checks"
+			"FlightRecord v1 JSON"
 		],
-		"excerpt": "kelvac inspect is a built-in profiler in the kelvac binary. It launches a local Chromium-based browser over Chrome DevTools Protocol (CDP), routes traffic through an in-process shaping proxy, and records factual page load and interaction metrics. kelvac ins..."
+		"excerpt": "kelvac inspect is a built-in profiler in the kelvac binary. It launches a local Chromium-based browser over Chrome DevTools Protocol (CDP), routes traffic through an in-process shaping proxy, and records page load metrics, script attribution, and interactio..."
 	},
 	{
 		"to": "/docs/deployment",
@@ -391,7 +396,7 @@
 		"to": "/docs/reference/config",
 		"title": "kelva.toml",
 		"section": "Reference",
-		"description": "Complete schema, defaults, and validation rules for kelva.toml across build, view, transport, dev, mdx, and sitemap sections.",
+		"description": "Complete schema, defaults, and validation rules for kelva.toml across build, view, transport, dev, mdx, sitemap, and inspect sections.",
 		"headings": [
 			"Full example",
 			"[build] (required)",
@@ -400,7 +405,8 @@
 			"[transport] (optional)",
 			"[dev] (optional)",
 			"[mdx.highlight] (optional)",
-			"[sitemap] (optional)"
+			"[sitemap] (optional)",
+			"[inspect.budgets] (optional)"
 		],
 		"excerpt": "kelva.toml configures kelvac for Layer 2 builds and dev workflows. Relative paths in every section resolve from the directory that contains kelva.toml. All top-level sections use strict field validation (deny_unknown_fields) except [view] and [transport], w..."
 	},
@@ -408,18 +414,18 @@
 		"to": "/docs/reference/core",
 		"title": "@kelva/core",
 		"section": "Reference",
-		"description": "Complete API reference for @kelva/core exports, reactivity, lifecycle hooks, JSX types, and subpath modules.",
+		"description": "Complete API reference for @kelva/core exports, reactivity, context, boundaries, forms, lifecycle hooks, JSX types, and subpath modules.",
 		"headings": [
 			"TypeScript JSX setup",
 			"Main entry (@kelva/core)",
 			"Reactivity",
-			"Components, rendering, and scopes",
-			"Branded numeric types and server handles",
+			"Components, context, forms, and scopes",
+			"Branded numeric types, async components, and server handles",
 			"Key exported types",
 			"Subpath exports",
 			"RpcCallOptions (@kelva/core/rpc)"
 		],
-		"excerpt": "@kelva/core provides fine-grained signals, stores, component scopes, the JSX runtime, KBP/stream decoders, and the binary RPC client. Configure tsconfig.json to use the @kelva/core JSX runtime: | Export | Signature | Description | | signal | signal<T>(initi..."
+		"excerpt": "@kelva/core provides fine-grained signals, stores, context, boundaries, progressive <Form> handling, component scopes, the JSX runtime, KBP/stream decoders, and the binary RPC client. Configure tsconfig.json to use the @kelva/core JSX runtime: | Export | Si..."
 	},
 	{
 		"to": "/docs/reference/router",
@@ -448,15 +454,16 @@
 		"to": "/docs/reference/vite",
 		"title": "@kelva/vite",
 		"section": "Reference",
-		"description": "API reference for @kelva/vite unified kelva() plugin modes (mpa, spa, ssr) and standalone Vite plugins.",
+		"description": "API reference for @kelva/vite unified kelva() plugin modes (mpa, spa, ssr), client lazy$() code splitting, static JSX thunk elision, and standalone plugins.",
 		"headings": [
 			"Unified kelva(options) plugin",
 			"mode: 'mpa' (Layer 0)",
 			"mode: 'spa' (Layer 1)",
 			"mode: 'ssr' (Layer 2)",
+			"Client-mode lazy$() splitting and JSX thunk precision",
 			"Standalone plugins and helpers"
 		],
-		"excerpt": "@kelva/vite integrates Kelva JSX transforms, MDX compilation, MPA/SPA file discovery, chunk splitting, and Layer 2 SSR asset bundling with Vite 8 and Rolldown. kelva(options?: KelvaPluginOptions): Plugin[] selects a plugin pipeline based on mode (default 'm..."
+		"excerpt": "@kelva/vite integrates Kelva JSX transforms, client lazy$() code splitting, MDX compilation, MPA/SPA file discovery, SSR chunk splitting, and Layer 2 asset bundling with Vite 8 and Rolldown. kelva(options?: KelvaPluginOptions): Plugin[] selects a plugin pip..."
 	},
 	{
 		"to": "/docs/reference/protocols",

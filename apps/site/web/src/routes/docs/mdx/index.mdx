@@ -34,11 +34,12 @@ tags:
 
 `kelvac` parses frontmatter and emits `export const meta = { ... };` in the compiled module.
 
-### How `meta` merges with `head`
+### How `meta` merges with `head` and `cache`
 
 - If the file has no `export const head`, `kelvac` builds a static route `IrHeadMode::Static` directly from `meta.title`, `meta.description`, and `meta.canonical`.
 - If the file also exports a static `export const head = { title: '...' }`, missing `description` and `canonical` fields fall back to `meta`.
-- If the file exports `export const head = 'dynamic'` (or the accepted alias `export const dynamicHead = true`), the backend controls head generation.
+- If the file exports `export const head = 'dynamic'` (or `export const dynamicHead = true`), the backend controls head generation.
+- Frontmatter keys `maxAge`, `sMaxAge`, `staleWhileRevalidate`, `clientTtl` (seconds), `staleTime` (milliseconds), and `cacheScope` (`public`, `private`, or `no-store`) configure declarative route caching unless overridden by an explicit `export const cache`.
 
 ### Frontmatter limits
 

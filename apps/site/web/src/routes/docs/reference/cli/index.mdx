@@ -71,7 +71,7 @@ kelvac --json check
 }
 ```
 
-When an error occurs outside frontend diagnostics (such as invalid `kelva.toml` or plugin failure), `"error": "<message>"` is included.
+`diagnostics` includes both frontend compiler diagnostics and `[view]` or `[transport]` plugin diagnostics (`warning`, `info`, `error` with resolved file, line, and column spans). When an error occurs outside diagnostics (such as invalid `kelva.toml`), `"error": "<message>"` is included.
 
 ## `kelvac build`
 
@@ -160,11 +160,11 @@ Tabs on the 503 waiting page or connected across a `kelvac dev` restart reload a
 
 ## `kelvac inspect` and `kelvac inspect diff`
 
-Launches Chrome/Chromium via CDP behind a local network-shaping proxy to measure Web Vitals, streaming chunks, resource attribution, console errors, and memory.
+Launches Chrome/Chromium via CDP behind a local network-shaping proxy to measure Web Vitals, streaming chunks, long-task script attribution, resource attribution, console errors, memory, and CI performance budgets.
 
 ```bash
-kelvac inspect http://127.0.0.1:4173/ --network fast-4g --cpu 4
-kelvac --json inspect http://127.0.0.1:4173/ > before.json
+kelvac inspect http://127.0.0.1:4173/ --network fast-4g --cpu 4 --check
+kelvac --json inspect http://127.0.0.1:4173/ --budget lcp_ms=2000 --budget cls=0.05 > before.json
 kelvac inspect diff before.json after.json
 ```
 
@@ -175,12 +175,14 @@ kelvac inspect diff before.json after.json
 | `--rtt-ms <MS>` | profile default | Override round-trip latency in milliseconds. |
 | `--down-kbps <KBPS>` | profile default | Override download bandwidth (`0` = unthrottled). |
 | `--up-kbps <KBPS>` | profile default | Override upload bandwidth (`0` = unthrottled). |
-| `--cpu <FACTOR>` | `1.0` | CPU throttling slowdown factor (e.g. `4` = 4x slower). |
+| `--cpu <FACTOR>` | `1.0` | CPU throttling slowdown factor (for example, `4` = 4x slower). |
 | `--viewport <WxH>` | `1280x800` | Browser viewport dimensions. |
 | `--chrome <PATH>` | auto-detect | Explicit path to Chrome, Chromium, Edge, or Brave binary. |
 | `--headed` | `false` | Show the browser window instead of running headless. |
-| `--do <STEP>` | none | Repeatable interaction step (see [Performance inspection](/docs/inspect)). |
+| `--do <STEP>` | none | Repeatable interaction step; supports quoted CSS selectors and text arguments. |
 | `--trace <PATH>` | none | Write Perfetto-compatible Chrome trace JSON. |
 | `--filmstrip <DIR>` | none | Capture PNG filmstrip screenshots into directory. |
+| `--check` | `false` | Enforce `[inspect.budgets]` thresholds and exit with code `2` on violation. |
+| `--budget <METRIC=LIMIT>` | none | Repeatable budget threshold override (implies `--check`; exits `2` on violation). |
 
-See [Performance inspection](/docs/inspect) for the full `--do` step DSL and `FlightRecord` v1 JSON schema.
+See [Performance inspection](/docs/inspect) for the full `--do` step DSL, `[inspect.budgets]` metrics, and `FlightRecord` v1 JSON schema.

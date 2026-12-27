@@ -88,11 +88,13 @@ In Layer 2 SSR, Kelva wraps the active view inside a neutral container with `dat
 
 Key props on `<Link>`:
 
-- `to` or `href`: target route path or URL.
-- `params`, `search`, `hash`: typed parameter interpolation and query/hash helpers.
-- `activeClass` and `exact`: toggles CSS classes and sets `aria-current="page"` when active.
-- `replace` and `state`: controls `history.replaceState` and history state.
+- `to` or `href`: target route path or URL (`MaybeSignal<Path>` / `MaybeSignal<string>`).
+- `params`, `search`, `hash`: typed parameter interpolation and query or hash helpers (`MaybeSignal`).
+- `activeClass` and `exact`: toggles CSS classes and sets `aria-current="page"` when active (`MaybeSignal`).
+- `replace` and `state`: controls `history.replaceState` and history state (including primitive, array, or object `state` values preserved across scroll restoration).
 - `prefetch`: `'hover'` (default), `'visible'`, or `'none'`.
+
+In Layer 1 CSR, passing a signal or thunk to `to`, `href`, `params`, `search`, `hash`, `activeClass`, or `exact` updates the rendered `<a>` attributes and active matching reactively without re-mounting `<Link>`.
 
 ### Soft navigation and layout preservation
 
@@ -171,9 +173,9 @@ In Layer 1 SPA apps mounted with `<Router>`, components read reactive router sta
 | `useLoaderData<T>()` | `ReadonlySignal<T>` | Data returned by the route's `loader` |
 | `useDocumentHead()` | `ReadonlySignal<ResolvedDocumentHead>` | Resolved head metadata |
 
-### Route loaders and `staleTime`
+### Route loaders, `staleTime`, and `cache`
 
-Layer 1 routes can export a `loader` function and an optional `staleTime` (in milliseconds) to cache loader results across navigations:
+Layer 1 routes can export a `loader` function and an optional `staleTime` (in milliseconds) to cache loader results across navigations. If a client navigation loader or lazy route import rejects, `<Slot />` renders its nearest error state at the failing slot depth while keeping shared parent layouts mounted, and clears the error on the next successful navigation.
 
 ```tsx
 import type { RouteLoader } from '@kelva/router';
@@ -192,6 +194,8 @@ export default function PostPage() {
 	return <h1>{() => post.value.title}</h1>;
 }
 ```
+
+In Layer 2 SSR (and typed `RouteDefinition` objects), routes can also export `export const cache: RouteCacheOptions = { maxAge, sMaxAge, staleWhileRevalidate, clientTtl, scope }` to configure HTTP `Cache-Control` and `x-kelva-cache-ttl` stream caching. See [Data loading and responses](/docs/data-loading).
 
 <Callout variant="note" title="No route guards">
 `@kelva/router` does not have `beforeEnter` or `beforeLeave` guard hooks. Handle access checks and redirects inside route loaders (Layer 1) or server route handlers (Layer 2).

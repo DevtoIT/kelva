@@ -1,6 +1,6 @@
 ---
 title: kelva-hyper server
-description: Configuring kelva-hyper Server, static_assets!, embed_dir!, public_assets, SecurityHeaders, StaticResponseCache, compression, timeouts, and Rust plugin options.
+description: Configuring kelva-hyper Server, custom routes and middleware, static_assets!, SecurityHeaders, sharded LRU StaticResponseCache, compression, and plugin options.
 canonical: https://kelva.dev/docs/backends/rust/server
 ---
 
@@ -8,19 +8,21 @@ import { Callout } from '~/components/docs/Callout';
 
 # `kelva-hyper` server
 
-`kelva-hyper` runs a `KelvaService` over HTTP/1.1 and HTTP/2 (`hyper_util::server::conn::auto`) with built-in static asset serving, precompression negotiation, in-memory response caching, security headers, health checks, and graceful shutdown.
+`kelva-hyper` runs a `KelvaService` over HTTP/1.1 and HTTP/2 (`hyper_util::server::conn::auto`) with custom HTTP routes, middleware, static asset serving, precompression negotiation, a 16-shard LRU response cache, security headers, health checks, and graceful shutdown.
 
 ## Request pipeline order
 
-Every incoming request flows through `kelva-hyper` in this order:
+Every incoming connection captures `peer_addr: SocketAddr` and runs each request through `kelva-hyper` in this order:
 
-1. **Health check**: `GET`/`HEAD` on `healthz_path` (default `/healthz`) returns `200 OK` (`"ok"`). `SecurityHeaders` are not applied to `/healthz`.
-2. **Build static assets**: `GET`/`HEAD` matching `static_prefix` (default `AssetConfig::asset_base()`, usually `/_kv/`) serves from `static_assets` unless disabled.
-3. **Public root assets**: `GET`/`HEAD` checks `public_assets` at `/`, falling through to app routes on miss.
-4. **Response cache lookup**: For `GET`/`HEAD` (except `kelvac dev` proxy props requests), checks `StaticResponseCache`.
-5. **Application dispatch**: Calls `KelvaService::handle`, wrapped in `CatchUnwindFuture` (handler panics become `500 Internal Server Error`).
-6. **Cache-Control default & security headers**: Replaces `DEFAULT_PUBLIC_CACHE_CONTROL` with `default_cache_control` if configured, then inserts missing `SecurityHeaders`.
-7. **HEAD strip, cache store, or compression**: Strips body on `HEAD`; otherwise stores cacheable buffered `GET` responses in `StaticResponseCache` or applies on-the-fly compression.
+1. Custom `.middleware(...)` layers run in registration order around the core pipeline via `Next::run(req)`, with panics isolated into `500 Internal Server Error`.
+2. `GET` or `HEAD` on `healthz_path` (default `/healthz`) returns `200 OK` (`"ok"`) with `SecurityHeaders` applied.
+3. Custom `.route(method, pattern, handler)` endpoints run if matched (`HEAD` falls back to `GET` handlers), applying `SecurityHeaders` and response compression; unmatched requests fall through.
+4. `GET` or `HEAD` matching `static_prefix` (default `AssetConfig::asset_base()`, usually `/_kv/`) serves from `static_assets` unless disabled.
+5. `GET` or `HEAD` checks `public_assets` at `/`, falling through to app routes on miss.
+6. `GET` or `HEAD` (without `Authorization` and outside `kelvac dev` props requests) checks `StaticResponseCache`.
+7. `KelvaService::handle` runs inside the incoming request scope (`peer_addr` and middleware `Extensions`) wrapped in `catch_unwind_future`.
+8. `default_cache_control` replaces `DEFAULT_PUBLIC_CACHE_CONTROL` when configured, and `CompiledSecurityHeaders` inserts missing security headers (merging per-route CSP inline script hashes when enabled).
+9. `HEAD` strips the response body; otherwise cacheable buffered `GET` responses enter `StaticResponseCache` (with background precompression) or stream through on-the-fly compression.
 
 ## `Server` builder methods
 
@@ -30,10 +32,17 @@ use kelva_hyper::prelude::*;
 
 Server::new(App::default())
     .bind(([0, 0, 0, 0], 8080))
+    .route(Method::GET, "/api/ping", |_req, _ctx| async { "pong" })
     .static_assets(static_assets!("../web/dist"))
     .public_assets(static_assets!("../web/public"))
     .default_head(DocumentHead::with_title("My App - %title%").with_lang("en"))
-    .security_headers(SecurityHeaders::default().with_default_hsts())
+    .security_headers(
+        SecurityHeaders::default()
+            .with_default_hsts()
+            .with_csp("default-src 'self'; script-src 'self'")
+            .with_csp_script_hashes(),
+    )
+    .response_cache(ResponseCacheConfig::new().with_max_total_bytes(128 * 1024 * 1024))
     .default_cache_control("public, max-age=0, must-revalidate")
     .max_connections(4096)
     .header_read_timeout(Duration::from_secs(10))
@@ -45,14 +54,17 @@ Server::new(App::default())
 
 | Method | Default | Notes |
 | --- | --- | --- |
-| `.bind(addr)` / `.port(u16)` | `HOST` (`127.0.0.1`), `PORT` (`4173`) | Overrides `HOST`/`PORT` env vars |
+| `.bind(addr)` / `.port(u16)` | `HOST` (`127.0.0.1`), `PORT` (`4173`) | Overrides `HOST` and `PORT` env vars |
+| `.route(method, pattern, handler)` | none | Custom HTTP route supporting `:param` and `*splat` (`RouteContext`) |
+| `.middleware(fn)` | none | Async request/response wrapper receiving `(Request<Incoming>, Next)` |
 | `.static_assets(StaticAssets)` | `None` | Also `.static_dir(path)` and `.embedded_assets(slice)`; auto-loads `asset-manifest.json` |
 | `.public_assets(StaticAssets)` | `None` | Root-mounted (`/favicon.ico`, `/robots.txt`, `/sitemap.xml`) with fallthrough |
 | `.static_prefix(prefix)` | `AssetConfig::asset_base()` or `"/_kv/"` | Leading slash normalized |
 | `.assets(AssetConfig)` | `AssetConfig::from_env_or(app.default_asset_base())` | Reads `KELVA_ASSET_BASE` |
-| `.default_head(DocumentHead)` | `None` | Merged beneath layout and route `DocumentHead`. Supports `%title%` interpolation in `title` |
+| `.default_head(DocumentHead)` | `None` | Merged beneath layout and route `DocumentHead`; supports `%title%` interpolation |
 | `.security_headers(SecurityHeaders)` | `SecurityHeaders::default()` | Disable with `.disable_security_headers()` |
 | `.default_cache_control(str)` | `None` | Replaces only `public, max-age=0, must-revalidate` |
+| `.response_cache(ResponseCacheConfig)` | `ResponseCacheConfig::default()` (`64 MiB`) | Disable with `.disable_response_cache()` |
 | `.healthz_path(path)` | `Some("/healthz")` | Disable with `.disable_healthz()` |
 | `.keyring(Keyring)` / `.handle_codec(Arc<HandleCodec>)` | `KELVA_SECRET_KEY` env | Required in release builds |
 | `.max_connections(usize)` | `4096` | Clamped to `>= 1`; enforced by Tokio semaphore |
@@ -61,12 +73,12 @@ Server::new(App::default())
 | `.shutdown_grace_period(Duration)` | `30s` | Wait bound for draining active connections |
 | `.with_graceful_shutdown(fut)` | Ctrl-C + `SIGTERM` (+ stdin EOF when `KELVA_DEV_STDIN_SHUTDOWN=1`) | Custom shutdown trigger |
 
-When `.default_head(...)` sets a `title` containing `%title%`, Kelva replaces `%title%` with the resolved layout and route title on both full HTML renders and `x-kelva-head` soft navigations. If a route has no title, Kelva skips the template title instead of emitting raw `%title%`.
+When `.default_head(...)` sets a `title` containing `%title%`, Kelva replaces `%title%` with the resolved layout and route title on both full HTML renders and `x-kelva-head` soft navigations. If a route has no title, Kelva omits the template title instead of emitting raw `%title%`.
 
 Alternative entry points:
 
-- `.serve_with_listener(TcpListener)`: run on a pre-bound socket (useful for tests or systemd socket activation).
-- `.into_handler()`: return a cloneable `Fn(Request<Incoming>) -> BoxHandlerFuture` to embed Kelva inside a custom Hyper or TLS server.
+- `.serve_with_listener(TcpListener)` runs on a pre-bound socket for tests or systemd socket activation.
+- `.into_handler()` returns a cloneable `Fn(Request<Incoming>) -> BoxHandlerFuture` to embed Kelva inside a custom Hyper or TLS server.
 
 <Callout variant="note" title="No built-in TLS termination">
 `kelva-hyper` serves plaintext HTTP/1.1 and HTTP/2. Terminate TLS at a reverse proxy (Caddy, nginx, Envoy, cloud load balancer) or wrap `.into_handler()` with a TLS acceptor.
@@ -74,12 +86,12 @@ Alternative entry points:
 
 ## Static assets: `static_assets!`, `embed_dir!`, and `public_assets`
 
-`static_assets!("../web/dist")` chooses the right mode per build profile:
+`static_assets!("../web/dist")` selects the storage mode per build profile:
 
-- **Debug builds (`cfg(debug_assertions)`)**: expands to `StaticAssets::Dir(CARGO_MANIFEST_DIR/dir)` so edits and `AssetManifest` updates reload from disk without recompiling Rust.
-- **Release builds**: expands to `StaticAssets::Embedded(kelva::embed_dir!(dir))`, compiling all files into the single binary via `include_bytes!`.
+- Debug builds (`cfg(debug_assertions)`) expand to `StaticAssets::Dir(CARGO_MANIFEST_DIR/dir)` so edits and `AssetManifest` updates reload from disk without recompiling Rust.
+- Release builds expand to `StaticAssets::Embedded(kelva::embed_dir!(dir))`, compiling all files into the binary via `include_bytes!`.
 
-`embed_dir!` skips hidden dotfiles except `.well-known`, rejects symlinks escaping the root directory or symlink cycles, and rejects non-UTF-8 paths.
+`embed_dir!` skips hidden dotfiles except `.well-known`, rejects symlinks that escape the root directory or form cycles, and rejects non-UTF-8 paths.
 
 Static file serving details:
 
@@ -87,11 +99,11 @@ Static file serving details:
 - Hashed filenames (such as `chunk-*` or `name.<hash>.ext`) receive `Cache-Control: public, max-age=31536000, immutable` and omit ETags; unhashed files receive `Cache-Control: no-cache` and weak ETags (`304 Not Modified`).
 - Supports single byte-range requests (`206 Partial Content`, `416 Range Not Satisfiable`) and streams disk files larger than `256 KiB` in `64 KiB` chunks.
 - Adds `Service-Worker-Allowed: /` for `prefetch-sw*.js`.
-- Setting `KELVA_SERVE_STATIC=0` or an external CDN `KELVA_ASSET_BASE` disables `static_assets` serving, while `public_assets` continues to be served from the app server.
+- Setting `KELVA_SERVE_STATIC=0` or an external CDN `KELVA_ASSET_BASE` disables `static_assets` serving, while `public_assets` continues serving from the app server.
 
-## `SecurityHeaders`
+## `SecurityHeaders` and CSP script hashes
 
-`SecurityHeaders::default()` inserts four headers when not already set on a response:
+`SecurityHeaders::default()` inserts four headers when not already present on a response:
 
 - `X-Content-Type-Options: nosniff`
 - `Referrer-Policy: strict-origin-when-cross-origin`
@@ -100,31 +112,37 @@ Static file serving details:
 
 Optional builders:
 
-- `.with_default_hsts()` sets `Strict-Transport-Security: max-age=63072000; includeSubDomains` (or use `.with_hsts(value)`).
+- `.with_default_hsts()` sets `Strict-Transport-Security: max-age=63072000; includeSubDomains` (or pass a custom value to `.with_hsts(value)`).
 - `.with_csp(policy)` sets `Content-Security-Policy`.
-- `.with_x_frame_options(Option<String>)`, `.with_referrer_policy(Option<String>)`, `.with_coop(Option<String>)` override or remove individual defaults.
+- `.with_csp_script_hashes()` precomputes `'sha256-...'` tokens for `default_head.inline_scripts` and `AssetManifest::inline_loader()` at startup, hashes any per-route `DocumentHead.inline_scripts` during response finalization, and merges them into `script-src` so inline scripts run without `'unsafe-inline'`.
+- `.with_x_frame_options(Option<String>)`, `.with_referrer_policy(Option<String>)`, and `.with_coop(Option<String>)` override or clear individual defaults.
 
-Per-route headers set via `PageContext` or `RouteOutput` take precedence because `SecurityHeaders` uses insert-if-missing.
+Per-route headers set via `PageContext`, `RouteOutput`, or `RouteContext` take precedence because `SecurityHeaders` uses insert-if-missing.
 
-## `StaticResponseCache` and compression
+## Sharded LRU `StaticResponseCache` and compression
 
-`kelva-hyper` includes an in-memory `StaticResponseCache` (up to `1024` entries, max `2 MiB` raw body per entry) keyed by `(path_and_query, x-kelva-stream, x-kelva-layouts)`.
+`kelva-hyper` includes a 16-shard arena LRU `StaticResponseCache` keyed by `(path_and_query, x-kelva-stream, x-kelva-layouts)` and configured through `ResponseCacheConfig`:
 
-A response is cached only when **all** of these hold:
+- `max_entries`: `1024` by default (`.with_max_entries(n)`).
+- `max_entry_bytes`: `2 MiB` raw body per entry by default (`.with_max_entry_bytes(bytes)`).
+- `max_total_bytes`: `64 MiB` total memory budget across all shards by default (`.with_max_total_bytes(bytes)`).
+- Disable caching with `.disable_response_cache()` or `ResponseCacheConfig::disabled()`.
 
-- Request is `GET` (and served to `GET`/`HEAD`) and not a dev-props request.
-- Status is `200 OK` and body is buffered (streaming `<AsyncBoundary>` responses bypass the cache).
-- `Cache-Control` includes `s-maxage > 0` or `max-age > 0`, and does **not** include `no-store`, `private`, or `no-cache`.
-- Response has no `Set-Cookie` and no pre-existing `Content-Encoding`.
+A response enters the cache only when all of these conditions hold:
+
+- The request is `GET` without an `Authorization` header and is not a `kelvac dev` props request.
+- Status is `200 OK` and the body is buffered (streaming `<AsyncBoundary>` responses bypass the cache).
+- `Cache-Control` (from `export const cache`, `RouteOutput`, or `default_cache_control`) includes `s-maxage > 0` or `max-age > 0`, and does not include `no-store`, `private`, or `no-cache`.
+- The response has no `Set-Cookie` and no pre-existing `Content-Encoding`.
 - `Vary` contains only `Accept-Encoding`, `x-kelva-stream`, or `x-kelva-layouts`.
 
-Cached entries precompress `br` (quality 9), `zstd` (level 6), and `gzip` (default level) on a blocking thread and serve weak ETags (`304 Not Modified`).
+On a cache miss, `StaticResponseCache` inserts the uncompressed entry immediately, serves the caller using fast compression, and spawns a non-blocking background task to attach precompressed `br` (quality 9), `zstd` (level 6), and `gzip` buffers plus weak ETags (`304 Not Modified`) for subsequent hits.
 
-Uncached compressible responses (`text/html`, `application/x-kelva-stream`, `application/x-kelva-rpc`, `text/plain`, `application/json`, `text/css`, JS, SVG, XML) are compressed on the fly when the `compression` feature is enabled: buffered bodies `< 512 B` are skipped, bodies `>= 32 KiB` offload to `spawn_blocking`, and streaming bodies compress chunk by chunk.
+Uncached compressible responses (`text/html`, `application/x-kelva-stream`, `application/x-kelva-rpc`, `text/plain`, `application/json`, `text/css`, JS, SVG, XML) compress on the fly when the `compression` feature is enabled: buffered bodies under `512 B` skip compression, bodies `>= 32 KiB` offload to `spawn_blocking`, and streaming bodies compress chunk by chunk.
 
 ## `default_cache_control`
 
-`.default_cache_control("...")` only replaces `Cache-Control` on responses that still carry `DEFAULT_PUBLIC_CACHE_CONTROL` (`"public, max-age=0, must-revalidate"`). Responses marked `no-store` (cookies, handles, redirects, errors) and routes with explicit per-route `Cache-Control` headers are untouched.
+`.default_cache_control("...")` replaces `Cache-Control` only on responses that still carry `DEFAULT_PUBLIC_CACHE_CONTROL` (`"public, max-age=0, must-revalidate"`). Responses marked `no-store` (cookies, handles, custom routes, redirects, errors) and routes with explicit `export const cache` or `RouteOutput` headers remain untouched.
 
 ## `rs` and `rs-hyper` `kelva.toml` options
 

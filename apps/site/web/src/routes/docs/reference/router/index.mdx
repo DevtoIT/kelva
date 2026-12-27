@@ -36,21 +36,21 @@ import { Router } from '@kelva/router';
 
 ### `<Slot>`
 
-Renders the next matched child route inside a layout. Accepts an optional `fallback?: KelvaNode | (() => KelvaNode)` for loading states.
+Renders the next matched child route inside a layout. Accepts an optional `fallback?: KelvaNode | (() => KelvaNode)` for loading states, and renders slot-level error UI on rejected client navigations while keeping shared ancestor layouts mounted.
 
 ### `<Link>`
 
 | Prop | Type | Description |
 | :--- | :--- | :--- |
-| `to` | `Path` | Route path template (supports typed `params`). |
-| `href` | `string` | Raw URL alternative to `to`. |
-| `params` | `PathParamValues<Path>` | Values for dynamic `:param` / `[param]` segments. |
-| `search` | `SearchParamsInput` | Query string, `URLSearchParams`, or plain record. |
-| `hash` | `string` | URL hash fragment. |
+| `to` | `MaybeSignal<Path>` | Route path template (supports typed `params` and reactive signals/thunks). |
+| `href` | `MaybeSignal<string>` | Raw URL alternative to `to`. |
+| `params` | `MaybeSignal<PathParamValues<Path>>` | Values for dynamic `:param` / `[param]` segments. |
+| `search` | `MaybeSignal<SearchParamsInput \| undefined>` | Query string, `URLSearchParams`, or plain record. |
+| `hash` | `MaybeSignal<string \| undefined>` | URL hash fragment. |
 | `replace` | `boolean` | Replaces current history entry instead of pushing. |
-| `state` | `unknown` | History state payload. |
-| `activeClass` | `string` | Space-separated CSS classes applied when the link is active. |
-| `exact` | `boolean` | Matches pathname exactly instead of prefix matching. |
+| `state` | `unknown` | History state payload (primitives, arrays, and objects preserved across scroll restoration). |
+| `activeClass` | `MaybeSignal<string \| undefined>` | Space-separated CSS classes applied when the link is active. |
+| `exact` | `MaybeSignal<boolean \| undefined>` | Matches pathname exactly instead of prefix matching. |
 | `prefetch` | `'hover' \| 'visible' \| 'none'` | Prefetch strategy (default `'hover'`). |
 | `router` | `RouterInstance` | Optional explicit router instance. |
 
@@ -68,7 +68,7 @@ Renders the next matched child route inside a layout. Accepts an optional `fallb
 
 ## Route helpers and `createRouter`
 
-- `defineRoute(route)`: type-safe helper for manual `RouteDefinition` objects (`path`, `id`, `component`, `load`, `loader`, `staleTime`, `head`, `chunks`, `meta`, `layouts`, `notFound`, `children`).
+- `defineRoute(route)`: type-safe helper for manual `RouteDefinition` objects (`path`, `id`, `component`, `load`, `loader`, `staleTime`, `cache` (`RouteCacheOptions`: `maxAge`, `sMaxAge`, `staleWhileRevalidate`, `clientTtl`, `scope`), `head`, `chunks`, `meta`, `layouts`, `notFound`, `children`).
 - `matchRoutes(routes, pathname, base?)`: matches a pathname against compiled routes.
 - `buildPath(pattern, params)`: interpolates parameter values into a route pattern.
 - `supportsSpeculationRules()`: checks browser support for `<script type="speculationrules">`.
@@ -112,7 +112,7 @@ export interface StreamTransportOptions {
 
 ### `installStreamNavigation(options?: StreamNavigationOptions): () => void`
 
-Automatically bundled into Layer 2 SSR builds by `kelva({ mode: 'ssr', nav: true })`. Intercepts clicks on `a[data-kv-link="1"]`, handles `popstate`, manages scroll restoration, prefetches streams and chunks on hover/visibility, caches eligible streams in an LRU cache, and updates active link classes and `aria-current="page"`.
+Automatically bundled into Layer 2 SSR builds by `kelva({ mode: 'ssr', nav: true })`. Intercepts clicks on `a[data-kv-link="1"]`, handles `popstate`, manages scroll restoration across all `history.state` types, prefetches streams and chunks on hover/visibility, caches eligible streams in an LRU cache, registers `_nav` and `_applyRevalidatedStream` on `globalThis.__KELVA__` for single-round-trip action redirects and revalidations, and updates active link classes and `aria-current="page"`.
 
 ```ts
 export interface StreamNavigationOptions {

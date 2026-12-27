@@ -100,12 +100,15 @@ export default HomePage;
 <CodeTab>
 
 ```rust
+#[derive(Debug, Clone, HandlePayload)]
+struct SessionToken {
+    user_id: u64,
+}
+
 impl Routes for App {
     async fn index(&self, ctx: &mut PageContext<'_>) -> Result<HomeProps> {
         let session = ctx.seal(&SessionToken { user_id: 42 })?;
-        Ok(HomeProps {
-            session: session.cast(),
-        })
+        Ok(HomeProps { session })
     }
 }
 
@@ -121,4 +124,4 @@ impl App {
 </CodeTab>
 </CodeTabs>
 
-For `HandlePayload`, `VaultPayload`, `Vault<T>`, `.cast()`, and `Keyring` setup in Rust, see [Rust actions, handles, and Vault](/docs/backends/rust/actions-handles).
+For `#[derive(HandlePayload, VaultPayload)]`, `Vault<T>`, encrypted cookies, and `Keyring` setup in Rust, see [Rust actions, handles, and Vault](/docs/backends/rust/actions-handles).
