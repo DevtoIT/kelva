@@ -1,5 +1,5 @@
 import type { ElementRefTarget, ReadonlySignal } from './signal';
-import type { KelvaNode } from './types';
+import type { asyncComponentBrand, KelvaNode } from './types';
 
 export type MaybeSignal<T> = T | ReadonlySignal<T> | (() => T);
 
@@ -13,72 +13,94 @@ export type StyleObject = Partial<Record<Exclude<StringStyleKeys, 'cssText' | 'l
 	[customProperty: `--${string}`]: string | number | null | undefined;
 };
 
-export interface DOMEventHandlers {
-	onAbort$?: EventHandler<UIEvent>;
-	onAnimationCancel$?: EventHandler<AnimationEvent>;
-	onAnimationEnd$?: EventHandler<AnimationEvent>;
-	onAnimationIteration$?: EventHandler<AnimationEvent>;
-	onAnimationStart$?: EventHandler<AnimationEvent>;
-	onBeforeInput$?: EventHandler<InputEvent>;
-	onBlur$?: EventHandler<FocusEvent>;
-	onCancel$?: EventHandler<Event>;
-	onChange$?: EventHandler<Event>;
-	onClick$?: EventHandler<MouseEvent>;
-	onClose$?: EventHandler<Event>;
-	onContextMenu$?: EventHandler<MouseEvent>;
-	onCopy$?: EventHandler<ClipboardEvent>;
-	onCut$?: EventHandler<ClipboardEvent>;
-	onDblClick$?: EventHandler<MouseEvent>;
-	onDrag$?: EventHandler<DragEvent>;
-	onDragEnd$?: EventHandler<DragEvent>;
-	onDragEnter$?: EventHandler<DragEvent>;
-	onDragLeave$?: EventHandler<DragEvent>;
-	onDragOver$?: EventHandler<DragEvent>;
-	onDragStart$?: EventHandler<DragEvent>;
-	onDrop$?: EventHandler<DragEvent>;
-	onError$?: EventHandler<Event>;
-	onFocus$?: EventHandler<FocusEvent>;
-	onFocusIn$?: EventHandler<FocusEvent>;
-	onFocusOut$?: EventHandler<FocusEvent>;
-	onGotPointerCapture$?: EventHandler<PointerEvent>;
-	onInput$?: EventHandler<Event>;
-	onInvalid$?: EventHandler<Event>;
-	onKeyDown$?: EventHandler<KeyboardEvent>;
-	onKeyPress$?: EventHandler<KeyboardEvent>;
-	onKeyUp$?: EventHandler<KeyboardEvent>;
-	onLoad$?: EventHandler<Event>;
-	onLostPointerCapture$?: EventHandler<PointerEvent>;
-	onMouseDown$?: EventHandler<MouseEvent>;
-	onMouseEnter$?: EventHandler<MouseEvent>;
-	onMouseLeave$?: EventHandler<MouseEvent>;
-	onMouseMove$?: EventHandler<MouseEvent>;
-	onMouseOut$?: EventHandler<MouseEvent>;
-	onMouseOver$?: EventHandler<MouseEvent>;
-	onMouseUp$?: EventHandler<MouseEvent>;
-	onPaste$?: EventHandler<ClipboardEvent>;
-	onPointerCancel$?: EventHandler<PointerEvent>;
-	onPointerDown$?: EventHandler<PointerEvent>;
-	onPointerEnter$?: EventHandler<PointerEvent>;
-	onPointerLeave$?: EventHandler<PointerEvent>;
-	onPointerMove$?: EventHandler<PointerEvent>;
-	onPointerOut$?: EventHandler<PointerEvent>;
-	onPointerOver$?: EventHandler<PointerEvent>;
-	onPointerUp$?: EventHandler<PointerEvent>;
-	onReset$?: EventHandler<Event>;
-	onScroll$?: EventHandler<Event>;
-	onScrollEnd$?: EventHandler<Event>;
-	onSelect$?: EventHandler<Event>;
-	onSubmit$?: EventHandler<SubmitEvent>;
-	onToggle$?: EventHandler<Event>;
-	onTouchCancel$?: EventHandler<TouchEvent>;
-	onTouchEnd$?: EventHandler<TouchEvent>;
-	onTouchMove$?: EventHandler<TouchEvent>;
-	onTouchStart$?: EventHandler<TouchEvent>;
-	onTransitionCancel$?: EventHandler<TransitionEvent>;
-	onTransitionEnd$?: EventHandler<TransitionEvent>;
-	onTransitionStart$?: EventHandler<TransitionEvent>;
-	onWheel$?: EventHandler<WheelEvent>;
+type EventModifierSuffix =
+	| ''
+	| 'prevent'
+	| 'stop'
+	| 'self'
+	| 'prevent$stop'
+	| 'stop$prevent'
+	| 'prevent$self'
+	| 'self$prevent'
+	| 'stop$self'
+	| 'self$stop'
+	| 'prevent$stop$self'
+	| 'prevent$self$stop'
+	| 'stop$prevent$self'
+	| 'stop$self$prevent'
+	| 'self$prevent$stop'
+	| 'self$stop$prevent';
+
+interface BaseDOMEventHandlers {
+	onAbort$: EventHandler<UIEvent>;
+	onAnimationCancel$: EventHandler<AnimationEvent>;
+	onAnimationEnd$: EventHandler<AnimationEvent>;
+	onAnimationIteration$: EventHandler<AnimationEvent>;
+	onAnimationStart$: EventHandler<AnimationEvent>;
+	onBeforeInput$: EventHandler<InputEvent>;
+	onBlur$: EventHandler<FocusEvent>;
+	onCancel$: EventHandler<Event>;
+	onChange$: EventHandler<Event>;
+	onClick$: EventHandler<MouseEvent>;
+	onClose$: EventHandler<Event>;
+	onContextMenu$: EventHandler<MouseEvent>;
+	onCopy$: EventHandler<ClipboardEvent>;
+	onCut$: EventHandler<ClipboardEvent>;
+	onDblClick$: EventHandler<MouseEvent>;
+	onDrag$: EventHandler<DragEvent>;
+	onDragEnd$: EventHandler<DragEvent>;
+	onDragEnter$: EventHandler<DragEvent>;
+	onDragLeave$: EventHandler<DragEvent>;
+	onDragOver$: EventHandler<DragEvent>;
+	onDragStart$: EventHandler<DragEvent>;
+	onDrop$: EventHandler<DragEvent>;
+	onError$: EventHandler<Event>;
+	onFocus$: EventHandler<FocusEvent>;
+	onFocusIn$: EventHandler<FocusEvent>;
+	onFocusOut$: EventHandler<FocusEvent>;
+	onGotPointerCapture$: EventHandler<PointerEvent>;
+	onInput$: EventHandler<Event>;
+	onInvalid$: EventHandler<Event>;
+	onKeyDown$: EventHandler<KeyboardEvent>;
+	onKeyPress$: EventHandler<KeyboardEvent>;
+	onKeyUp$: EventHandler<KeyboardEvent>;
+	onLoad$: EventHandler<Event>;
+	onLostPointerCapture$: EventHandler<PointerEvent>;
+	onMouseDown$: EventHandler<MouseEvent>;
+	onMouseEnter$: EventHandler<MouseEvent>;
+	onMouseLeave$: EventHandler<MouseEvent>;
+	onMouseMove$: EventHandler<MouseEvent>;
+	onMouseOut$: EventHandler<MouseEvent>;
+	onMouseOver$: EventHandler<MouseEvent>;
+	onMouseUp$: EventHandler<MouseEvent>;
+	onPaste$: EventHandler<ClipboardEvent>;
+	onPointerCancel$: EventHandler<PointerEvent>;
+	onPointerDown$: EventHandler<PointerEvent>;
+	onPointerEnter$: EventHandler<PointerEvent>;
+	onPointerLeave$: EventHandler<PointerEvent>;
+	onPointerMove$: EventHandler<PointerEvent>;
+	onPointerOut$: EventHandler<PointerEvent>;
+	onPointerOver$: EventHandler<PointerEvent>;
+	onPointerUp$: EventHandler<PointerEvent>;
+	onReset$: EventHandler<Event>;
+	onScroll$: EventHandler<Event>;
+	onScrollEnd$: EventHandler<Event>;
+	onSelect$: EventHandler<Event>;
+	onSubmit$: EventHandler<SubmitEvent>;
+	onToggle$: EventHandler<Event>;
+	onTouchCancel$: EventHandler<TouchEvent>;
+	onTouchEnd$: EventHandler<TouchEvent>;
+	onTouchMove$: EventHandler<TouchEvent>;
+	onTouchStart$: EventHandler<TouchEvent>;
+	onTransitionCancel$: EventHandler<TransitionEvent>;
+	onTransitionEnd$: EventHandler<TransitionEvent>;
+	onTransitionStart$: EventHandler<TransitionEvent>;
+	onWheel$: EventHandler<WheelEvent>;
 }
+
+export type DOMEventHandlers = {
+	[K in keyof BaseDOMEventHandlers as `${K & string}${EventModifierSuffix}`]?: BaseDOMEventHandlers[K];
+};
 
 export interface HTMLAttributes<T extends Element = HTMLElement> extends DOMEventHandlers {
 	children?: KelvaNode;
@@ -587,6 +609,12 @@ export namespace JSX {
 	export interface IntrinsicAttributes {
 		key?: string | number | bigint | null | undefined;
 	}
+
+	export type LibraryManagedAttributes<C, P> = typeof asyncComponentBrand extends keyof C
+		? C[typeof asyncComponentBrand] extends readonly [infer InputProps] | undefined
+			? Readonly<InputProps>
+			: P
+		: P;
 
 	export type IntrinsicElements = HTMLIntrinsicElements & SVGIntrinsicElements & MathMLIntrinsicElements;
 }
