@@ -14,6 +14,31 @@ const CREATE_KELVA_BIN = join(REPO_ROOT, 'packages/create-kelva/dist/index.js');
 const TSC_BIN = join(REPO_ROOT, 'node_modules/.bin/tsc');
 const SITE_WEB_NM = join(REPO_ROOT, 'apps/site/web/node_modules');
 
+let resolvedBiomeBinPromise: Promise<string> | undefined;
+
+function resolveBiomeBin(): Promise<string> {
+	resolvedBiomeBinPromise ??= (async () => {
+		if (process.env.BIOME_BIN) {
+			return process.env.BIOME_BIN;
+		}
+		const localBin = join(REPO_ROOT, 'node_modules/.bin/biome');
+		if (existsSync(localBin)) {
+			return localBin;
+		}
+		try {
+			const res = await runCmd('mise', ['which', 'biome'], { cwd: REPO_ROOT, timeoutMs: 5000 });
+			const candidate = res.stdout.trim();
+			if (res.code === 0 && candidate.length > 0 && existsSync(candidate)) {
+				return candidate;
+			}
+		} catch {
+			// Fall back to PATH lookup.
+		}
+		return 'biome';
+	})();
+	return resolvedBiomeBinPromise;
+}
+
 async function linkExtraWebDeps(webDir: string, tailwind = false): Promise<void> {
 	const nmDir = join(webDir, 'node_modules');
 	await symlink(join(REPO_ROOT, 'node_modules/@types'), join(nmDir, '@types'), 'dir');
@@ -24,7 +49,8 @@ async function linkExtraWebDeps(webDir: string, tailwind = false): Promise<void>
 }
 
 async function assertBiomeCheck(cwd: string, label: string): Promise<void> {
-	const res = await runCmd('biome', ['check', '.'], { cwd, timeoutMs: 30_000 });
+	const biomeBin = await resolveBiomeBin();
+	const res = await runCmd(biomeBin, ['check', '.'], { cwd, timeoutMs: 30_000 });
 	assert.equal(res.code, 0, `biome check failed (${label}):\n${res.stderr}\n${res.stdout}`);
 }
 

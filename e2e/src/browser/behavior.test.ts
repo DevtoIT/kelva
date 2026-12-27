@@ -38,7 +38,7 @@ describe('Layer 2 SSR user-visible behavior (e2e/testbed)', () => {
 		return { testbed, browser };
 	}
 
-	it('/pure-static renders MDX with strict CSP and zero client errors', async () => {
+	it('/pure-static renders MDX with strict CSP, declarative cache headers, and zero client errors', async () => {
 		const { testbed, browser } = getEnv();
 		const context = await browser.newContext();
 		const page = await context.newPage();
@@ -55,8 +55,15 @@ describe('Layer 2 SSR user-visible behavior (e2e/testbed)', () => {
 			const response = await page.goto(`${testbed.url}/pure-static`, { waitUntil: 'networkidle' });
 			assert.ok(response);
 			assert.equal(response.status(), 200);
-			const csp = response.headers()['content-security-policy'] ?? '';
+			const headers = response.headers();
+			const csp = headers['content-security-policy'] ?? '';
 			assert.match(csp, /default-src 'self'/);
+			assert.match(headers['cache-control'] ?? '', /max-age=60/, `expected declarative Cache-Control max-age=60, got: ${headers['cache-control']}`);
+
+			const streamRes = await fetch(`${testbed.url}/pure-static`, { headers: { 'x-kelva-stream': '1' } });
+			assert.equal(streamRes.status, 200);
+			assert.match(streamRes.headers.get('cache-control') ?? '', /max-age=60/);
+			assert.equal(streamRes.headers.get('x-kelva-cache-ttl'), '30', `expected declarative x-kelva-cache-ttl: 30 on stream response`);
 
 			const text = await page.locator('main').textContent();
 			assert.ok(text && text.trim().length > 20, 'expected rendered MDX content on /pure-static');
@@ -334,7 +341,8 @@ describe('Layer 2 SSR user-visible behavior (e2e/testbed)', () => {
 			const cookies = await context.cookies();
 			const vaultCookie = cookies.find((c) => c.name === 'kv_vault_cookie');
 			assert.ok(vaultCookie, 'expected kv_vault_cookie to be set');
-			await context.addCookies([{ ...vaultCookie, value: `${vaultCookie.value.slice(0, -4)}AAAA` }]);
+			const tamperedSuffix = vaultCookie.value.endsWith('AAAA') ? 'BBBB' : 'AAAA';
+			await context.addCookies([{ ...vaultCookie, value: `${vaultCookie.value.slice(0, -4)}${tamperedSuffix}` }]);
 
 			await page.click('#cookie-read');
 			await page.waitForFunction(() => (document.querySelector('#cookie-error')?.textContent?.trim().length ?? 0) > 0, undefined, { timeout: 10_000 });
@@ -402,5 +410,164 @@ describe('Layer 2 SSR user-visible behavior (e2e/testbed)', () => {
 		const { testbed } = getEnv();
 		const res = await fetch(`${testbed.url}/does-not-exist`);
 		assert.equal(res.status, 404);
+	});
+
+	it('/actions executes <Form> single-round-trip req.revalidate(), expanded u32/unit actions, synchronous modifiers, and progressive no-JS POST + CSRF guard', async () => {
+		const { testbed, browser } = getEnv();
+		const context = await browser.newContext();
+		const page = await context.newPage();
+		const errors = attachPageErrorCollector(page);
+
+		try {
+			await page.goto(`${testbed.url}/actions`, { waitUntil: 'networkidle' });
+			await page.locator('#actions-page').waitFor();
+
+			// 1. Synchronous event modifiers (onSubmit$prevent and onClick$stop on first uncached dispatch)
+			await page.click('#prevent-submit-btn');
+			await page.waitForFunction(() => document.querySelector('#modifier-log')?.textContent?.trim() === 'submit-prevented', undefined, { timeout: 10_000 });
+			assert.ok(page.url().endsWith('/actions'), `expected onSubmit$prevent to prevent navigation, got ${page.url()}`);
+
+			await page.click('#stop-inner-btn');
+			await page.waitForFunction(() => document.querySelector('#stop-inner-count')?.textContent?.trim() === '1', undefined, { timeout: 10_000 });
+			assert.equal((await page.locator('#stop-outer-count').textContent())?.trim(), '0', 'expected onClick$stop to stop propagation to #stop-outer');
+
+			// 2. <Form> JS KVRQ submission + single-round-trip req.revalidate()
+			await page.click('#reset-revalidate-btn');
+			await page.waitForFunction(
+				() => document.querySelector('#unit-action-status')?.textContent?.trim() === 'reset:ok' && document.querySelector('#server-rendered-count')?.textContent?.trim() === '0',
+				undefined,
+				{ timeout: 10_000 },
+			);
+
+			let rpcRequests = 0;
+			let extraActionsGets = 0;
+			const revalidatedHeaders: string[] = [];
+			const onReq = (req: import('playwright-core').Request): void => {
+				const pathname = new URL(req.url()).pathname;
+				if (pathname === '/_kv/rpc') {
+					rpcRequests += 1;
+				} else if (pathname === '/actions' && req.method() === 'GET') {
+					extraActionsGets += 1;
+				}
+			};
+			const onRes = (res: import('playwright-core').Response): void => {
+				if (new URL(res.url()).pathname === '/_kv/rpc') {
+					const hdr = res.headers()['x-kelva-revalidated'];
+					if (hdr) {
+						revalidatedHeaders.push(hdr);
+					}
+				}
+			};
+			page.on('request', onReq);
+			page.on('response', onRes);
+
+			await page.fill('#revalidate-note', 'single-flight-note');
+			await page.fill('#revalidate-step', '4');
+			await page.click('#revalidate-submit');
+
+			await page.waitForFunction(
+				() =>
+					document.querySelector('#revalidate-rpc-result')?.textContent?.trim() === 'updated:single-flight-note:4' &&
+					document.querySelector('#server-rendered-note')?.textContent?.trim() === 'single-flight-note' &&
+					document.querySelector('#server-rendered-count')?.textContent?.trim() === '4',
+				undefined,
+				{ timeout: 10_000 },
+			);
+			page.off('request', onReq);
+			page.off('response', onRes);
+
+			assert.equal(rpcRequests, 1, `expected single /_kv/rpc request for <Form> mutation + revalidation, got ${rpcRequests}`);
+			assert.equal(extraActionsGets, 0, `expected 0 follow-up GET /actions requests during single-round-trip revalidation, got ${extraActionsGets}`);
+			assert.deepEqual(revalidatedHeaders, ['1'], 'expected x-kelva-revalidated: 1 on /_kv/rpc response');
+
+			// 3. Unit action (u32 -> ()) discovered from extra_actions.rs via [view].actions directory scan
+			await page.click('#unit-ping-btn');
+			await page.waitForFunction(() => document.querySelector('#unit-action-status')?.textContent?.trim() === 'pinged:2', undefined, { timeout: 10_000 });
+
+			// 4. Progressive no-JS application/x-www-form-urlencoded POST /_kv/rpc?id=... (303 See Other + 403 cross-site CSRF)
+			const formAction = await page.locator('#revalidate-form').getAttribute('action');
+			assert.ok(formAction?.startsWith('/_kv/rpc?id='), `expected progressive form action URL, got ${String(formAction)}`);
+
+			const crossSiteRes = await fetch(`${testbed.url}${formAction}`, {
+				method: 'POST',
+				redirect: 'manual',
+				headers: { 'content-type': 'application/x-www-form-urlencoded', 'sec-fetch-site': 'cross-site' },
+				body: 'note=evil-note&step=99',
+			});
+			assert.equal(crossSiteRes.status, 403, `expected 403 on cross-site form POST, got ${crossSiteRes.status}`);
+
+			const noJsRes = await fetch(`${testbed.url}${formAction}`, {
+				method: 'POST',
+				redirect: 'manual',
+				headers: { 'content-type': 'application/x-www-form-urlencoded', origin: testbed.url, referer: `${testbed.url}/actions` },
+				body: 'note=progressive-nojs-note&step=5',
+			});
+			assert.equal(noJsRes.status, 303, `expected 303 See Other on progressive form POST, got ${noJsRes.status}`);
+			const redirectLoc = noJsRes.headers.get('location') ?? '';
+			assert.ok(redirectLoc.endsWith('/actions'), `expected 303 redirect to /actions Referer, got ${redirectLoc}`);
+
+			const refreshedHtml = await (await fetch(`${testbed.url}/actions`)).text();
+			assert.ok(refreshedHtml.includes('progressive-nojs-note'), 'expected progressive form POST mutation in subsequent SSR HTML');
+			assert.match(
+				refreshedHtml,
+				/<strong[^>]*\bid="server-rendered-count"[^>]*>(?:<!--[\s\S]*?-->|\s)*11(?:<!--[\s\S]*?-->|\s)*<\/strong>/,
+				'expected cumulative server_count (4 + 2 + 5 = 11) in #server-rendered-count SSR HTML',
+			);
+
+			assert.deepEqual(errors, [], `unexpected errors on /actions new tests: ${errors.join('; ')}`);
+		} finally {
+			await context.close();
+		}
+	});
+
+	it('resolves parameterized <AsyncBoundary> parent props on /stream and streams layout <AsyncBoundary> over x-kelva-stream soft navigation', async () => {
+		const { testbed, browser } = getEnv();
+		await testbed.resetGates();
+		const context = await browser.newContext();
+		const page = await context.newPage();
+		const errors = attachPageErrorCollector(page);
+		const streamNavPaths: string[] = [];
+		page.on('request', (req) => {
+			if (req.headers()['x-kelva-stream'] === '1') {
+				streamNavPaths.push(new URL(req.url()).pathname);
+			}
+		});
+
+		try {
+			await page.goto(`${testbed.url}/stream`, { waitUntil: 'networkidle' });
+			await page.locator('#stream-shell').waitFor();
+			const reqId = (await page.locator('#stream-request-id').textContent())?.trim() ?? '';
+			assert.match(reqId, /^req-\d+$/);
+
+			// Parameterized <AsyncBoundary>: <ParamSlot topic={`topic:${props.requestId}`} multiplier={3} />
+			await page.locator('#param-slot-content').waitFor({ timeout: 10_000 });
+			assert.equal((await page.locator('#param-slot-topic').textContent())?.trim(), `topic:${reqId}`);
+			assert.equal((await page.locator('#param-slot-summary').textContent())?.trim(), `loaded:topic:${reqId}:x3`);
+			assert.equal((await page.locator('#param-slot-clicks').textContent())?.trim(), '3');
+
+			await page.click('#param-slot-btn');
+			await page.waitForFunction(() => document.querySelector('#param-slot-clicks')?.textContent?.trim() === '6', undefined, { timeout: 10_000 });
+
+			// Soft navigate from /stream -> /workspace/a (mounting WorkspaceLayout at swap_depth=1 and streaming its layout <AsyncBoundary>)
+			await page.click('#nav-workspace-a');
+			await page.locator('#workspace-a-page').waitFor({ timeout: 10_000 });
+			await page.locator('#workspace-async-banner').waitFor({ timeout: 10_000 });
+			assert.ok(streamNavPaths.includes('/workspace/a'), `expected x-kelva-stream: 1 soft nav to /workspace/a, saw: ${streamNavPaths.join(', ')}`);
+			assert.equal((await page.locator('#workspace-banner-badge').textContent())?.trim(), 'workspace-layout-async-ready');
+			assert.equal((await page.locator('#workspace-banner-pings').textContent())?.trim(), '1');
+
+			await page.click('#workspace-banner-ping');
+			await page.waitForFunction(() => document.querySelector('#workspace-banner-pings')?.textContent?.trim() === '2', undefined, { timeout: 10_000 });
+
+			// Soft navigate /workspace/a -> /workspace/b (swap_depth=2 keeps WorkspaceLayout and its resolved <AsyncBoundary> state alive)
+			await page.click('#ws-a-to-b');
+			await page.locator('#workspace-b-page').waitFor({ timeout: 10_000 });
+			assert.equal((await page.locator('#workspace-banner-pings').textContent())?.trim(), '2');
+
+			assert.deepEqual(errors, [], `unexpected errors in parameterized + layout AsyncBoundary test: ${errors.join('; ')}`);
+		} finally {
+			await testbed.resetGates();
+			await context.close();
+		}
 	});
 });

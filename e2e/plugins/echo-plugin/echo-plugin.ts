@@ -98,23 +98,27 @@ async function main(): Promise<void> {
 		return;
 	}
 
-	if (mode === 'diagnostic_error') {
-		const payload = {
-			files: [],
-			diagnostics: [
-				{
-					level: 'error',
-					message: String(options.error_message ?? 'echo plugin reported error'),
-					source_file: typeof options.source_file === 'string' ? options.source_file : 'web/src/routes/index.tsx',
-				},
-			],
+	const targetKind = typeof options.diagnostic_kind === 'string' ? options.diagnostic_kind : null;
+	const matchesDiagnosticKind = targetKind === null || targetKind === kind;
+
+	if (mode === 'diagnostic_error' && matchesDiagnosticKind) {
+		const errDiag: PluginDiagnostic = {
+			level: 'error',
+			message: String(options.error_message ?? 'echo plugin reported error'),
+			source_file: typeof options.source_file === 'string' ? options.source_file : 'web/src/routes/index.tsx',
 		};
-		process.stdout.write(JSON.stringify(payload));
+		if (kind === 'discover') {
+			process.stdout.write(
+				JSON.stringify({ type_pool: [], structs: [], enums: [], tuples: [], unions: [], rpcs: [], handle_tags: {}, rpc_meta: {}, files: [], diagnostics: [errDiag] }),
+			);
+			return;
+		}
+		process.stdout.write(JSON.stringify({ files: [], diagnostics: [errDiag] }));
 		return;
 	}
 
 	const diagnostics: PluginDiagnostic[] = [];
-	if (mode === 'diagnostic_warning' || options.emit_warning) {
+	if ((mode === 'diagnostic_warning' || options.emit_warning) && matchesDiagnosticKind) {
 		diagnostics.push({
 			level: 'warning',
 			message: String(options.warning_message ?? 'echo plugin warning'),

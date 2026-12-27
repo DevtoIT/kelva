@@ -1,4 +1,4 @@
-import type { Component, i32 } from '@kelva/core';
+import type { AsyncComponent, Component, i32 } from '@kelva/core';
 
 import { AsyncBoundary, lazy$, signal } from '@kelva/core';
 
@@ -21,9 +21,19 @@ export interface NestedSlotProps {
 	initialClicks: i32;
 }
 
-export const head = { title: 'Stream - Kelva Testbed', description: 'Parallel and nested AsyncBoundary slots controlled by /__ctl latches.' };
+export interface ParamSlotLoadedProps {
+	resolvedSummary: string;
+	initialClicks: i32;
+}
 
-export const NestedSlot: Component<NestedSlotProps> = (props) => {
+export interface ParamSlotInputProps {
+	topic: string;
+	multiplier: number;
+}
+
+export const head = { title: 'Stream - Kelva Testbed', description: 'Parallel, nested, and parameterized AsyncBoundary slots controlled by /__ctl latches.' };
+
+export const NestedSlot: AsyncComponent<NestedSlotProps> = (props) => {
 	const clicks = signal<number>(props.initialClicks);
 
 	return (
@@ -46,7 +56,7 @@ export const NestedSlot: Component<NestedSlotProps> = (props) => {
 	);
 };
 
-export const SlotA: Component<SlotAProps> = (props) => {
+export const SlotA: AsyncComponent<SlotAProps> = (props) => {
 	const clicks = signal<number>(props.initialClicks);
 
 	return (
@@ -69,7 +79,7 @@ export const SlotA: Component<SlotAProps> = (props) => {
 	);
 };
 
-export const SlotB: Component<SlotBProps> = (props) => {
+export const SlotB: AsyncComponent<SlotBProps> = (props) => {
 	const clicks = signal<number>(props.initialClicks);
 
 	return (
@@ -94,9 +104,33 @@ export const SlotB: Component<SlotBProps> = (props) => {
 						Loading nested slot...
 					</p>
 				}>
-				{/* @ts-expect-error Server-loaded AsyncBoundary child props are supplied by Routes::nested_slot */}
 				<NestedSlot />
 			</AsyncBoundary>
+		</div>
+	);
+};
+
+export const ParamSlot: AsyncComponent<ParamSlotLoadedProps, ParamSlotInputProps> = (props) => {
+	const clicks = signal<number>(props.initialClicks);
+	const step = signal<number>(props.multiplier);
+
+	return (
+		<div id="param-slot-content" class="tb-slot-box">
+			<h2>Parameterized Slot</h2>
+			<p id="param-slot-topic">{props.topic}</p>
+			<p id="param-slot-summary">{props.resolvedSummary}</p>
+			<div class="tb-row">
+				<button
+					id="param-slot-btn"
+					type="button"
+					class="tb-btn"
+					onClick$={lazy$(() => {
+						clicks.value += step.value;
+					})}>
+					Add {props.multiplier}
+				</button>
+				<span id="param-slot-clicks">{clicks}</span>
+			</div>
 		</div>
 	);
 };
@@ -132,7 +166,6 @@ export const StreamPage: Component<StreamShellProps> = (props) => {
 							Loading Slot A...
 						</p>
 					}>
-					{/* @ts-expect-error Server-loaded AsyncBoundary child props are supplied by Routes::slot_a */}
 					<SlotA />
 				</AsyncBoundary>
 				<AsyncBoundary
@@ -141,8 +174,15 @@ export const StreamPage: Component<StreamShellProps> = (props) => {
 							Loading Slot B...
 						</p>
 					}>
-					{/* @ts-expect-error Server-loaded AsyncBoundary child props are supplied by Routes::slot_b */}
 					<SlotB />
+				</AsyncBoundary>
+				<AsyncBoundary
+					fallback={
+						<p id="param-slot-fallback" class="tb-slot-box">
+							Loading Parameterized Slot...
+						</p>
+					}>
+					<ParamSlot topic={`topic:${props.requestId}`} multiplier={3} />
 				</AsyncBoundary>
 			</section>
 		</div>

@@ -7,6 +7,15 @@ import { describe, it } from 'node:test';
 
 import { ECHO_PLUGIN_SCRIPT, resolveKelvacBin, runCmd } from '../shared/env.ts';
 
+interface KelvacDiagnosticEntry {
+	file: string;
+	line: number;
+	column: number;
+	code: string;
+	message: string;
+	level: string;
+}
+
 interface KelvacJsonReport {
 	ok: boolean;
 	build_hash: number;
@@ -16,7 +25,7 @@ interface KelvacJsonReport {
 	written?: number;
 	unchanged?: number;
 	generated_files?: string[];
-	diagnostics: unknown[];
+	diagnostics: KelvacDiagnosticEntry[];
 	error?: string;
 }
 
@@ -172,36 +181,67 @@ bad_path = ${tomlString(badPath)}
 	it('fails on plugin error diagnostics, non-zero exit, and invalid JSON, but allows warnings', async () => {
 		const kelvac = resolveKelvacBin();
 
-		// 1. Warning diagnostic succeeds
+		// 1. Warning diagnostic succeeds and preserves warning diagnostics in check + build --json
 		{
 			const dir = await mkdtemp(join(tmpdir(), 'kelva-plugin-warn-'));
 			try {
 				await createMinimalProject(
 					dir,
-					`[build]\nentry = "web/src/routes"\nout_dir = "gen"\n\n[view]\ncmd = [${tomlString(process.execPath)}, ${tomlString(ECHO_PLUGIN_SCRIPT)}]\nmode = "diagnostic_warning"\n`,
+					`[build]\nentry = "web/src/routes"\nout_dir = "gen"\n\n[view]\ncmd = [${tomlString(process.execPath)}, ${tomlString(ECHO_PLUGIN_SCRIPT)}]\nactions = ["server/src/actions.rs"]\nmode = "diagnostic_warning"\nwarning_message = "custom-plugin-warn-msg"\n`,
 				);
+				const checkRes = await runCmd(kelvac, ['--json', 'check'], { cwd: dir });
+				assert.equal(checkRes.code, 0, `warning check failed: ${checkRes.stderr}\n${checkRes.stdout}`);
+				const checkReport = JSON.parse(checkRes.stdout) as KelvacJsonReport;
+				assert.equal(checkReport.ok, true);
+				assert.ok(
+					checkReport.diagnostics.some((d) => d.level.toLowerCase() === 'warning' && d.message.includes('custom-plugin-warn-msg')),
+					`expected plugin warning in checkReport.diagnostics, got: ${JSON.stringify(checkReport.diagnostics)}`,
+				);
+
 				const res = await runCmd(kelvac, ['--json', 'build'], { cwd: dir });
 				assert.equal(res.code, 0, `warning build failed: ${res.stderr}\n${res.stdout}`);
 				const report = JSON.parse(res.stdout) as KelvacJsonReport;
 				assert.equal(report.ok, true);
+				assert.ok(
+					report.diagnostics.some((d) => d.level.toLowerCase() === 'warning' && d.message.includes('custom-plugin-warn-msg')),
+					`expected plugin warning in buildReport.diagnostics, got: ${JSON.stringify(report.diagnostics)}`,
+				);
 			} finally {
 				await rm(dir, { recursive: true, force: true });
 			}
 		}
 
-		// 2. Error diagnostic fails
+		// 2. Error diagnostic fails and preserves error diagnostics in check + build --json
 		{
 			const dir = await mkdtemp(join(tmpdir(), 'kelva-plugin-err-'));
 			try {
 				await createMinimalProject(
 					dir,
-					`[build]\nentry = "web/src/routes"\nout_dir = "gen"\n\n[view]\ncmd = [${tomlString(process.execPath)}, ${tomlString(ECHO_PLUGIN_SCRIPT)}]\nmode = "diagnostic_error"\n`,
+					`[build]\nentry = "web/src/routes"\nout_dir = "gen"\n\n[view]\ncmd = [${tomlString(process.execPath)}, ${tomlString(ECHO_PLUGIN_SCRIPT)}]\nactions = ["server/src/actions.rs"]\nmode = "diagnostic_error"\ndiagnostic_kind = "discover"\nerror_message = "discover-plugin-err-msg"\n`,
+				);
+				const checkRes = await runCmd(kelvac, ['--json', 'check'], { cwd: dir });
+				assert.notEqual(checkRes.code, 0);
+				const checkReport = JSON.parse(checkRes.stdout) as KelvacJsonReport;
+				assert.equal(checkReport.ok, false);
+				assert.ok(
+					checkReport.diagnostics.some((d) => d.level.toLowerCase() === 'error' && d.message.includes('discover-plugin-err-msg')),
+					`expected discover error in checkReport.diagnostics, got: ${JSON.stringify(checkReport.diagnostics)}`,
+				);
+
+				await writeFile(
+					join(dir, 'kelva.toml'),
+					`[build]\nentry = "web/src/routes"\nout_dir = "gen"\n\n[view]\ncmd = [${tomlString(process.execPath)}, ${tomlString(ECHO_PLUGIN_SCRIPT)}]\nmode = "diagnostic_error"\ndiagnostic_kind = "view"\nerror_message = "view-plugin-err-msg"\n`,
+					'utf8',
 				);
 				const res = await runCmd(kelvac, ['--json', 'build'], { cwd: dir });
 				assert.notEqual(res.code, 0);
 				const report = JSON.parse(res.stdout) as KelvacJsonReport;
 				assert.equal(report.ok, false);
 				assert.match(report.error ?? '', /reported errors/i);
+				assert.ok(
+					report.diagnostics.some((d) => d.level.toLowerCase() === 'error' && d.message.includes('view-plugin-err-msg')),
+					`expected view error in buildReport.diagnostics, got: ${JSON.stringify(report.diagnostics)}`,
+				);
 			} finally {
 				await rm(dir, { recursive: true, force: true });
 			}
@@ -256,6 +296,64 @@ bad_path = ${tomlString(badPath)}
 			const report = JSON.parse(res.stdout) as KelvacJsonReport;
 			assert.equal(report.ok, false);
 			assert.equal(existsSync(join(dir, 'gen')), false, 'expected kelvac check not to create out_dir');
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('recursively scans [view].actions directories in sorted order while skipping dotfiles, target/, and duplicates', async () => {
+		const dir = await mkdtemp(join(tmpdir(), 'kelva-actions-dir-'));
+		try {
+			await mkdir(join(dir, 'web/src/routes'), { recursive: true });
+			await mkdir(join(dir, 'server/src/nested'), { recursive: true });
+			await mkdir(join(dir, 'server/src/.hidden'), { recursive: true });
+			await mkdir(join(dir, 'server/src/target'), { recursive: true });
+
+			await writeFile(join(dir, 'web/src/routes/index.tsx'), 'export default function Home() {\n\treturn <main><h1>Actions Dir</h1></main>;\n}\n', 'utf8');
+			await writeFile(join(dir, 'server/src/zeta.rs'), '#[kelva::action]\npub fn ping_zeta(count: u32) {}\n', 'utf8');
+			await writeFile(join(dir, 'server/src/alpha.rs'), '#[kelva::action]\npub fn greet_alpha(name: String) -> String {\n\tname\n}\n', 'utf8');
+			await writeFile(join(dir, 'server/src/nested/beta.rs'), '#[kelva::action]\npub fn check_beta() -> Result<()> {\n\tOk(())\n}\n', 'utf8');
+			await writeFile(join(dir, 'server/src/.secret.rs'), '#[kelva::action]\npub fn ignored_dotfile() {}\n', 'utf8');
+			await writeFile(join(dir, 'server/src/.hidden/skip.rs'), '#[kelva::action]\npub fn ignored_dotdir() {}\n', 'utf8');
+			await writeFile(join(dir, 'server/src/target/skip.rs'), '#[kelva::action]\npub fn ignored_target() {}\n', 'utf8');
+			await writeFile(join(dir, 'server/src/notes.txt'), 'not a rust file\n', 'utf8');
+
+			const kelvac = resolveKelvacBin();
+
+			// 1. Verify sorted, filtered, deduplicated source_files passed to discover
+			await writeFile(
+				join(dir, 'kelva.toml'),
+				`[build]\nentry = "web/src/routes"\nout_dir = "gen"\n\n[view]\ncmd = [${tomlString(process.execPath)}, ${tomlString(ECHO_PLUGIN_SCRIPT)}]\nactions = ["server/src", "server/src/alpha.rs"]\n`,
+				'utf8',
+			);
+			const echoBuild = await runCmd(kelvac, ['--json', 'build'], { cwd: dir });
+			assert.equal(echoBuild.code, 0, `echo dir scan failed: ${echoBuild.stderr}\n${echoBuild.stdout}`);
+			const discoverOut = JSON.parse(await readFile(join(dir, 'gen/echo-discover.json'), 'utf8')) as { source_files: Array<string | { path?: string }> };
+			const discoveredPaths = discoverOut.source_files.map((entry) => (typeof entry === 'string' ? entry : String(entry.path ?? ''))).map((p) => p.replaceAll('\\', '/'));
+			assert.equal(discoveredPaths.length, 3, `expected 3 deduplicated .rs files, got: ${JSON.stringify(discoveredPaths)}`);
+			assert.ok(discoveredPaths[0]?.endsWith('server/src/alpha.rs'), `expected alpha.rs first, got ${discoveredPaths[0]}`);
+			assert.ok(discoveredPaths[1]?.endsWith('server/src/nested/beta.rs'), `expected nested/beta.rs second, got ${discoveredPaths[1]}`);
+			assert.ok(discoveredPaths[2]?.endsWith('server/src/zeta.rs'), `expected zeta.rs third, got ${discoveredPaths[2]}`);
+
+			// 2. Verify built-in rs view plugin discovers all 3 actions and emits rpc.gen.ts metadata
+			await writeFile(
+				join(dir, 'kelva.toml'),
+				`[build]\nentry = "web/src/routes"\nout_dir = "gen"\n\n[view]\nplugin = "rs"\nactions = ["server/src"]\nactions_client_out = "web/src/rpc.gen.ts"\n\n[transport]\nplugin = "rs-hyper"\n`,
+				'utf8',
+			);
+			const rsCheck = await runCmd(kelvac, ['--json', 'check'], { cwd: dir });
+			assert.equal(rsCheck.code, 0, `rs check failed: ${rsCheck.stderr}\n${rsCheck.stdout}`);
+			const rsCheckReport = JSON.parse(rsCheck.stdout) as KelvacJsonReport;
+			assert.equal(rsCheckReport.rpcs, 3);
+
+			const rsBuild = await runCmd(kelvac, ['--json', 'build'], { cwd: dir });
+			assert.equal(rsBuild.code, 0, `rs build failed: ${rsBuild.stderr}\n${rsBuild.stdout}`);
+			const rpcGen = await readFile(join(dir, 'web/src/rpc.gen.ts'), 'utf8');
+			assert.match(rpcGen, /export async function greetAlpha\(/);
+			assert.match(rpcGen, /export async function checkBeta\(\): Promise<void>/);
+			assert.match(rpcGen, /export async function pingZeta\(count: f64\): Promise<void>/);
+			assert.match(rpcGen, /greetAlpha\.formPath = '\/_kv\/rpc\?id=[0-9a-f]{8}'/);
+			assert.match(rpcGen, /pingZeta\.decodeFormData = /);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}

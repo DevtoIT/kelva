@@ -3,6 +3,8 @@ title: Pure Static MDX
 description: Static SSR and MDX route with zero client bindings.
 ---
 
+export const cache = { maxAge: 60, clientTtl: 30 };
+
 # Pure Static MDX
 
 This route renders static HTML from MDX with zero client bindings, strict CSP headers, and precompressed static assets.
