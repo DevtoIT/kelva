@@ -1,3 +1,5 @@
+extern crate self as kelva;
+
 mod assets;
 #[cfg(feature = "http")]
 mod context;
@@ -15,7 +17,7 @@ mod vault;
 #[cfg(feature = "http")]
 pub use http;
 pub use kelva_kbp as kbp;
-pub use kelva_macros::{action, embed_dir};
+pub use kelva_macros::{HandlePayload, VaultPayload, action, embed_dir};
 
 pub use assets::{ASSET_BASE_ENV, AssetConfig};
 #[cfg(feature = "http")]
@@ -23,7 +25,8 @@ pub use context::{PageContext, RequestContext};
 #[cfg(feature = "http")]
 pub use error::{Error, Result};
 pub use handle::{
-    DEFAULT_HANDLE_TTL_SECS, HandlePayload, SealedHandle, VaultPayload, now_unix, schema_id,
+    DEFAULT_HANDLE_TTL_SECS, HandleFieldCodec, HandlePayload, HandleReader, SealedHandle,
+    VaultPayload, now_unix, schema_id,
 };
 #[cfg(feature = "http")]
 pub use head::{DocumentHead, HeadLink, RouteOutput, build_head_header_value};
@@ -36,8 +39,8 @@ pub use vault::{DEFAULT_MAX_VAULT_ENTRIES, Vault, VaultError};
 
 pub mod prelude {
     pub use crate::{
-        AssetConfig, HandlePayload, Keyring, SealedHandle, ServerHandle, TaggedSlot, TrustedHtml,
-        Vault, VaultPayload, action, app, embed_dir, schema_id,
+        AssetConfig, HandleFieldCodec, HandlePayload, Keyring, SealedHandle, ServerHandle,
+        TaggedSlot, TrustedHtml, Vault, VaultPayload, action, app, embed_dir, schema_id,
     };
 
     #[cfg(feature = "http")]

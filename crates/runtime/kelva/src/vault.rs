@@ -224,7 +224,12 @@ impl<T> Vault<T> {
 
         let shard_idx = usize::from(handle_uuid[0]) & (VAULT_SHARDS - 1);
         let shard = &self.shards[shard_idx];
-        {
+        let entry = VaultEntry {
+            schema_id,
+            expires_unix,
+            value,
+        };
+        let entry = {
             let mut map = shard.write_entries()?;
             let periodic_evict = shard
                 .mints_since_evict
@@ -243,22 +248,13 @@ impl<T> Vault<T> {
                 }
             }
             if self.entry_count.load(Ordering::Relaxed) < self.max_entries {
-                if map
-                    .insert(
-                        handle_uuid,
-                        VaultEntry {
-                            schema_id,
-                            expires_unix,
-                            value,
-                        },
-                    )
-                    .is_none()
-                {
+                if map.insert(handle_uuid, entry).is_none() {
                     self.entry_count.fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok(token.to_vec());
             }
-        }
+            entry
+        };
 
         let probe_idx = self.next_evict_shard.fetch_add(1, Ordering::Relaxed) & (VAULT_SHARDS - 1);
         if probe_idx != shard_idx {
@@ -269,17 +265,7 @@ impl<T> Vault<T> {
         if self.entry_count.load(Ordering::Relaxed) >= self.max_entries {
             return Err(VaultError::CapacityExceeded);
         }
-        if map
-            .insert(
-                handle_uuid,
-                VaultEntry {
-                    schema_id,
-                    expires_unix,
-                    value,
-                },
-            )
-            .is_none()
-        {
+        if map.insert(handle_uuid, entry).is_none() {
             self.entry_count.fetch_add(1, Ordering::Relaxed);
         }
         Ok(token.to_vec())
