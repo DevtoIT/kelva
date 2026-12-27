@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import type { ComponentSignalSlot, EntryCodeInfo, InlinedFunctionInfo, ParsedSourceInfo, SourceImportBinding } from './split-analyze';
 import type { ClientChunkEntry, ClientRefBinding, ManifestImport } from './split-manifest';
 
+import { formatImportStatements } from './ast';
 import {
 	analyzeEntryCode,
 	buildSignalSlotsFromManifest,
@@ -239,36 +240,7 @@ export async function generateChunkModule(
 		entryImportAliases.push(aliases);
 	}
 
-	const importsBySource = new Map<string, SourceImportBinding[]>();
-	for (const binding of resolvedImports.values()) {
-		let group = importsBySource.get(binding.source);
-		if (group === undefined) {
-			group = [];
-			importsBySource.set(binding.source, group);
-		}
-		group.push(binding);
-	}
-
-	for (const [source, bindings] of importsBySource) {
-		const defaultBinding = bindings.find((b) => b.kind === 'default');
-		const namespaceBinding = bindings.find((b) => b.kind === 'namespace');
-		const namedBindings = bindings.filter((b) => b.kind === 'named');
-
-		if (namespaceBinding !== undefined) {
-			lines.push(`import * as ${namespaceBinding.local} from ${JSON.stringify(source)};`);
-		}
-		if (defaultBinding !== undefined || namedBindings.length > 0) {
-			const clauses: string[] = [];
-			if (defaultBinding !== undefined) {
-				clauses.push(defaultBinding.local);
-			}
-			if (namedBindings.length > 0) {
-				const specs = namedBindings.map((b) => (b.imported === b.local ? b.local : `${b.imported} as ${b.local}`));
-				clauses.push(`{ ${specs.join(', ')} }`);
-			}
-			lines.push(`import ${clauses.join(', ')} from ${JSON.stringify(source)};`);
-		}
-	}
+	lines.push(...formatImportStatements(resolvedImports.values()));
 
 	const moduleDeclsByKey = new Map<string, { readonly sourceFile: string; readonly spanStart: number; readonly code: string }>();
 	for (const entry of entries) {
@@ -448,39 +420,13 @@ export async function generateChunkModule(
 			continue;
 		}
 
-		if (entry.kind === 'mount_hook') {
+		if (entry.kind === 'mount_hook' || entry.kind === 'effect_hook') {
 			const body: string[] = [];
 			emitImportAliases(body);
-			if (hasMountLocals) {
-				neededDomHelpers.add('ensureMountScope');
-				body.push('\tconst __mountScope = __ensureMountScope(ctx);');
+			if (entry.kind === 'effect_hook') {
+				neededKbpHelpers.add('createEffectHook');
+				declaredNames.add('__depSigIds');
 			}
-			emitCtxSignalBindings(body, sigIndices, signalSlots, excludedSignalNames, declaredNames);
-			emitRefBindings(body, refBindings, declaredNames);
-			if (hasMountLocals) {
-				neededDomHelpers.add('resolveMountLocal');
-				for (const local of locals) {
-					body.push(`\tlet ${local} = __resolveMountLocal(el, __mountScope, ${JSON.stringify(local)});`);
-				}
-				body.push('\ttry {');
-				emitFunctionBody(body, codeInfo, trimmedCode, ['el', 'ctx'], entry.is_async, declaredNames, '\t\t', true);
-				body.push('\t} finally {');
-				for (const local of locals) {
-					body.push(`\t\t__mountScope[${JSON.stringify(local)}] = ${local};`);
-				}
-				body.push('\t}');
-			} else {
-				emitFunctionBody(body, codeInfo, trimmedCode, ['el', 'ctx'], entry.is_async, declaredNames, '\t', false);
-			}
-			fnBlocks.push(`export ${asyncPrefix}function ${entry.symbol}(el, ctx) {\n${body.join('\n')}\n}`);
-			continue;
-		}
-
-		if (entry.kind === 'effect_hook') {
-			const body: string[] = [];
-			emitImportAliases(body);
-			neededKbpHelpers.add('createEffectHook');
-			declaredNames.add('__depSigIds');
 			if (hasMountLocals) {
 				neededDomHelpers.add('ensureMountScope');
 				body.push('\tconst __mountScope = __ensureMountScope(ctx);');
@@ -493,26 +439,30 @@ export async function generateChunkModule(
 					body.push(`\tlet ${local} = __resolveMountLocal(el, __mountScope, ${JSON.stringify(local)});`);
 				}
 			}
-			if (sigIndices.length > 0) {
-				const depExprs = sigIndices.map((idx) => `__compScope?.sigIds[${idx}]`).join(', ');
-				body.push(`\tconst __depSigIds = [${depExprs}].filter((id) => typeof id === 'number');`);
-			} else {
-				body.push('\tconst __depSigIds = [];');
-			}
-			body.push('\treturn __createEffectHook(ctx.runtime, __depSigIds, () => {');
-			if (hasMountLocals) {
-				body.push('\t\ttry {');
-				emitFunctionBody(body, codeInfo, trimmedCode, ['el', 'ctx'], false, declaredNames, '\t\t\t', false);
-				body.push('\t\t} finally {');
-				for (const local of locals) {
-					body.push(`\t\t\t__mountScope[${JSON.stringify(local)}] = ${local};`);
+			const emitWrapped = (indent: string, isAsync: boolean): void => {
+				if (hasMountLocals) {
+					body.push(`${indent}try {`);
+					emitFunctionBody(body, codeInfo, trimmedCode, ['el', 'ctx'], isAsync, declaredNames, `${indent}\t`, isAsync);
+					body.push(`${indent}} finally {`);
+					for (const local of locals) {
+						body.push(`${indent}\t__mountScope[${JSON.stringify(local)}] = ${local};`);
+					}
+					body.push(`${indent}}`);
+				} else {
+					emitFunctionBody(body, codeInfo, trimmedCode, ['el', 'ctx'], isAsync, declaredNames, indent, false);
 				}
-				body.push('\t\t}');
+			};
+			if (entry.kind === 'mount_hook') {
+				emitWrapped('\t', entry.is_async);
+				fnBlocks.push(`export ${asyncPrefix}function ${entry.symbol}(el, ctx) {\n${body.join('\n')}\n}`);
 			} else {
-				emitFunctionBody(body, codeInfo, trimmedCode, ['el', 'ctx'], false, declaredNames, '\t\t', false);
+				const depList = sigIndices.length > 0 ? `[${sigIndices.map((idx) => `__compScope?.sigIds[${idx}]`).join(', ')}].filter((id) => typeof id === 'number')` : '[]';
+				body.push(`\tconst __depSigIds = ${depList};`);
+				body.push('\treturn __createEffectHook(ctx.runtime, __depSigIds, () => {');
+				emitWrapped('\t\t', false);
+				body.push('\t});');
+				fnBlocks.push(`export function ${entry.symbol}(el, ctx) {\n${body.join('\n')}\n}`);
 			}
-			body.push('\t});');
-			fnBlocks.push(`export function ${entry.symbol}(el, ctx) {\n${body.join('\n')}\n}`);
 			continue;
 		}
 
@@ -563,18 +513,16 @@ export async function generateChunkModule(
 		neededKbpHelpers.add('ensureKbpRuntime');
 		initLines.push('__initKbp();');
 	}
-	if (neededKbpHelpers.size > 0) {
-		const specs = Array.from(neededKbpHelpers)
-			.sort((a, b) => a.localeCompare(b))
-			.map((name) => `${name} as ${KBP_HELPER_ALIASES[name]}`);
-		coreImports.push(`import { ${specs.join(', ')} } from '@kelva/core/chunk-helpers';`);
-	}
-	if (neededDomHelpers.size > 0) {
-		const specs = Array.from(neededDomHelpers)
-			.sort((a, b) => a.localeCompare(b))
-			.map((name) => `${name} as ${DOM_HELPER_ALIASES[name]}`);
-		coreImports.push(`import { ${specs.join(', ')} } from '@kelva/core/dom-helpers';`);
-	}
+	const pushAliasedImport = <K extends string>(needed: Set<K>, aliases: Record<K, string>, spec: string): void => {
+		if (needed.size > 0) {
+			const specs = Array.from(needed)
+				.sort((a, b) => a.localeCompare(b))
+				.map((name) => `${name} as ${aliases[name]}`);
+			coreImports.push(`import { ${specs.join(', ')} } from '${spec}';`);
+		}
+	};
+	pushAliasedImport(neededKbpHelpers, KBP_HELPER_ALIASES, '@kelva/core/chunk-helpers');
+	pushAliasedImport(neededDomHelpers, DOM_HELPER_ALIASES, '@kelva/core/dom-helpers');
 	if (needsComplexKbp) {
 		coreImports.push("import { installKbpDecoder as __initDec } from '@kelva/core/kbp';");
 		initLines.push('__initDec();');

@@ -2,8 +2,9 @@ import type { Plugin } from 'vite';
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { splitSegments } from '@kelva/core/internal';
 
-import { collectCompressibleOutputs, collectTransitiveImports, emitPrecompressedAssets, isPathInsideDir, toPosixPath } from './utils';
+import { collectCompressibleOutputs, collectTransitiveImports, emitPrecompressedAssets, isPathInsideDir, resolveDirWithFallback, stripIdQuery, toPosixPath } from './utils';
 
 export interface KelvaRoutesOptions {
 	readonly routesDir?: string;
@@ -94,7 +95,7 @@ function analyzeDirSegments(relDir: string): { readonly urlPath: string; readonl
 		return { urlPath: '/', collisionKey: '/', catchAllError: null };
 	}
 
-	const folderSegments = relDir.split('/');
+	const folderSegments = splitSegments(relDir);
 	const urlSegments: string[] = [];
 	const collisionSegments: string[] = [];
 	let seenCatchAll: string | null = null;
@@ -383,9 +384,7 @@ function generateOutputs(entries: readonly ResolvedRouteEntry[], virtualId: stri
 }
 
 function normalizeModulePath(id: string): string {
-	const queryIdx = id.indexOf('?');
-	const clean = queryIdx === -1 ? id : id.slice(0, queryIdx);
-	return toPosixPath(clean);
+	return toPosixPath(stripIdQuery(id));
 }
 
 function collectTransitiveChunkUrls(rootFileName: string, bundle: Record<string, RouteBundleItem>, basePrefix: string): string[] {
@@ -432,19 +431,7 @@ function writeFileIfChanged(filePath: string, content: string): void {
 }
 
 function resolveRoutesDir(routesDir: string | undefined, root: string | null): string {
-	const base = root ?? process.cwd();
-	if (routesDir !== undefined) {
-		return path.isAbsolute(routesDir) ? routesDir : path.resolve(base, routesDir);
-	}
-	const primary = path.resolve(base, DEFAULT_ROUTES_DIR);
-	if (fs.existsSync(primary)) {
-		return primary;
-	}
-	const fallback = path.resolve(base, FALLBACK_ROUTES_DIR);
-	if (fs.existsSync(fallback)) {
-		return fallback;
-	}
-	return primary;
+	return resolveDirWithFallback(routesDir, root ?? process.cwd(), DEFAULT_ROUTES_DIR, FALLBACK_ROUTES_DIR);
 }
 
 export function kelvaRoutes(options: KelvaRoutesOptions = {}): Plugin {

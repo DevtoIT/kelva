@@ -2,19 +2,14 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { parseAst } from 'rolldown/parseAst';
 
-import type { AstNode } from './ast';
+import type { AstNode, ImportSpecifierBinding } from './ast';
 import type { ClientChunkEntry } from './split-manifest';
 
-import { isAstNode, unwrapExpression, walkAstChildren } from './ast';
+import { collectVarDeclNames, detectAstLang, forEachValueImport, getStaticPropertyKeyName, isAstNode, unwrapExpression, walkAstChildren } from './ast';
 import { compileKelvaMdx } from './mdx';
-import { toPosixPath } from './utils';
+import { resolveExistingFile, toPosixPath } from './utils';
 
-export interface SourceImportBinding {
-	readonly kind: 'default' | 'named' | 'namespace';
-	readonly local: string;
-	readonly imported: string;
-	readonly source: string;
-}
+export type SourceImportBinding = ImportSpecifierBinding;
 
 export type ComponentSignalSlot = { readonly kind: 'signal'; readonly name: string } | { readonly kind: 'store'; readonly storeName: string; readonly fieldName: string };
 
@@ -150,19 +145,6 @@ function topoSortComputedNames(computeds: readonly { readonly name: string; read
 	return ordered;
 }
 
-function getStaticPropertyKeyName(key: unknown, computed: boolean): string | null {
-	if (computed || !isAstNode(key)) {
-		return null;
-	}
-	if (key.type === 'Identifier' && typeof key.name === 'string') {
-		return key.name;
-	}
-	if ((key.type === 'Literal' || key.type === 'StringLiteral') && typeof key.value === 'string') {
-		return key.value;
-	}
-	return null;
-}
-
 function collectComponentSignals(
 	fnNode: AstNode,
 	signalLocalNames: ReadonlySet<string>,
@@ -261,7 +243,7 @@ export async function parseSourceFileInfo(absFile: string): Promise<ParsedSource
 			return null;
 		}
 	}
-	const lang = isMdx ? 'tsx' : absFile.endsWith('.jsx') ? 'jsx' : absFile.endsWith('.ts') ? 'ts' : absFile.endsWith('.js') ? 'js' : 'tsx';
+	const lang = isMdx ? 'tsx' : detectAstLang(absFile);
 
 	let program: AstNode;
 	try {
@@ -278,50 +260,25 @@ export async function parseSourceFileInfo(absFile: string): Promise<ParsedSource
 
 	if (Array.isArray(program.body)) {
 		for (const stmt of program.body) {
-			if (!isAstNode(stmt) || stmt.type !== 'ImportDeclaration' || stmt.importKind === 'type') {
+			if (!isAstNode(stmt)) {
 				continue;
 			}
-			const rawSource = isAstNode(stmt.source) && typeof stmt.source.value === 'string' ? stmt.source.value : null;
-			if (rawSource === null || !Array.isArray(stmt.specifiers)) {
-				continue;
-			}
-			const resolvedSource = rawSource.startsWith('.') ? toPosixPath(path.resolve(sourceDir, rawSource)) : rawSource;
-			const isKelvaCore = rawSource === '@kelva/core';
-
-			for (const spec of stmt.specifiers) {
-				if (!isAstNode(spec) || spec.importKind === 'type') {
-					continue;
-				}
-				const localName = isAstNode(spec.local) && typeof spec.local.name === 'string' ? spec.local.name : null;
-				if (localName === null) {
-					continue;
-				}
-				if (spec.type === 'ImportSpecifier') {
-					const importedName =
-						isAstNode(spec.imported) && typeof spec.imported.name === 'string'
-							? spec.imported.name
-							: isAstNode(spec.imported) && typeof spec.imported.value === 'string'
-								? spec.imported.value
-								: localName;
-					if (isKelvaCore) {
-						if (importedName === 'signal') {
-							signalLocalNames.add(localName);
-						} else if (importedName === 'store') {
-							storeLocalNames.add(localName);
-						} else if (importedName === 'computed') {
-							computedLocalNames.add(localName);
-						}
-						if (KELVA_LOWERED_INTRINSICS.has(importedName)) {
-							continue;
-						}
+			forEachValueImport(stmt, (binding) => {
+				const resolvedSource = binding.source.startsWith('.') ? toPosixPath(path.resolve(sourceDir, binding.source)) : binding.source;
+				if (binding.source === '@kelva/core' && binding.kind === 'named') {
+					if (binding.imported === 'signal') {
+						signalLocalNames.add(binding.local);
+					} else if (binding.imported === 'store') {
+						storeLocalNames.add(binding.local);
+					} else if (binding.imported === 'computed') {
+						computedLocalNames.add(binding.local);
 					}
-					imports.push({ kind: 'named', local: localName, imported: importedName, source: resolvedSource });
-				} else if (spec.type === 'ImportDefaultSpecifier') {
-					imports.push({ kind: 'default', local: localName, imported: 'default', source: resolvedSource });
-				} else if (spec.type === 'ImportNamespaceSpecifier') {
-					imports.push({ kind: 'namespace', local: localName, imported: '*', source: resolvedSource });
+					if (KELVA_LOWERED_INTRINSICS.has(binding.imported)) {
+						return;
+					}
 				}
-			}
+				imports.push({ ...binding, source: resolvedSource });
+			});
 		}
 	}
 
@@ -368,41 +325,6 @@ function detectKbpMemberAccess(root: AstNode): boolean {
 
 	walk(root);
 	return found;
-}
-
-function collectPatternNames(pattern: AstNode, out: Set<string>): void {
-	if (pattern.type === 'Identifier' && typeof pattern.name === 'string') {
-		out.add(pattern.name);
-		return;
-	}
-	if (pattern.type === 'AssignmentPattern' && isAstNode(pattern.left)) {
-		collectPatternNames(pattern.left, out);
-		return;
-	}
-	if (pattern.type === 'RestElement' && isAstNode(pattern.argument)) {
-		collectPatternNames(pattern.argument, out);
-		return;
-	}
-	if (pattern.type === 'ObjectPattern' && Array.isArray(pattern.properties)) {
-		for (const prop of pattern.properties) {
-			if (!isAstNode(prop)) {
-				continue;
-			}
-			if (prop.type === 'RestElement' && isAstNode(prop.argument)) {
-				collectPatternNames(prop.argument, out);
-			} else if (isAstNode(prop.value)) {
-				collectPatternNames(prop.value, out);
-			}
-		}
-		return;
-	}
-	if (pattern.type === 'ArrayPattern' && Array.isArray(pattern.elements)) {
-		for (const el of pattern.elements) {
-			if (isAstNode(el)) {
-				collectPatternNames(el, out);
-			}
-		}
-	}
 }
 
 function usesThisOrArguments(root: AstNode): boolean {
@@ -457,12 +379,8 @@ function extractInlinedFunctionInfo(fnNode: AstNode, trimmed: string): InlinedFu
 				if (!isAstNode(stmt)) {
 					continue;
 				}
-				if (stmt.type === 'VariableDeclaration' && Array.isArray(stmt.declarations)) {
-					for (const decl of stmt.declarations) {
-						if (isAstNode(decl) && isAstNode(decl.id)) {
-							collectPatternNames(decl.id, topLevelDecls);
-						}
-					}
+				if (stmt.type === 'VariableDeclaration') {
+					collectVarDeclNames(stmt, topLevelDecls);
 				} else if ((stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration') && isAstNode(stmt.id) && typeof stmt.id.name === 'string') {
 					topLevelDecls.add(stmt.id.name);
 				}
@@ -513,21 +431,7 @@ export function analyzeEntryCode(code: string): EntryCodeInfo {
 	return { isFunctionExpr, identifiers, usesKbpMemberAccess, inlinedFn };
 }
 
-export function resolveSourcePath(sourceFile: string, searchRoots: readonly string[]): string | null {
-	if (sourceFile.length === 0) {
-		return null;
-	}
-	if (path.isAbsolute(sourceFile)) {
-		return fs.existsSync(sourceFile) ? sourceFile : null;
-	}
-	for (const rootDir of searchRoots) {
-		const candidate = path.resolve(rootDir, sourceFile);
-		if (fs.existsSync(candidate)) {
-			return candidate;
-		}
-	}
-	return null;
-}
+export { resolveExistingFile as resolveSourcePath };
 
 export function findEnclosingSignalSlots(sourceInfo: ParsedSourceInfo | null, spanStart: number, spanEnd: number): Map<number, ComponentSignalSlot> {
 	const map = new Map<number, ComponentSignalSlot>();

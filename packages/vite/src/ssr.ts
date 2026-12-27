@@ -4,12 +4,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import type { ClientSplitManifest } from './split';
-import type { CompressibleOutput, RollupInputOption } from './utils';
+import type { RollupInputOption } from './utils';
 
 import { kelvaJsx } from './jsx-transform';
 import { getSplitEntryMap, kelvaSplit, loadSplitManifest } from './split';
 import { DEFAULT_CHUNK_PREFIX } from './split-manifest';
-import { collectTransitiveImports, emitPrecompressedAssets, isCompressibleFile, MIN_COMPRESS_BYTES, mergeUserInputs } from './utils';
+import { collectCompressibleOutputs, collectTransitiveImports, emitPrecompressedAssets, MIN_COMPRESS_BYTES, mergeUserInputs, resolveExistingFile } from './utils';
 
 export interface KelvaSsrOptions {
 	readonly config?: string;
@@ -68,17 +68,19 @@ interface BundleLikeItem {
 }
 
 const VIRTUAL_SCHEMAS_ID = 'virtual:kelva/schemas';
-const RESOLVED_SCHEMAS_ID = `\0${VIRTUAL_SCHEMAS_ID}`;
 const VIRTUAL_LOADER_ID = 'virtual:kelva/loader';
-const RESOLVED_LOADER_ID = `\0${VIRTUAL_LOADER_ID}`;
 const VIRTUAL_NAV_ID = 'virtual:kelva/nav';
-const RESOLVED_NAV_ID = `\0${VIRTUAL_NAV_ID}`;
 const VIRTUAL_PREFETCH_ID = 'virtual:kelva/prefetch';
-const RESOLVED_PREFETCH_ID = `\0${VIRTUAL_PREFETCH_ID}`;
 const VIRTUAL_PREFETCH_WORKER_ID = 'virtual:kelva/prefetch-worker';
-const RESOLVED_PREFETCH_WORKER_ID = `\0${VIRTUAL_PREFETCH_WORKER_ID}`;
 const VIRTUAL_PREFETCH_SW_ID = 'virtual:kelva/prefetch-sw';
-const RESOLVED_PREFETCH_SW_ID = `\0${VIRTUAL_PREFETCH_SW_ID}`;
+const VIRTUAL_IDS = new Set([VIRTUAL_SCHEMAS_ID, VIRTUAL_LOADER_ID, VIRTUAL_NAV_ID, VIRTUAL_PREFETCH_ID, VIRTUAL_PREFETCH_WORKER_ID, VIRTUAL_PREFETCH_SW_ID]);
+const STATIC_VIRTUAL_CODE: Readonly<Record<string, string>> = {
+	[VIRTUAL_LOADER_ID]: "import { runtime } from '@kelva/core/loader';\nexport { runtime };\n",
+	[VIRTUAL_PREFETCH_ID]:
+		"import { installNavExt } from '@kelva/core/lifecycle';\nimport { installSpeculativePrefetch } from '@kelva/core/prefetch';\ninstallNavExt();\ninstallSpeculativePrefetch();\n",
+	[VIRTUAL_PREFETCH_WORKER_ID]: "import '@kelva/core/prefetch-worker';\n",
+	[VIRTUAL_PREFETCH_SW_ID]: "import '@kelva/core/prefetch-sw';\n",
+};
 const DEFAULT_MANIFEST_REL = '../gen/kelva-manifest.json';
 const HASHED_ENTRY_NAMES = new Set(['loader', 'nav', 'prefetch', 'prefetch-worker']);
 
@@ -128,22 +130,6 @@ function resolveSsrPaths(options: KelvaSsrOptions, baseRoot: string): ResolvedSs
 	return { configPath, configDir, hints, manifestPath };
 }
 
-function resolveSingleStylesheet(raw: string, searchRoots: readonly string[]): string | null {
-	if (raw.length === 0) {
-		return null;
-	}
-	if (path.isAbsolute(raw)) {
-		return fs.existsSync(raw) ? raw : null;
-	}
-	for (const rootDir of searchRoots) {
-		const candidate = path.resolve(rootDir, raw);
-		if (fs.existsSync(candidate)) {
-			return candidate;
-		}
-	}
-	return null;
-}
-
 interface ResolvedStylesheets {
 	readonly allPaths: readonly string[];
 	readonly globalPaths: ReadonlySet<string>;
@@ -160,7 +146,7 @@ function resolveStylesheets(stylesheetOpt: string | false | undefined, manifest:
 
 	const seen = new Set<string>();
 	const addPath = (raw: string): string | null => {
-		const abs = resolveSingleStylesheet(raw, searchRoots);
+		const abs = resolveExistingFile(raw, searchRoots);
 		if (abs === null) {
 			return null;
 		}
@@ -211,44 +197,11 @@ function resolveStylesheets(stylesheetOpt: string | false | undefined, manifest:
 	return { allPaths, globalPaths, routePaths };
 }
 
-function hasManifestSchemas(manifest: ClientSplitManifest): boolean {
-	return (manifest.structs !== undefined && manifest.structs.length > 0) || (manifest.enums !== undefined && manifest.enums.length > 0);
-}
-
 function generateVirtualSchemasCode(manifest: ClientSplitManifest): string {
-	if (!hasManifestSchemas(manifest)) {
+	if (!manifest.structs?.length && !manifest.enums?.length) {
 		return 'export {};\n';
 	}
-	const structs = JSON.stringify(manifest.structs ?? []);
-	const enums = JSON.stringify(manifest.enums ?? []);
-	return ["import { registerManifestSchemas } from '@kelva/core/kbp';", `registerManifestSchemas(${structs}, ${enums});`, ''].join('\n');
-}
-
-function generateVirtualLoaderCode(): string {
-	return ["import { runtime } from '@kelva/core/loader';", 'export { runtime };', ''].join('\n');
-}
-
-function generateVirtualNavCode(prefetchEnabled: boolean): string {
-	const call = prefetchEnabled ? 'installStreamNavigation();' : 'installStreamNavigation({ prefetch: false });';
-	return ["import { installStreamNavigation } from '@kelva/router/stream';", call, ''].join('\n');
-}
-
-function generateVirtualPrefetchCode(): string {
-	return [
-		"import { installNavExt } from '@kelva/core/lifecycle';",
-		"import { installSpeculativePrefetch } from '@kelva/core/prefetch';",
-		'installNavExt();',
-		'installSpeculativePrefetch();',
-		'',
-	].join('\n');
-}
-
-function generateVirtualPrefetchWorkerCode(): string {
-	return ["import '@kelva/core/prefetch-worker';", ''].join('\n');
-}
-
-function generateVirtualPrefetchSwCode(): string {
-	return ["import '@kelva/core/prefetch-sw';", ''].join('\n');
+	return `import { registerManifestSchemas } from '@kelva/core/kbp';\nregisterManifestSchemas(${JSON.stringify(manifest.structs ?? [])}, ${JSON.stringify(manifest.enums ?? [])});\n`;
 }
 
 interface RouteChunkMaps {
@@ -490,46 +443,21 @@ export function kelvaSsr(options: KelvaSsrOptions = {}): Plugin[] {
 			}
 		},
 		resolveId(source): string | null {
-			if (source === VIRTUAL_SCHEMAS_ID) {
-				return RESOLVED_SCHEMAS_ID;
-			}
-			if (source === VIRTUAL_LOADER_ID) {
-				return RESOLVED_LOADER_ID;
-			}
-			if (source === VIRTUAL_NAV_ID) {
-				return RESOLVED_NAV_ID;
-			}
-			if (source === VIRTUAL_PREFETCH_ID) {
-				return RESOLVED_PREFETCH_ID;
-			}
-			if (source === VIRTUAL_PREFETCH_WORKER_ID) {
-				return RESOLVED_PREFETCH_WORKER_ID;
-			}
-			if (source === VIRTUAL_PREFETCH_SW_ID) {
-				return RESOLVED_PREFETCH_SW_ID;
-			}
-			return null;
+			return VIRTUAL_IDS.has(source) ? `\0${source}` : null;
 		},
 		load(id): string | null {
-			if (id === RESOLVED_SCHEMAS_ID) {
+			if (!id.startsWith('\0')) {
+				return null;
+			}
+			const key = id.slice(1);
+			if (key === VIRTUAL_SCHEMAS_ID) {
 				return generateVirtualSchemasCode(loadedManifest ?? refresh(viteRoot));
 			}
-			if (id === RESOLVED_LOADER_ID) {
-				return generateVirtualLoaderCode();
+			if (key === VIRTUAL_NAV_ID) {
+				const call = options.prefetch !== false ? 'installStreamNavigation();' : 'installStreamNavigation({ prefetch: false });';
+				return `import { installStreamNavigation } from '@kelva/router/stream';\n${call}\n`;
 			}
-			if (id === RESOLVED_NAV_ID) {
-				return generateVirtualNavCode(options.prefetch !== false);
-			}
-			if (id === RESOLVED_PREFETCH_ID) {
-				return generateVirtualPrefetchCode();
-			}
-			if (id === RESOLVED_PREFETCH_WORKER_ID) {
-				return generateVirtualPrefetchWorkerCode();
-			}
-			if (id === RESOLVED_PREFETCH_SW_ID) {
-				return generateVirtualPrefetchSwCode();
-			}
-			return null;
+			return STATIC_VIRTUAL_CODE[key] ?? null;
 		},
 		generateBundle: {
 			order: 'post',
@@ -553,7 +481,6 @@ export function kelvaSsr(options: KelvaSsrOptions = {}): Plugin[] {
 				const deps: Record<string, string[]> = {};
 				const assets: Record<string, string> = {};
 				const shouldPrecompress = !this.meta.watchMode;
-				const compressibleOutputs: CompressibleOutput[] = [];
 				const inlineCssThreshold = options.inlineCssThreshold !== undefined && options.inlineCssThreshold > 0 ? options.inlineCssThreshold : 0;
 
 				for (const item of Object.values(bundle)) {
@@ -585,12 +512,6 @@ export function kelvaSsr(options: KelvaSsrOptions = {}): Plugin[] {
 							}
 						}
 						assets[item.name ?? item.fileName] = item.fileName;
-						if (shouldPrecompress && item.code !== undefined && isCompressibleFile(item.fileName)) {
-							const raw = Buffer.from(item.code, 'utf8');
-							if (raw.byteLength >= MIN_COMPRESS_BYTES) {
-								compressibleOutputs.push({ fileName: item.fileName, raw });
-							}
-						}
 					} else if (item.type === 'asset') {
 						if (item.fileName.endsWith('.css')) {
 							cssFiles.push(item.fileName);
@@ -611,12 +532,6 @@ export function kelvaSsr(options: KelvaSsrOptions = {}): Plugin[] {
 							}
 						}
 						assets[item.name ?? item.fileName] = item.fileName;
-						if (shouldPrecompress && item.source !== undefined && isCompressibleFile(item.fileName)) {
-							const raw = typeof item.source === 'string' ? Buffer.from(item.source, 'utf8') : Buffer.from(item.source);
-							if (raw.byteLength >= MIN_COMPRESS_BYTES) {
-								compressibleOutputs.push({ fileName: item.fileName, raw });
-							}
-						}
 					}
 				}
 
@@ -693,6 +608,7 @@ export function kelvaSsr(options: KelvaSsrOptions = {}): Plugin[] {
 				const manifestSource = JSON.stringify(assetManifest);
 				this.emitFile({ type: 'asset', fileName: 'asset-manifest.json', source: manifestSource });
 				if (shouldPrecompress) {
+					const compressibleOutputs = collectCompressibleOutputs(bundle);
 					const manifestBuf = Buffer.from(manifestSource, 'utf8');
 					if (manifestBuf.byteLength >= MIN_COMPRESS_BYTES) {
 						compressibleOutputs.push({ fileName: 'asset-manifest.json', raw: manifestBuf });

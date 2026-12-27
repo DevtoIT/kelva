@@ -7,9 +7,19 @@ import { parseAst } from 'rolldown/parseAst';
 import type { AstNode } from './ast';
 import type { CompressibleBundleItem, RollupInputOption } from './utils';
 
-import { isAstNode, unwrapExpression } from './ast';
+import { getStaticPropertyKeyName, isAstNode, unwrapExpression } from './ast';
 import { parseMdxFrontmatter } from './mdx';
-import { collectCompressibleOutputs, emitPrecompressedAssets, escapeHtmlAttr, escapeHtmlText, isPathInsideDir, mergeUserInputs, toPosixPath } from './utils';
+import {
+	collectCompressibleOutputs,
+	emitPrecompressedAssets,
+	escapeHtmlAttr,
+	escapeHtmlText,
+	isPathInsideDir,
+	mergeUserInputs,
+	resolveDirWithFallback,
+	stripIdQuery,
+	toPosixPath,
+} from './utils';
 
 export interface KelvaMpaOptions {
 	readonly pagesDir?: string;
@@ -59,18 +69,7 @@ function resolveRealRoot(root: string): string {
 }
 
 function resolvePagesDir(pagesDir: string | undefined, root: string): string {
-	if (pagesDir !== undefined) {
-		return path.isAbsolute(pagesDir) ? pagesDir : path.resolve(root, pagesDir);
-	}
-	const primary = path.resolve(root, DEFAULT_PRIMARY_PAGES_DIR);
-	if (fs.existsSync(primary)) {
-		return primary;
-	}
-	const fallback = path.resolve(root, DEFAULT_FALLBACK_PAGES_DIR);
-	if (fs.existsSync(fallback)) {
-		return fallback;
-	}
-	return primary;
+	return resolveDirWithFallback(pagesDir, root, DEFAULT_PRIMARY_PAGES_DIR, DEFAULT_FALLBACK_PAGES_DIR);
 }
 
 function resolveTemplatePath(template: string, root: string): string {
@@ -152,19 +151,6 @@ function readStaticString(node: AstNode): string | undefined {
 	return undefined;
 }
 
-function getObjectPropertyKey(prop: AstNode): string | null {
-	if (prop.computed === true || !isAstNode(prop.key)) {
-		return null;
-	}
-	if (prop.key.type === 'Identifier' && typeof prop.key.name === 'string') {
-		return prop.key.name;
-	}
-	if (prop.key.type === 'Literal' && typeof prop.key.value === 'string') {
-		return prop.key.value;
-	}
-	return null;
-}
-
 function extractTsxHead(source: string): MpaPageHead {
 	if (!source.includes('head')) {
 		return {};
@@ -203,7 +189,7 @@ function extractTsxHead(source: string): MpaPageHead {
 				if (!isAstNode(prop) || (prop.type !== 'Property' && prop.type !== 'ObjectProperty') || !isAstNode(prop.value)) {
 					continue;
 				}
-				const key = getObjectPropertyKey(prop);
+				const key = getStaticPropertyKeyName(prop.key, prop.computed === true);
 				if (key === 'title') {
 					title = readStaticString(prop.value);
 				} else if (key === 'description') {
@@ -326,19 +312,9 @@ function buildInputMap(pages: readonly DiscoveredMpaPage[]): Record<string, stri
 }
 
 function parseDevRelDir(rawUrl: string, viteBase: string): string | null {
-	const queryIdx = rawUrl.indexOf('?');
-	const hashIdx = rawUrl.indexOf('#');
-	let endIdx = rawUrl.length;
-	if (queryIdx !== -1 && queryIdx < endIdx) {
-		endIdx = queryIdx;
-	}
-	if (hashIdx !== -1 && hashIdx < endIdx) {
-		endIdx = hashIdx;
-	}
-
 	let pathname: string;
 	try {
-		pathname = decodeURIComponent(rawUrl.slice(0, endIdx));
+		pathname = decodeURIComponent(stripIdQuery(rawUrl));
 	} catch {
 		return null;
 	}

@@ -6,7 +6,7 @@ import { parseAst } from 'rolldown/parseAst';
 
 import type { AstNode } from './ast';
 
-import { isAstNode, unwrapExpression, walkAstChildren } from './ast';
+import { collectHoistedVarNames, collectPatternNames, collectVarDeclNames, isAstNode, isIntrinsicJsxTag, isTypeOnlyAstNode, unwrapExpression, walkAstChildren } from './ast';
 import { DEFAULT_EXCLUDE, matchesPattern, stripIdQuery } from './utils';
 
 export interface KelvaJsxOptions {
@@ -32,15 +32,18 @@ interface WrapEdit {
 	readonly wrapParens: boolean;
 }
 
+interface StaticModuleBindings {
+	readonly imports: ReadonlyMap<string, { readonly isDataAsset: boolean }>;
+	readonly consts: ReadonlySet<string>;
+}
+
 const DEFAULT_INCLUDE = /\.(?:[jt]sx|mdx)$/;
-const DEFAULT_VIRTUAL_PREFIXES: readonly string[] = ['\0virtual:kelva/chunk/', '\0kelva:split:'];
+export const DEFAULT_VIRTUAL_PREFIXES: readonly string[] = ['\0virtual:kelva/chunk/', '\0virtual:kelva/lazy/', '\0kelva:split:'];
+const DATA_ASSET_IMPORT_RE = /\.(?:css|scss|sass|less|styl|stylus|pcss|postcss|json)$/;
+const EVENT_PROP_RE = /^on[A-Z][A-Za-z0-9]*\$(?:(?:prevent|stop|self)(?:\$(?:prevent|stop|self))*)?$/;
 
 function isEventPropName(name: string): boolean {
-	if (name.length <= 3) {
-		return false;
-	}
-	const c2 = name.charCodeAt(2);
-	return name.charCodeAt(0) === 111 && name.charCodeAt(1) === 110 && c2 >= 65 && c2 <= 90 && name.charCodeAt(name.length - 1) === 36;
+	return EVENT_PROP_RE.test(name);
 }
 
 function isSkippedAttrName(name: string): boolean {
@@ -54,11 +57,7 @@ function isIntrinsicOpeningName(nameNode: AstNode | undefined): boolean {
 	if (nameNode.type === 'JSXNamespacedName') {
 		return true;
 	}
-	if (nameNode.type === 'JSXIdentifier' && typeof nameNode.name === 'string' && nameNode.name.length > 0) {
-		const first = nameNode.name.charCodeAt(0);
-		return (first >= 97 && first <= 122) || nameNode.name.includes('-');
-	}
-	return false;
+	return nameNode.type === 'JSXIdentifier' && typeof nameNode.name === 'string' && nameNode.name.length > 0 && isIntrinsicJsxTag(nameNode.name);
 }
 
 function getJsxAttrName(attrNode: AstNode): string | null {
@@ -75,11 +74,257 @@ function getJsxAttrName(attrNode: AstNode): string | null {
 	return null;
 }
 
-function analyzeExpression(expr: AstNode): ExpressionAnalysis {
+function collectMutationRootNames(target: AstNode, out: Set<string>): void {
+	const node = unwrapExpression(target);
+	if (node.type === 'Identifier' && typeof node.name === 'string') {
+		out.add(node.name);
+		return;
+	}
+	if (node.type === 'MemberExpression' && isAstNode(node.object)) {
+		collectMutationRootNames(node.object, out);
+		return;
+	}
+	if (node.type === 'ChainExpression' && isAstNode(node.expression)) {
+		collectMutationRootNames(node.expression, out);
+		return;
+	}
+	if (node.type === 'ArrayPattern' || node.type === 'ObjectPattern' || node.type === 'RestElement' || node.type === 'AssignmentPattern') {
+		collectPatternNames(node, out);
+	}
+}
+
+function collectMutatedIdentifiers(program: AstNode): Set<string> {
+	const mutated = new Set<string>();
+
+	function walk(node: AstNode): void {
+		if (isTypeOnlyAstNode(node)) {
+			return;
+		}
+		if (node.type === 'AssignmentExpression' && isAstNode(node.left)) {
+			collectMutationRootNames(node.left, mutated);
+		} else if (node.type === 'UpdateExpression' && isAstNode(node.argument)) {
+			collectMutationRootNames(node.argument, mutated);
+		} else if (node.type === 'UnaryExpression' && node.operator === 'delete' && isAstNode(node.argument)) {
+			collectMutationRootNames(node.argument, mutated);
+		} else if (node.type === 'CallExpression' && isAstNode(node.callee) && Array.isArray(node.arguments) && isAstNode(node.arguments[0])) {
+			const callee = unwrapExpression(node.callee);
+			if (
+				callee.type === 'MemberExpression' &&
+				callee.computed !== true &&
+				isAstNode(callee.object) &&
+				callee.object.type === 'Identifier' &&
+				callee.object.name === 'Object' &&
+				isAstNode(callee.property) &&
+				callee.property.type === 'Identifier' &&
+				(callee.property.name === 'assign' || callee.property.name === 'defineProperty' || callee.property.name === 'defineProperties')
+			) {
+				collectMutationRootNames(node.arguments[0], mutated);
+			}
+		}
+		walkAstChildren(node, walk);
+	}
+
+	walk(program);
+	return mutated;
+}
+
+function isObjectFreezeCall(node: AstNode): AstNode | null {
+	if (node.type !== 'CallExpression' || !isAstNode(node.callee) || !Array.isArray(node.arguments) || node.arguments.length !== 1 || !isAstNode(node.arguments[0])) {
+		return null;
+	}
+	const callee = unwrapExpression(node.callee);
+	if (
+		callee.type === 'MemberExpression' &&
+		callee.computed !== true &&
+		isAstNode(callee.object) &&
+		callee.object.type === 'Identifier' &&
+		callee.object.name === 'Object' &&
+		isAstNode(callee.property) &&
+		callee.property.type === 'Identifier' &&
+		callee.property.name === 'freeze'
+	) {
+		return node.arguments[0];
+	}
+	return null;
+}
+
+function isStaticImmutableExpr(rawNode: AstNode, imports: ReadonlyMap<string, { readonly isDataAsset: boolean }>, consts: ReadonlySet<string>): boolean {
+	const node = unwrapExpression(rawNode);
+	switch (node.type) {
+		case 'Literal':
+			return true;
+		case 'Identifier':
+			return typeof node.name === 'string' && (node.name === 'undefined' || imports.get(node.name)?.isDataAsset === true || consts.has(node.name));
+		case 'TemplateLiteral':
+			return Array.isArray(node.expressions) && node.expressions.every((sub) => isAstNode(sub) && isStaticImmutableExpr(sub, imports, consts));
+		case 'UnaryExpression':
+			return node.operator !== 'delete' && isAstNode(node.argument) && isStaticImmutableExpr(node.argument, imports, consts);
+		case 'BinaryExpression':
+		case 'LogicalExpression':
+			return isAstNode(node.left) && isAstNode(node.right) && isStaticImmutableExpr(node.left, imports, consts) && isStaticImmutableExpr(node.right, imports, consts);
+		case 'ConditionalExpression':
+			return (
+				isAstNode(node.test) &&
+				isAstNode(node.consequent) &&
+				isAstNode(node.alternate) &&
+				isStaticImmutableExpr(node.test, imports, consts) &&
+				isStaticImmutableExpr(node.consequent, imports, consts) &&
+				isStaticImmutableExpr(node.alternate, imports, consts)
+			);
+		case 'ArrayExpression':
+			return (
+				Array.isArray(node.elements) &&
+				node.elements.every((el) => {
+					if (el === null) {
+						return true;
+					}
+					if (!isAstNode(el)) {
+						return false;
+					}
+					if (el.type === 'SpreadElement') {
+						return isAstNode(el.argument) && isStaticImmutableExpr(el.argument, imports, consts);
+					}
+					return isStaticImmutableExpr(el, imports, consts);
+				})
+			);
+		case 'ObjectExpression':
+			return (
+				Array.isArray(node.properties) &&
+				node.properties.every((prop) => {
+					if (!isAstNode(prop)) {
+						return false;
+					}
+					if (prop.type === 'SpreadElement') {
+						return isAstNode(prop.argument) && isStaticImmutableExpr(prop.argument, imports, consts);
+					}
+					if ((prop.type !== 'Property' && prop.type !== 'ObjectProperty') || (prop.kind !== undefined && prop.kind !== 'init')) {
+						return false;
+					}
+					if (prop.computed === true && (!isAstNode(prop.key) || !isStaticImmutableExpr(prop.key, imports, consts))) {
+						return false;
+					}
+					return isAstNode(prop.value) && isStaticImmutableExpr(prop.value, imports, consts);
+				})
+			);
+		case 'ChainExpression':
+			return isAstNode(node.expression) && isStaticImmutableExpr(node.expression, imports, consts);
+		case 'MemberExpression': {
+			if (!isAstNode(node.object) || !isStaticImmutableExpr(node.object, imports, consts)) {
+				return false;
+			}
+			if (node.computed === true) {
+				return isAstNode(node.property) && isStaticImmutableExpr(node.property, imports, consts);
+			}
+			return true;
+		}
+		case 'CallExpression': {
+			const frozenArg = isObjectFreezeCall(node);
+			return frozenArg !== null && isStaticImmutableExpr(frozenArg, imports, consts);
+		}
+		default:
+			return false;
+	}
+}
+
+function collectStaticModuleBindings(program: AstNode): StaticModuleBindings {
+	const imports = new Map<string, { readonly isDataAsset: boolean }>();
+	const consts = new Set<string>();
+	if (!Array.isArray(program.body)) {
+		return { imports, consts };
+	}
+
+	const mutated = collectMutatedIdentifiers(program);
+
+	for (const stmt of program.body) {
+		if (!isAstNode(stmt) || stmt.type !== 'ImportDeclaration' || stmt.importKind === 'type') {
+			continue;
+		}
+		const rawSource = isAstNode(stmt.source) && typeof stmt.source.value === 'string' ? stmt.source.value : '';
+		const isDataAsset = DATA_ASSET_IMPORT_RE.test(stripIdQuery(rawSource));
+		if (!Array.isArray(stmt.specifiers)) {
+			continue;
+		}
+		for (const spec of stmt.specifiers) {
+			if (!isAstNode(spec) || spec.importKind === 'type') {
+				continue;
+			}
+			const localName = isAstNode(spec.local) && typeof spec.local.name === 'string' ? spec.local.name : null;
+			if (localName !== null && !mutated.has(localName)) {
+				imports.set(localName, { isDataAsset });
+			}
+		}
+	}
+
+	for (const stmt of program.body) {
+		if (!isAstNode(stmt)) {
+			continue;
+		}
+		const varDecl =
+			stmt.type === 'VariableDeclaration'
+				? stmt
+				: stmt.type === 'ExportNamedDeclaration' && isAstNode(stmt.declaration) && stmt.declaration.type === 'VariableDeclaration'
+					? stmt.declaration
+					: null;
+		if (varDecl === null || varDecl.kind !== 'const' || !Array.isArray(varDecl.declarations)) {
+			continue;
+		}
+		for (const decl of varDecl.declarations) {
+			if (!isAstNode(decl) || !isAstNode(decl.id) || decl.id.type !== 'Identifier' || typeof decl.id.name !== 'string' || !isAstNode(decl.init)) {
+				continue;
+			}
+			const name = decl.id.name;
+			if (!mutated.has(name) && isStaticImmutableExpr(decl.init, imports, consts)) {
+				consts.add(name);
+			}
+		}
+	}
+
+	return { imports, consts };
+}
+
+function collectDirectStatementNames(statements: unknown, out: Set<string>): void {
+	if (!Array.isArray(statements)) {
+		return;
+	}
+	for (const stmt of statements) {
+		if (!isAstNode(stmt)) {
+			continue;
+		}
+		if (stmt.type === 'VariableDeclaration') {
+			collectVarDeclNames(stmt, out);
+		} else if ((stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration') && isAstNode(stmt.id) && typeof stmt.id.name === 'string') {
+			out.add(stmt.id.name);
+		}
+	}
+}
+
+interface BindingLookup {
+	isStatic(name: string): boolean;
+	isNonAssetImport(name: string): boolean;
+}
+
+function isStaticMemberRoot(rawNode: AstNode, lookup: BindingLookup): boolean {
+	const node = unwrapExpression(rawNode);
+	if (node.type === 'Identifier' && typeof node.name === 'string') {
+		return lookup.isStatic(node.name) && !lookup.isNonAssetImport(node.name);
+	}
+	if (node.type === 'Literal' || node.type === 'ObjectExpression' || node.type === 'ArrayExpression' || node.type === 'TemplateLiteral') {
+		return true;
+	}
+	if (node.type === 'ChainExpression' && isAstNode(node.expression)) {
+		return isStaticMemberRoot(node.expression, lookup);
+	}
+	if (node.type === 'MemberExpression' && isAstNode(node.object)) {
+		return isStaticMemberRoot(node.object, lookup);
+	}
+	return false;
+}
+
+function analyzeExpression(expr: AstNode, lookup: BindingLookup): ExpressionAnalysis {
 	const result: ExpressionAnalysis = { hasDynamicRead: false, hasDisallowedControl: false };
 
 	function walk(node: AstNode): void {
-		if (result.hasDisallowedControl) {
+		if (result.hasDisallowedControl || isTypeOnlyAstNode(node)) {
 			return;
 		}
 		const kind = node.type;
@@ -95,13 +340,16 @@ function analyzeExpression(expr: AstNode): ExpressionAnalysis {
 			return;
 		}
 		if (kind === 'Identifier') {
-			if (node.name !== 'undefined') {
+			const name = typeof node.name === 'string' ? node.name : '';
+			if (name !== 'undefined' && !lookup.isStatic(name)) {
 				result.hasDynamicRead = true;
 			}
 			return;
 		}
 		if (kind === 'MemberExpression') {
-			result.hasDynamicRead = true;
+			if (!isAstNode(node.object) || !isStaticMemberRoot(node.object, lookup)) {
+				result.hasDynamicRead = true;
+			}
 			if (isAstNode(node.object)) {
 				walk(node.object);
 			}
@@ -156,7 +404,7 @@ function analyzeExpression(expr: AstNode): ExpressionAnalysis {
 	return result;
 }
 
-function shouldWrapExpression(expr: AstNode, attrName: string | null, isComponentElement: boolean): boolean {
+function shouldWrapExpression(expr: AstNode, attrName: string | null, isComponentElement: boolean, lookup: BindingLookup): boolean {
 	if (attrName !== null && isComponentElement) {
 		return false;
 	}
@@ -176,7 +424,7 @@ function shouldWrapExpression(expr: AstNode, attrName: string | null, isComponen
 		return false;
 	}
 
-	const analysis = analyzeExpression(unwrapped);
+	const analysis = analyzeExpression(unwrapped, lookup);
 	return !analysis.hasDisallowedControl && analysis.hasDynamicRead;
 }
 
@@ -196,6 +444,46 @@ export function transformKelvaJsx(code: string, id = 'file.tsx'): KelvaJsxTransf
 	const cleanId = stripIdQuery(id);
 	const lang = cleanId.endsWith('.jsx') ? 'jsx' : 'tsx';
 	const program = parseAst(code, { lang, preserveParens: true }, cleanId) as unknown as AstNode;
+	const staticBindings = collectStaticModuleBindings(program);
+	const shadowCounts = new Map<string, number>();
+
+	const lookup: BindingLookup = {
+		isStatic(name: string): boolean {
+			if ((shadowCounts.get(name) ?? 0) > 0) {
+				return false;
+			}
+			return staticBindings.imports.has(name) || staticBindings.consts.has(name);
+		},
+		isNonAssetImport(name: string): boolean {
+			if ((shadowCounts.get(name) ?? 0) > 0) {
+				return false;
+			}
+			const imp = staticBindings.imports.get(name);
+			return imp !== undefined && !imp.isDataAsset;
+		},
+	};
+
+	function withShadowed(names: ReadonlySet<string>, fn: () => void): void {
+		if (names.size === 0) {
+			fn();
+			return;
+		}
+		for (const name of names) {
+			shadowCounts.set(name, (shadowCounts.get(name) ?? 0) + 1);
+		}
+		try {
+			fn();
+		} finally {
+			for (const name of names) {
+				const next = (shadowCounts.get(name) ?? 1) - 1;
+				if (next <= 0) {
+					shadowCounts.delete(name);
+				} else {
+					shadowCounts.set(name, next);
+				}
+			}
+		}
+	}
 
 	const edits: WrapEdit[] = [];
 
@@ -209,7 +497,7 @@ export function transformKelvaJsx(code: string, id = 'file.tsx'): KelvaJsxTransf
 			}
 			if (child.type === 'JSXExpressionContainer' && isAstNode(child.expression)) {
 				const expr = child.expression;
-				if (shouldWrapExpression(expr, null, false)) {
+				if (shouldWrapExpression(expr, null, false, lookup)) {
 					edits.push({ start: expr.start, end: expr.end, wrapParens: needsArrowParens(expr, code) });
 				}
 				visit(expr);
@@ -220,6 +508,89 @@ export function transformKelvaJsx(code: string, id = 'file.tsx'): KelvaJsxTransf
 	}
 
 	function visit(node: AstNode): void {
+		if (isTypeOnlyAstNode(node)) {
+			return;
+		}
+
+		if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+			const locals = new Set<string>();
+			if (node.type === 'FunctionExpression' && isAstNode(node.id) && typeof node.id.name === 'string') {
+				locals.add(node.id.name);
+			}
+			if (Array.isArray(node.params)) {
+				for (const param of node.params) {
+					if (isAstNode(param)) {
+						collectPatternNames(param, locals);
+					}
+				}
+			}
+			if (isAstNode(node.body)) {
+				collectHoistedVarNames(node.body, locals);
+				if (node.body.type === 'BlockStatement') {
+					collectDirectStatementNames(node.body.body, locals);
+				}
+			}
+			withShadowed(locals, () => {
+				if (Array.isArray(node.params)) {
+					for (const param of node.params) {
+						if (isAstNode(param)) {
+							visit(param);
+						}
+					}
+				}
+				if (isAstNode(node.body)) {
+					if (node.body.type === 'BlockStatement' && Array.isArray(node.body.body)) {
+						for (const stmt of node.body.body) {
+							if (isAstNode(stmt)) {
+								visit(stmt);
+							}
+						}
+					} else {
+						visit(node.body);
+					}
+				}
+			});
+			return;
+		}
+
+		if (node.type === 'BlockStatement') {
+			const locals = new Set<string>();
+			collectDirectStatementNames(node.body, locals);
+			withShadowed(locals, () => {
+				if (Array.isArray(node.body)) {
+					for (const stmt of node.body) {
+						if (isAstNode(stmt)) {
+							visit(stmt);
+						}
+					}
+				}
+			});
+			return;
+		}
+
+		if (node.type === 'ForStatement' || node.type === 'ForInStatement' || node.type === 'ForOfStatement') {
+			const locals = new Set<string>();
+			const initOrLeft = isAstNode(node.init) ? node.init : isAstNode(node.left) ? node.left : null;
+			if (initOrLeft !== null && initOrLeft.type === 'VariableDeclaration') {
+				collectVarDeclNames(initOrLeft, locals);
+			}
+			withShadowed(locals, () => {
+				walkAstChildren(node, visit);
+			});
+			return;
+		}
+
+		if (node.type === 'CatchClause') {
+			const locals = new Set<string>();
+			if (isAstNode(node.param)) {
+				collectPatternNames(node.param, locals);
+			}
+			withShadowed(locals, () => {
+				walkAstChildren(node, visit);
+			});
+			return;
+		}
+
 		if (node.type === 'JSXElement') {
 			const opening = isAstNode(node.openingElement) ? node.openingElement : undefined;
 			const isComponentElement = !isIntrinsicOpeningName(opening !== undefined && isAstNode(opening.name) ? opening.name : undefined);
@@ -234,7 +605,7 @@ export function transformKelvaJsx(code: string, id = 'file.tsx'): KelvaJsxTransf
 						const attrValue = isAstNode(attr.value) ? attr.value : null;
 						if (attrValue !== null && attrValue.type === 'JSXExpressionContainer' && isAstNode(attrValue.expression)) {
 							const expr = attrValue.expression;
-							if (attrName !== null && !isSkippedAttrName(attrName) && shouldWrapExpression(expr, attrName, isComponentElement)) {
+							if (attrName !== null && !isSkippedAttrName(attrName) && shouldWrapExpression(expr, attrName, isComponentElement, lookup)) {
 								edits.push({ start: expr.start, end: expr.end, wrapParens: needsArrowParens(expr, code) });
 							}
 							visit(expr);

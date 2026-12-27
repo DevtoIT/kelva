@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
 
@@ -39,6 +40,34 @@ export function toPosixPath(filePath: string): string {
 export function isPathInsideDir(filePath: string, dir: string): boolean {
 	const rel = path.relative(dir, path.resolve(filePath));
 	return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+export function resolveExistingFile(filePath: string, searchRoots: readonly string[]): string | null {
+	if (filePath.length === 0) {
+		return null;
+	}
+	if (path.isAbsolute(filePath)) {
+		return fs.existsSync(filePath) ? filePath : null;
+	}
+	for (const rootDir of searchRoots) {
+		const candidate = path.resolve(rootDir, filePath);
+		if (fs.existsSync(candidate)) {
+			return candidate;
+		}
+	}
+	return null;
+}
+
+export function resolveDirWithFallback(explicit: string | undefined, root: string, primaryRel: string, fallbackRel: string): string {
+	if (explicit !== undefined) {
+		return path.isAbsolute(explicit) ? explicit : path.resolve(root, explicit);
+	}
+	const primary = path.resolve(root, primaryRel);
+	if (fs.existsSync(primary)) {
+		return primary;
+	}
+	const fallback = path.resolve(root, fallbackRel);
+	return fs.existsSync(fallback) ? fallback : primary;
 }
 
 export function escapeHtmlText(value: string): string {
