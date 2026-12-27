@@ -1,8 +1,10 @@
+import type { KelvaRuntime } from '../loader';
 import type { StructFieldDescriptor } from './kbp';
+import type { KelvaStreamChunk } from './stream';
 
 import { decodeKbpSignal, getEnumSchema, getStructSchema, isKbpSignalRef, isServerHandle, parseKbpFrame } from './kbp';
 import { getKelvaRuntime } from './runtime';
-import { decodeKelvaStreamBuffer, KELVA_STREAM_CHUNK } from './stream';
+import { decodeKelvaStreamBuffer, KELVA_STREAM_CHUNK, parseKelvaStream } from './stream';
 
 const KVRQ_MAGIC = 0x5152564b; // "KVRQ" LE
 const KVRQ_WIRE_VERSION = 1;
@@ -72,6 +74,14 @@ export interface RpcCallOptions {
 	readonly onSkew?: 'reload' | 'throw' | ((response: Response) => void);
 	readonly fetch?: typeof fetch;
 }
+
+export interface RpcActionMeta<Args extends unknown[] = unknown[], _Ret = unknown> {
+	readonly rpcId?: number;
+	readonly formPath?: string;
+	readonly decodeFormData?: (fd: FormData) => Args;
+}
+
+export type RpcAction<Args extends unknown[] = unknown[], Ret = unknown> = ((...args: Args) => Promise<Ret>) & RpcActionMeta<Args, Ret>;
 
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
@@ -154,6 +164,25 @@ class KvrqWriter {
 		this.#writeSlot(slotOff, 0x04, 0, 1, off);
 	}
 
+	#writeLengthPrefixedBytes(slotOff: number, tag: number, subtype: number, meta: number, data: Uint8Array): void {
+		const off = this.#reserve(4, 4 + data.byteLength);
+		this.#dv.setUint32(off, data.byteLength, true);
+		this.#bytes.set(data, off + 4);
+		this.#writeSlot(slotOff, tag, subtype, meta, off);
+	}
+
+	#withCycleGuard<T>(obj: object, fn: () => T): T {
+		if (this.#visiting.has(obj)) {
+			throw new TypeError('Circular reference cannot be encoded in KVRQ RPC');
+		}
+		this.#visiting.add(obj);
+		try {
+			return fn();
+		} finally {
+			this.#visiting.delete(obj);
+		}
+	}
+
 	#writeFields(baseOff: number, fields: readonly StructFieldDescriptor[], record: Record<string, unknown>): void {
 		for (const field of fields) {
 			const pos = baseOff + field.offset;
@@ -209,19 +238,13 @@ class KvrqWriter {
 		if (schema === undefined) {
 			throw new Error(`Unregistered KVRQ struct schemaId ${schemaId}`);
 		}
-		if (this.#visiting.has(value)) {
-			throw new TypeError('Circular reference cannot be encoded in KVRQ RPC');
-		}
-		this.#visiting.add(value);
-		try {
+		return this.#withCycleGuard(value, () => {
 			const off = this.#reserve(8, schema.byteSize);
 			if (schema.byteSize > 0 && schema.fields.length > 0) {
 				this.#writeFields(off, schema.fields, value);
 			}
 			return off;
-		} finally {
-			this.#visiting.delete(value);
-		}
+		});
 	}
 
 	#encodeStructSlot(slotOff: number, schemaId: number, value: unknown): void {
@@ -256,49 +279,31 @@ class KvrqWriter {
 			this.#writeSlot(slotOff, 0x0c, variantIdx, schemaId, 0);
 			return;
 		}
-		if (this.#visiting.has(rec)) {
-			throw new TypeError('Circular reference cannot be encoded in KVRQ RPC');
-		}
-		this.#visiting.add(rec);
-		try {
+		this.#withCycleGuard(rec, () => {
 			if (variant.fields !== undefined && variant.fields.length > 0) {
-				const byteSize = variant.byteSize ?? 0;
-				const off = this.#reserve(8, byteSize);
+				const off = this.#reserve(8, variant.byteSize ?? 0);
 				this.#writeFields(off, variant.fields, rec);
 				this.#writeSlot(slotOff, 0x0c, variantIdx, schemaId, off);
-				return;
-			}
-			if (variant.payloadKind === 'struct' && variant.payloadSchemaId !== undefined) {
-				const off = this.#encodeStructBody(variant.payloadSchemaId, rec);
-				this.#writeSlot(slotOff, 0x0c, variantIdx, schemaId, off);
-				return;
-			}
-			if (variant.payloadKind === 'slot') {
+			} else if (variant.payloadKind === 'struct' && variant.payloadSchemaId !== undefined) {
+				this.#writeSlot(slotOff, 0x0c, variantIdx, schemaId, this.#encodeStructBody(variant.payloadSchemaId, rec));
+			} else if (variant.payloadKind === 'slot') {
 				const off = this.#reserve(8, 8);
 				this.encodeArg(off, rec.value);
 				this.#writeSlot(slotOff, 0x0c, variantIdx, schemaId, off);
-				return;
+			} else {
+				this.#writeSlot(slotOff, 0x0c, variantIdx, schemaId, 0);
 			}
-			this.#writeSlot(slotOff, 0x0c, variantIdx, schemaId, 0);
-		} finally {
-			this.#visiting.delete(rec);
-		}
+		});
 	}
 
 	#encodeCollection(slotOff: number, value: object, tag: number, meta: number, len: number, itemBytes: number, writeItems: (itemsOff: number) => void): void {
-		if (this.#visiting.has(value)) {
-			throw new TypeError('Circular reference cannot be encoded in KVRQ RPC');
-		}
-		this.#visiting.add(value);
-		try {
+		this.#withCycleGuard(value, () => {
 			const off = this.#reserve(8, 8 + len * itemBytes);
 			this.#dv.setUint32(off, len, true);
 			this.#dv.setUint32(off + 4, 0, true);
 			this.#writeSlot(slotOff, tag, 0, meta, off);
 			writeItems(off + 8);
-		} finally {
-			this.#visiting.delete(value);
-		}
+		});
 	}
 
 	encodeArg(slotOff: number, value: unknown): void {
@@ -379,26 +384,17 @@ class KvrqWriter {
 				this.#bytes.set(encoded, off);
 				this.#writeSlot(slotOff, 0x06, 0, encoded.byteLength, off);
 			} else {
-				const off = this.#reserve(4, 4 + encoded.byteLength);
-				this.#dv.setUint32(off, encoded.byteLength, true);
-				this.#bytes.set(encoded, off + 4);
-				this.#writeSlot(slotOff, 0x06, 0, 0xffff, off);
+				this.#writeLengthPrefixedBytes(slotOff, 0x06, 0, 0xffff, encoded);
 			}
 			return;
 		}
 		if (value instanceof Uint8Array) {
-			const off = this.#reserve(4, 4 + value.byteLength);
-			this.#dv.setUint32(off, value.byteLength, true);
-			this.#bytes.set(value, off + 4);
-			this.#writeSlot(slotOff, 0x07, 0, 0, off);
+			this.#writeLengthPrefixedBytes(slotOff, 0x07, 0, 0, value);
 			return;
 		}
 		if (isServerHandle(value)) {
 			const sealed = value.bytes;
-			const off = this.#reserve(4, 4 + sealed.byteLength);
-			this.#dv.setUint32(off, sealed.byteLength, true);
-			this.#bytes.set(sealed, off + 4);
-			this.#writeSlot(slotOff, 0x0f, value.mode, 0, off);
+			this.#writeLengthPrefixedBytes(slotOff, 0x0f, value.mode, 0, sealed);
 			if (value.mode === 2 && this.originNodeId === undefined) {
 				if (value.originNodeId !== undefined) {
 					this.originNodeId = value.originNodeId;
@@ -461,25 +457,30 @@ export function encodeKvrq(rpcId: number, args: readonly unknown[] = [], buildHa
 	return writer.finish();
 }
 
-function decodeRpcStreamBytes(raw: Uint8Array): unknown {
-	const { chunks, ended } = decodeKelvaStreamBuffer(raw);
-	let hasValue = false;
-	let result: unknown;
-
-	for (const chunk of chunks) {
-		if (chunk.kind === KELVA_STREAM_CHUNK.RpcValue) {
-			const frame = parseKbpFrame(chunk.payload);
-			result = decodeKbpSignal(frame, 0);
-			hasValue = true;
-		} else if (chunk.kind === KELVA_STREAM_CHUNK.BoundaryError) {
-			throw new Error(utf8Dec.decode(chunk.payload) || 'RPC boundary error');
+function readActiveLayoutIds(): string {
+	if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+		return '';
+	}
+	const elements = document.querySelectorAll('[data-kv-layout-id]');
+	if (elements.length === 0) {
+		return '';
+	}
+	const entries: Array<{ readonly depth: number; readonly order: number; readonly id: string }> = [];
+	let order = 0;
+	for (const el of elements) {
+		const id = el.getAttribute('data-kv-layout-id')?.trim() ?? '';
+		if (id.length > 0) {
+			const rawDepth = el.getAttribute('data-kv-slot-depth');
+			const parsedDepth = rawDepth !== null ? Number.parseInt(rawDepth, 10) : Number.NaN;
+			entries.push({ depth: Number.isNaN(parsedDepth) ? Number.MAX_SAFE_INTEGER : parsedDepth, order, id });
+			order += 1;
 		}
 	}
-
-	if (!ended) {
-		throw new Error('RPC response stream terminated without StreamEnd');
+	if (entries.length === 0) {
+		return '';
 	}
-	return hasValue ? result : undefined;
+	entries.sort((a, b) => (a.depth !== b.depth ? a.depth - b.depth : a.order - b.order));
+	return entries.map((item) => item.id).join(',');
 }
 
 export async function callRpc<T = unknown>(rpcId: number, args: readonly unknown[] = [], options?: RpcCallOptions): Promise<T> {
@@ -489,6 +490,18 @@ export async function callRpc<T = unknown>(rpcId: number, args: readonly unknown
 	if (encoded.originNodeId !== undefined) {
 		headers.set('x-kelva-node', String(encoded.originNodeId));
 	}
+	if (typeof window !== 'undefined') {
+		if (!headers.has('x-kelva-route') && window.location !== undefined) {
+			headers.set('x-kelva-route', `${window.location.pathname}${window.location.search}`);
+		}
+		if (!headers.has('x-kelva-layouts')) {
+			const layouts = readActiveLayoutIds();
+			if (layouts.length > 0) {
+				headers.set('x-kelva-layouts', layouts);
+			}
+		}
+	}
+	const requestedRoute = headers.get('x-kelva-route');
 
 	const fetchFn = options?.fetch ?? globalThis.fetch;
 	const response = await fetchFn(options?.endpoint ?? '/_kv/rpc', { method: 'POST', headers, body: encoded.body, signal: options?.signal });
@@ -507,6 +520,96 @@ export async function callRpc<T = unknown>(rpcId: number, args: readonly unknown
 		throw new Error(`Kelva RPC ${rpcId} failed with HTTP ${response.status}`);
 	}
 
-	const raw = new Uint8Array(await response.arrayBuffer());
-	return decodeRpcStreamBytes(raw) as T;
+	const hostRt = (globalThis as { __KELVA__?: KelvaRuntime }).__KELVA__;
+	const redirectUrl = response.headers.get('x-kelva-redirect');
+	const isRevalidated = response.headers.get('x-kelva-revalidated') === '1';
+	const revalidatedPath = response.headers.get('x-kelva-revalidated-path');
+	const expectedRoute = revalidatedPath !== null && revalidatedPath.length > 0 ? revalidatedPath : requestedRoute;
+	const routeMatches = (): boolean =>
+		expectedRoute === null || typeof window === 'undefined' || window.location === undefined || `${window.location.pathname}${window.location.search}` === expectedRoute;
+	const shouldApplyRevalidation = isRevalidated && (redirectUrl === null || redirectUrl.length === 0) && routeMatches();
+	if (isRevalidated && !shouldApplyRevalidation) {
+		hostRt?._invalidateStreamCache?.();
+	}
+	const sink = shouldApplyRevalidation ? (hostRt?._applyRevalidatedStream?.(response.headers) ?? null) : null;
+
+	let hasValue = false;
+	let result: unknown;
+	let ended = false;
+
+	const onStreamChunk = async (chunk: KelvaStreamChunk): Promise<void> => {
+		if (chunk.kind === KELVA_STREAM_CHUNK.RpcValue) {
+			const frame = parseKbpFrame(chunk.payload);
+			result = decodeKbpSignal(frame, 0);
+			hasValue = true;
+			return;
+		}
+		if (chunk.kind === KELVA_STREAM_CHUNK.BoundaryError) {
+			if (!isRevalidated || (!hasValue && chunk.frameId === 0)) {
+				throw new Error(utf8Dec.decode(chunk.payload) || 'RPC boundary error');
+			}
+			await sink?.onChunk(chunk);
+			return;
+		}
+		if (chunk.kind === KELVA_STREAM_CHUNK.StreamEnd) {
+			ended = true;
+			await sink?.onChunk(chunk);
+			return;
+		}
+		if (isRevalidated && (chunk.kind === KELVA_STREAM_CHUNK.HtmlShell || chunk.kind === KELVA_STREAM_CHUNK.KbpFrame || chunk.kind === KELVA_STREAM_CHUNK.AsyncHtmlSwap)) {
+			await sink?.onChunk(chunk);
+		}
+	};
+
+	try {
+		if (response.body !== null) {
+			const streamResult = await parseKelvaStream(response.body, { onChunk: onStreamChunk }, options?.signal);
+			if (options?.signal?.aborted) {
+				throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+			}
+			if (!streamResult.ended) {
+				ended = false;
+			}
+		} else {
+			const raw = new Uint8Array(await response.arrayBuffer());
+			const decoded = decodeKelvaStreamBuffer(raw);
+			for (const chunk of decoded.chunks) {
+				await onStreamChunk(chunk);
+			}
+			ended = decoded.ended;
+		}
+	} finally {
+		if (sink !== null) {
+			await sink.finish();
+		}
+	}
+
+	if (!ended) {
+		throw new Error('RPC response stream terminated without StreamEnd');
+	}
+
+	if (sink === null && shouldApplyRevalidation && routeMatches()) {
+		const refreshNav = hostRt?._refreshNav ?? (globalThis as { __KELVA_NAV_REFRESH__?: () => Promise<void> }).__KELVA_NAV_REFRESH__;
+		if (typeof refreshNav === 'function') {
+			await refreshNav();
+		} else if (typeof window !== 'undefined') {
+			window.location.reload();
+		}
+	}
+
+	if (redirectUrl !== null && redirectUrl.length > 0) {
+		const nav = (globalThis as { __KELVA__?: KelvaRuntime }).__KELVA__?._nav;
+		if (typeof nav === 'function') {
+			await nav(redirectUrl);
+		} else if (typeof window !== 'undefined') {
+			try {
+				const parsed = new URL(redirectUrl, window.location.href);
+				if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+					window.location.assign(parsed.href);
+				}
+			} catch {}
+		}
+	}
+
+	return (hasValue ? result : undefined) as T;
 }

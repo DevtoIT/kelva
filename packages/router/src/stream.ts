@@ -1,13 +1,13 @@
 import type { ChunkPrefetcher } from '@kelva/core/prefetch';
 
+import { isConstrainedNetwork } from '@kelva/core/internal';
 import { getKelvaRuntime, installNavExt, scheduleIdle } from '@kelva/core/lifecycle';
 
-import type { CachedStreamEntry } from './stream-transport';
+import type { CachedStreamEntry, KelvaStreamChunk, RevalidatedStreamConsumer } from './stream-transport';
 import type { RouterLocation } from './types';
 
-import { isConstrainedNetwork } from './prefetch';
 import { createScrollHistory, readHistoryScrollKey, scrollToHashOrTop } from './scroll';
-import { createStreamTransport, layoutPrefixAtDepth, readCurrentLayoutChain } from './stream-transport';
+import { createRevalidatedStreamApplier, createStreamTransport, layoutPrefixAtDepth, readCurrentLayoutChain } from './stream-transport';
 import { isLinkActive, isModifiedClick, normalizePathname } from './url';
 
 export interface StreamNavigationOptions {
@@ -39,7 +39,15 @@ const MAX_LRU_ENTRIES = 20;
 const MAX_STREAM_REDIRECTS = 10;
 const SCROLL_RESTORE_FALLBACK_MS = 500;
 
+interface KelvaRuntimeNavHooks {
+	_nav?: (url: string) => void | Promise<void>;
+	_refreshNav?: () => void | Promise<void>;
+	_applyRevalidatedStream?: (headers: Headers) => RevalidatedStreamConsumer | null;
+	_invalidateStreamCache?: () => void;
+}
+
 interface KelvaNavGlobal {
+	__KELVA__?: KelvaRuntimeNavHooks;
 	__KELVA_NAV_REFRESH__?: () => Promise<void>;
 	__KELVA_PREFETCH__?: ChunkPrefetcher;
 }
@@ -89,6 +97,15 @@ function updateActiveLinks(pathname: string, linkSelector: string, activeClassDe
 		} else {
 			link.removeAttribute('aria-current');
 		}
+	}
+}
+
+function parseHttpUrl(raw: string, base: string): URL | null {
+	try {
+		const url = new URL(raw, base);
+		return url.protocol === 'http:' || url.protocol === 'https:' ? url : null;
+	} catch {
+		return null;
 	}
 }
 
@@ -466,6 +483,7 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 		},
 	});
 	let activeController: AbortController | null = null;
+	let navSeq = 0;
 	let currentLocation: RouterLocation = toLocation(new URL(window.location.href));
 
 	const observedVisibleLinks = new Set<Element>();
@@ -564,6 +582,7 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 			lruCache.delete(lruKeyFor(to.href));
 		}
 
+		navSeq += 1;
 		clearPendingScrollRestore();
 		activeController?.abort();
 		const controller = new AbortController();
@@ -580,16 +599,17 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 			if (navOptions.fallbackReload) {
 				window.location.reload();
 			} else {
-				window.location.assign(result.url ?? targetUrl.href);
+				const fallbackUrl = parseHttpUrl(result.url ?? targetUrl.href, window.location.href);
+				if (fallbackUrl !== null) {
+					window.location.assign(fallbackUrl.href);
+				}
 			}
 			return;
 		}
 
 		if (result.kind === 'redirect') {
-			let redirectUrl: URL;
-			try {
-				redirectUrl = new URL(result.to, window.location.origin);
-			} catch {
+			const redirectUrl = parseHttpUrl(result.to, window.location.origin);
+			if (redirectUrl === null) {
 				return;
 			}
 			if (redirectUrl.origin !== window.location.origin) {
@@ -734,11 +754,100 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 		void navigate(new URL(window.location.href), { pushHistory: false, restoreScrollKey: targetKey });
 	}
 
+	function clearStreamCaches(): void {
+		lruCache.clear();
+		prefetchQueue.length = 0;
+		queuedHrefs.clear();
+		for (const entry of streamPrefetchCache.values()) {
+			cancelPrefetchedEntry(entry);
+		}
+		streamPrefetchCache.clear();
+	}
+
 	const refreshNav = (): Promise<void> =>
 		navigate(new URL(window.location.href), { pushHistory: false, replace: true, preserveScroll: true, fallbackReload: true, bypassCache: true });
 
+	const softNav = async (url: string): Promise<void> => {
+		if (disposed) {
+			return;
+		}
+		const nextUrl = parseHttpUrl(url, window.location.href);
+		if (nextUrl === null) {
+			return;
+		}
+		if (nextUrl.origin !== window.location.origin) {
+			window.location.assign(nextUrl.href);
+			return;
+		}
+		clearStreamCaches();
+		const isSameHref = toLocation(nextUrl).href === currentLocation.href;
+		await navigate(nextUrl, { pushHistory: true, replace: isSameHref, bypassCache: true });
+	};
+
+	const applyRevalidatedStream = (headers: Headers): RevalidatedStreamConsumer | null => {
+		if (disposed) {
+			return null;
+		}
+		clearStreamCaches();
+		const scrollX = window.scrollX;
+		const scrollY = window.scrollY;
+		let committedContainer: Element | null = null;
+		let seq = 0;
+		const applier = createRevalidatedStreamApplier(headers, {
+			target,
+			viewTransition: options?.viewTransition,
+			isCancelled: () => disposed || seq !== navSeq,
+			onNavCommit: (container) => {
+				if (disposed || seq !== navSeq) {
+					return;
+				}
+				committedContainer = container;
+				currentLocation = toLocation(new URL(window.location.href));
+				syncViewState(currentLocation.pathname, container);
+				window.scrollTo(scrollX, scrollY);
+			},
+		});
+		if (applier === null) {
+			return null;
+		}
+		activeController?.abort();
+		activeController = null;
+		navSeq += 1;
+		seq = navSeq;
+		return {
+			onChunk(chunk: KelvaStreamChunk): void | Promise<void> {
+				if (disposed || seq !== navSeq) {
+					return;
+				}
+				return applier.onChunk(chunk);
+			},
+			async finish(): Promise<void> {
+				if (disposed || seq !== navSeq) {
+					return;
+				}
+				await applier.finish();
+				if (!disposed && seq === navSeq && committedContainer === null) {
+					currentLocation = toLocation(new URL(window.location.href));
+					updateActiveLinks(currentLocation.pathname, linkSelector, activeClassDefault);
+				}
+			},
+		};
+	};
+
 	const host = globalThis as KelvaNavGlobal;
 	host.__KELVA_NAV_REFRESH__ = refreshNav;
+
+	function attachRuntimeHooks(): void {
+		const rt = (getKelvaRuntime() as KelvaRuntimeNavHooks | undefined) ?? host.__KELVA__;
+		if (rt !== undefined) {
+			rt._nav = softNav;
+			rt._refreshNav = refreshNav;
+			rt._applyRevalidatedStream = applyRevalidatedStream;
+			rt._invalidateStreamCache = clearStreamCaches;
+		}
+	}
+
+	attachRuntimeHooks();
 
 	document.addEventListener('click', onClick);
 	window.addEventListener('popstate', onPopState);
@@ -756,6 +865,7 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 			domReadyListener = null;
 			if (!disposed) {
 				installNavExt(getKelvaRuntime());
+				attachRuntimeHooks();
 				if (enablePrefetch) {
 					observeVisibleLinks(document);
 				}
@@ -785,6 +895,21 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 		if (host.__KELVA_NAV_REFRESH__ === refreshNav) {
 			delete host.__KELVA_NAV_REFRESH__;
 		}
+		const rt = (getKelvaRuntime() as KelvaRuntimeNavHooks | undefined) ?? host.__KELVA__;
+		if (rt !== undefined) {
+			if (rt._nav === softNav) {
+				delete rt._nav;
+			}
+			if (rt._refreshNav === refreshNav) {
+				delete rt._refreshNav;
+			}
+			if (rt._applyRevalidatedStream === applyRevalidatedStream) {
+				delete rt._applyRevalidatedStream;
+			}
+			if (rt._invalidateStreamCache === clearStreamCaches) {
+				delete rt._invalidateStreamCache;
+			}
+		}
 		activeController?.abort();
 		activeController = null;
 		if (domReadyListener !== null) {
@@ -805,12 +930,6 @@ export function installStreamNavigation(options?: StreamNavigationOptions): () =
 		if (ownsPrefetcher) {
 			chunkPrefetcher?.dispose();
 		}
-		prefetchQueue.length = 0;
-		queuedHrefs.clear();
-		lruCache.clear();
-		for (const entry of streamPrefetchCache.values()) {
-			cancelPrefetchedEntry(entry);
-		}
-		streamPrefetchCache.clear();
+		clearStreamCaches();
 	};
 }

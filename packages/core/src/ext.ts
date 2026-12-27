@@ -18,7 +18,7 @@ export type {
 	StructSchema,
 } from './ssr/kbp';
 export type { ChunkPrefetcher, ChunkPrefetcherOptions, PrefetchPriority } from './ssr/prefetch';
-export type { EncodedKvrq, RpcCallOptions, TypedRpcArg, TypedRpcArgKind } from './ssr/rpc';
+export type { EncodedKvrq, RpcAction, RpcActionMeta, RpcCallOptions, TypedRpcArg, TypedRpcArgKind } from './ssr/rpc';
 export type { KelvaStreamAction, KelvaStreamChunk, KelvaStreamChunkKind, KelvaStreamHandlers, KelvaStreamResult } from './ssr/stream';
 export type { KeyedKey, KeyedListBlock, StructuralBlockFn, StructuralReconcileHelpers } from './ssr/structural';
 export type { Component, KelvaElement, KelvaNode } from './types';

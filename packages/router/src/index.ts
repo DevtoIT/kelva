@@ -6,6 +6,7 @@ export type {
 	KelvaStreamChunkKind,
 	KelvaStreamHandlers,
 	KelvaStreamResult,
+	RevalidatedStreamConsumer,
 	StreamHeadMeta,
 	StreamTransportOptions,
 } from './stream-transport';
@@ -55,4 +56,4 @@ export { buildPath, defineRoute, matchRoutes } from './matcher';
 export { supportsSpeculationRules } from './prefetch';
 export { createCsrTransport, createRouter } from './router';
 export { installStreamNavigation, refreshCurrentView } from './stream';
-export { createStreamTransport, KELVA_STREAM_CHUNK, parseKelvaStream } from './stream-transport';
+export { createRevalidatedStreamApplier, createStreamTransport, KELVA_STREAM_CHUNK, parseKelvaStream } from './stream-transport';

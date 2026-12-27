@@ -1,6 +1,7 @@
 import type { KelvaRuntime } from '@kelva/core/loader';
 import type { KelvaStreamAction, KelvaStreamChunk, KelvaStreamChunkKind, KelvaStreamHandlers, KelvaStreamResult } from '@kelva/core/stream';
 
+import { toTrustedHtml } from '@kelva/core/internal';
 import { installNavExt, getKelvaRuntime as readKelvaRuntime } from '@kelva/core/lifecycle';
 import { KELVA_STREAM_CHUNK, parseKelvaStream, validateKbpHeader } from '@kelva/core/stream';
 
@@ -10,23 +11,6 @@ import type { RouterLocation, RouterTransport, RouterTransportContext, RouterTra
 import { applyStreamHead, escapeAttrSelectorValue, preloadStreamStylesheets } from './head';
 import { runWithViewTransition } from './transition';
 import { joinBase, normalizeBase } from './url';
-
-let fallbackTrustedHtml: ((html: string) => string) | null = null;
-
-function toTrustedHtml(html: string): string {
-	const g = globalThis as unknown as {
-		__KELVA__?: { _tt?: (s: string) => string };
-		trustedTypes?: { createPolicy(name: string, rules: { createHTML(s: string): string }): { createHTML(s: string): string } };
-	};
-	if (g.__KELVA__?._tt) {
-		return g.__KELVA__._tt(html);
-	}
-	if (fallbackTrustedHtml === null) {
-		const policy = g.trustedTypes?.createPolicy('kelva', { createHTML: (s) => s });
-		fallbackTrustedHtml = policy ? (s) => policy.createHTML(s) : (s) => s;
-	}
-	return fallbackTrustedHtml(html);
-}
 
 export type { KelvaStreamAction, KelvaStreamChunk, KelvaStreamChunkKind, KelvaStreamHandlers, KelvaStreamResult, StreamHeadMeta };
 export { KELVA_STREAM_CHUNK, parseKelvaStream };
@@ -44,6 +28,11 @@ export interface CachedStreamEntry {
 	readonly expiresAt: number;
 }
 
+export interface RevalidatedStreamConsumer {
+	onChunk(chunk: KelvaStreamChunk): void | Promise<void>;
+	finish(): Promise<void>;
+}
+
 export interface StreamTransportOptions {
 	readonly target?: Element | string | (() => Element | null);
 	readonly base?: string;
@@ -55,6 +44,7 @@ export interface StreamTransportOptions {
 	readonly onCacheableStream?: (url: string, entry: CachedStreamEntry) => void;
 	readonly onNavCommit?: (container: Element, layoutChain: string, slotsSettled?: Promise<void>) => void;
 	readonly viewTransition?: boolean;
+	readonly isCancelled?: () => boolean;
 }
 
 function getKelvaRuntime(): KelvaRuntime | undefined {
@@ -120,6 +110,10 @@ export function parseCacheTtlMs(headers: Headers): number {
 	if (headers.has('set-cookie')) {
 		return 0;
 	}
+	const cc = headers.get('cache-control');
+	if (cc !== null && cc.length > 0 && /(?:^|,\s*)(?:no-store|no-cache)(?:$|,|\s|=)/i.test(cc)) {
+		return 0;
+	}
 	const rawTtl = headers.get('x-kelva-cache-ttl');
 	if (rawTtl !== null && rawTtl.length > 0) {
 		const secs = Number.parseInt(rawTtl.trim(), 10);
@@ -127,11 +121,7 @@ export function parseCacheTtlMs(headers: Headers): number {
 			return secs * 1000;
 		}
 	}
-	const cc = headers.get('cache-control');
 	if (cc !== null && cc.length > 0) {
-		if (/(?:^|,\s*)(?:no-store|no-cache)(?:$|,|\s)/i.test(cc)) {
-			return 0;
-		}
 		const match = /(?:^|,\s*)max-age=(\d+)/i.exec(cc);
 		if (match?.[1] !== undefined) {
 			const secs = Number.parseInt(match[1], 10);
@@ -193,20 +183,14 @@ function parseHeadHeader(raw: string | null): StreamHeadMeta | null {
 	if (raw === null || raw.length === 0) {
 		return null;
 	}
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-			return parsed as StreamHeadMeta;
-		}
-	} catch {
+	for (const candidate of [raw, null]) {
 		try {
-			const parsed: unknown = JSON.parse(decodeURIComponent(raw));
+			const text = candidate ?? decodeURIComponent(raw);
+			const parsed: unknown = JSON.parse(text);
 			if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
 				return parsed as StreamHeadMeta;
 			}
-		} catch {
-			return null;
-		}
+		} catch {}
 	}
 	return null;
 }
@@ -281,6 +265,212 @@ function resetRuntimeFrames(runtime: KelvaRuntime | undefined, resetDepth: numbe
 	}
 }
 
+const streamTextDecoder = new TextDecoder();
+
+function applyHtmlShellToContainer(
+	container: Element,
+	html: string,
+	swapDepth: number | null,
+	incomingLayout: string,
+	runtime: KelvaRuntime | undefined,
+	options: StreamTransportOptions | undefined,
+): void {
+	runtime?.disposeMountsIn?.(container, false);
+	if (options?.onHtmlShell !== undefined) {
+		options.onHtmlShell(container, html);
+	} else {
+		container.innerHTML = toTrustedHtml(html);
+	}
+	syncContainerLayoutAttrs(container, swapDepth, incomingLayout);
+}
+
+function applyAsyncSlotSwap(frameId: number, html: string, runtime: KelvaRuntime | undefined): void {
+	if (runtime !== undefined) {
+		runtime.swapAsyncSlot(frameId, html);
+	} else {
+		const slot = querySlotElement(frameId);
+		if (slot !== null) {
+			slot.innerHTML = toTrustedHtml(html);
+		}
+	}
+}
+
+function reportStreamBoundaryError(
+	frameId: number,
+	message: string,
+	payload: Uint8Array<ArrayBuffer>,
+	slotEl: Element | null,
+	runtime: KelvaRuntime | undefined,
+	options: StreamTransportOptions | undefined,
+): void {
+	if (options?.onBoundaryError !== undefined) {
+		options.onBoundaryError(frameId, message, payload, slotEl);
+	} else {
+		renderDefaultBoundaryError(slotEl, message, runtime);
+	}
+}
+
+function forEachUnresolvedSlot(container: Element, resolvedSlots: ReadonlySet<number>, visit: (slotId: number, slotEl: Element) => void): void {
+	for (const slotEl of container.querySelectorAll('[data-kv-slot]')) {
+		const rawId = slotEl.getAttribute('data-kv-slot');
+		const slotId = rawId !== null ? Number.parseInt(rawId, 10) : Number.NaN;
+		if (!Number.isNaN(slotId) && !resolvedSlots.has(slotId)) {
+			visit(slotId, slotEl);
+		}
+	}
+}
+
+interface ParsedStreamHeaders {
+	readonly incomingLayout: string;
+	readonly swapDepth: number | null;
+	readonly incomingTitle: string | null;
+	readonly incomingHeadMeta: StreamHeadMeta | null;
+	readonly incomingEvents: string | null;
+}
+
+function parseStreamHeaders(headers: Headers): ParsedStreamHeaders {
+	return {
+		incomingLayout: headers.get('x-kelva-layout')?.trim() ?? '',
+		swapDepth: parseSwapDepthHeader(headers.get('x-kelva-swap-depth')),
+		incomingTitle: decodeTitleHeader(headers.get('x-kelva-title')),
+		incomingHeadMeta: parseHeadHeader(headers.get('x-kelva-head')),
+		incomingEvents: headers.get('x-kelva-events'),
+	};
+}
+
+export function createRevalidatedStreamApplier(headers: Headers, options?: StreamTransportOptions): RevalidatedStreamConsumer | null {
+	if (headers.get('x-kelva-skew') === '1') {
+		return null;
+	}
+	const currentLayouts = readCurrentLayoutChain(options?.target);
+	const { incomingLayout, swapDepth, incomingTitle, incomingHeadMeta, incomingEvents } = parseStreamHeaders(headers);
+	const swapTarget = resolveSwapContainer(swapDepth, currentLayouts, incomingLayout, options?.target);
+	if ('fallback' in swapTarget) {
+		return null;
+	}
+
+	const runtime = getKelvaRuntime();
+	const targetContainer = swapTarget.container;
+	const resetDepth = swapDepth ?? 0;
+	const stylesheetsReady = preloadStreamStylesheets(incomingHeadMeta);
+
+	if (incomingEvents !== null && incomingEvents.length > 0) {
+		runtime?.registerEvents?.(incomingEvents);
+	}
+
+	let buildHashMismatch = false;
+	let malformedFrame = false;
+	let shellContainer: Element | null = null;
+	let shellFramesReset = false;
+	let shellFrameInstalled = false;
+	let shellMountsActivated = false;
+	let finalized = false;
+
+	const isCancelled = (): boolean => options?.isCancelled?.() === true;
+
+	const commitShell = (): void => {
+		if (shellContainer === null || shellMountsActivated || isCancelled()) {
+			return;
+		}
+		applyStreamHead(incomingHeadMeta, incomingTitle);
+		runtime?.activateMounts(shellContainer);
+		shellMountsActivated = true;
+		options?.onNavCommit?.(shellContainer, incomingLayout);
+	};
+
+	const finalizeStream = (): void => {
+		if (finalized || isCancelled()) {
+			return;
+		}
+		finalized = true;
+		if (buildHashMismatch || malformedFrame) {
+			if ((buildHashMismatch || (malformedFrame && shellContainer !== null)) && typeof window !== 'undefined') {
+				window.location.reload();
+			}
+			return;
+		}
+		if (shellContainer !== null && !shellMountsActivated) {
+			if (!shellFramesReset) {
+				shellFramesReset = true;
+				resetRuntimeFrames(runtime, resetDepth);
+			}
+			commitShell();
+		}
+	};
+
+	const processChunk = async (chunk: KelvaStreamChunk): Promise<void> => {
+		if (buildHashMismatch || malformedFrame || isCancelled()) {
+			return;
+		}
+		switch (chunk.kind) {
+			case KELVA_STREAM_CHUNK.HtmlShell: {
+				const html = streamTextDecoder.decode(chunk.payload);
+				await stylesheetsReady;
+				if (isCancelled()) {
+					return;
+				}
+				await runWithViewTransition(options?.viewTransition === true, () => {
+					if (!isCancelled()) {
+						applyHtmlShellToContainer(targetContainer, html, swapDepth, incomingLayout, runtime, options);
+					}
+				});
+				if (isCancelled()) {
+					return;
+				}
+				shellContainer = targetContainer;
+				if (shellFrameInstalled) {
+					commitShell();
+				}
+				break;
+			}
+			case KELVA_STREAM_CHUNK.KbpFrame: {
+				const header = validateKbpHeader(chunk.payload);
+				if (header === null) {
+					malformedFrame = true;
+					return;
+				}
+				if (runtime !== undefined && runtime.buildHash !== 0 && header.buildHash !== runtime.buildHash) {
+					buildHashMismatch = true;
+					return;
+				}
+				if (!shellFramesReset) {
+					shellFramesReset = true;
+					resetRuntimeFrames(runtime, resetDepth, chunk.payload);
+					shellFrameInstalled = true;
+					commitShell();
+				} else {
+					runtime?.pushFrame(chunk.payload);
+				}
+				break;
+			}
+			case KELVA_STREAM_CHUNK.AsyncHtmlSwap:
+				applyAsyncSlotSwap(chunk.frameId, streamTextDecoder.decode(chunk.payload), runtime);
+				break;
+			case KELVA_STREAM_CHUNK.BoundaryError:
+				reportStreamBoundaryError(chunk.frameId, streamTextDecoder.decode(chunk.payload), chunk.payload, querySlotElement(chunk.frameId), runtime, options);
+				break;
+			case KELVA_STREAM_CHUNK.StreamEnd:
+				finalizeStream();
+				break;
+			default:
+				break;
+		}
+	};
+
+	let queue: Promise<void> = Promise.resolve();
+
+	return {
+		onChunk(chunk: KelvaStreamChunk): Promise<void> {
+			queue = queue.then(() => processChunk(chunk));
+			return queue;
+		},
+		async finish(): Promise<void> {
+			await queue;
+			finalizeStream();
+		},
+	};
+}
+
 export function createStreamTransport(options?: StreamTransportOptions): RouterTransport {
 	const normalizedBase = options?.base !== undefined ? normalizeBase(options.base) : '';
 
@@ -312,15 +502,8 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 						runtime?.registerEvents?.(cached.events);
 					}
 					await runWithViewTransition(options?.viewTransition === true, () => {
-						runtime?.disposeMountsIn?.(container, false);
-						if (options?.onHtmlShell !== undefined) {
-							options.onHtmlShell(container, cached.html);
-						} else {
-							container.innerHTML = toTrustedHtml(cached.html);
-						}
-						syncContainerLayoutAttrs(container, cached.swapDepth, cached.layoutChain);
-						const resetDepth = cached.swapDepth ?? 0;
-						resetRuntimeFrames(runtime, resetDepth, cached.frames[0]);
+						applyHtmlShellToContainer(container, cached.html, cached.swapDepth, cached.layoutChain, runtime, options);
+						resetRuntimeFrames(runtime, cached.swapDepth ?? 0, cached.frames[0]);
 						for (let i = 1; i < cached.frames.length; i += 1) {
 							const frame = cached.frames[i];
 							if (frame !== undefined) {
@@ -351,8 +534,12 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 				return { kind: 'fallback', reason: 'network_error', url };
 			}
 
-			if (context.signal.aborted) {
+			const cancelBody = (): void => {
 				void response.body?.cancel().catch(() => {});
+			};
+
+			if (context.signal.aborted) {
+				cancelBody();
 				return { kind: 'abort' };
 			}
 
@@ -379,43 +566,36 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 						redirectedFinalUrl = response.url;
 						cacheUrl = resolvedHref;
 					} else {
-						void response.body?.cancel().catch(() => {});
+						cancelBody();
 						return { kind: 'redirect', to: response.url, replace: true };
 					}
 				}
 			}
 
 			const effectiveUrl = redirectedFinalUrl ?? url;
-
-			if (response.headers.get('x-kelva-skew') === '1') {
-				void response.body?.cancel().catch(() => {});
-				return { kind: 'fallback', reason: 'build_hash_mismatch', url: effectiveUrl };
-			}
-
-			if (!response.ok) {
-				void response.body?.cancel().catch(() => {});
-				return { kind: 'fallback', reason: 'http_error', url: effectiveUrl };
-			}
-
 			const contentType = response.headers.get('content-type') ?? '';
-			if (!contentType.includes('application/x-kelva-stream') || response.body === null) {
-				void response.body?.cancel().catch(() => {});
-				return { kind: 'fallback', reason: 'unsupported', url: effectiveUrl };
+			const fallbackReason =
+				response.headers.get('x-kelva-skew') === '1'
+					? 'build_hash_mismatch'
+					: !response.ok
+						? 'http_error'
+						: !contentType.includes('application/x-kelva-stream') || response.body === null
+							? 'unsupported'
+							: null;
+			if (fallbackReason !== null) {
+				cancelBody();
+				return { kind: 'fallback', reason: fallbackReason, url: effectiveUrl };
 			}
 
-			const incomingLayout = response.headers.get('x-kelva-layout')?.trim() ?? '';
-			const swapDepth = parseSwapDepthHeader(response.headers.get('x-kelva-swap-depth'));
+			const { incomingLayout, swapDepth, incomingTitle, incomingHeadMeta, incomingEvents } = parseStreamHeaders(response.headers);
 			const swapTarget = resolveSwapContainer(swapDepth, currentLayouts, incomingLayout, options?.target);
 			if ('fallback' in swapTarget) {
-				void response.body.cancel().catch(() => {});
+				cancelBody();
 				return { kind: 'fallback', reason: swapTarget.fallback, url: effectiveUrl };
 			}
 
 			const targetContainer = swapTarget.container;
 			const resetDepth = swapDepth ?? 0;
-			const incomingTitle = decodeTitleHeader(response.headers.get('x-kelva-title'));
-			const incomingHeadMeta = parseHeadHeader(response.headers.get('x-kelva-head'));
-			const incomingEvents = response.headers.get('x-kelva-events');
 			const cacheTtlMs = parseCacheTtlMs(response.headers);
 			const stylesheetsReady = preloadStreamStylesheets(incomingHeadMeta);
 
@@ -454,13 +634,9 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 
 			const createSlotsSettledPromise = (container: Element): Promise<void> | undefined => {
 				const pending = new Set<number>();
-				for (const slotEl of container.querySelectorAll('[data-kv-slot]')) {
-					const rawId = slotEl.getAttribute('data-kv-slot');
-					const slotId = rawId !== null ? Number.parseInt(rawId, 10) : Number.NaN;
-					if (!Number.isNaN(slotId) && !resolvedSlots.has(slotId)) {
-						pending.add(slotId);
-					}
-				}
+				forEachUnresolvedSlot(container, resolvedSlots, (slotId) => {
+					pending.add(slotId);
+				});
 				if (pending.size === 0) {
 					return undefined;
 				}
@@ -474,27 +650,14 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 				runtime?.registerEvents?.(incomingEvents);
 			}
 
-			const reportBoundaryError = (frameId: number, message: string, payload: Uint8Array<ArrayBuffer>, slotEl: Element | null): void => {
-				if (options?.onBoundaryError !== undefined) {
-					options.onBoundaryError(frameId, message, payload, slotEl);
-				} else {
-					renderDefaultBoundaryError(slotEl, message, runtime);
-				}
-			};
-
 			const failPendingSlots = (message: string): void => {
 				if (shellContainer === null) {
 					return;
 				}
-				for (const slotEl of shellContainer.querySelectorAll('[data-kv-slot]')) {
-					const rawId = slotEl.getAttribute('data-kv-slot');
-					const slotId = rawId !== null ? Number.parseInt(rawId, 10) : Number.NaN;
-					if (Number.isNaN(slotId) || resolvedSlots.has(slotId)) {
-						continue;
-					}
+				forEachUnresolvedSlot(shellContainer, resolvedSlots, (slotId, slotEl) => {
 					resolvedSlots.add(slotId);
-					reportBoundaryError(slotId, message, new Uint8Array(0), slotEl);
-				}
+					reportStreamBoundaryError(slotId, message, new Uint8Array(0), slotEl, runtime, options);
+				});
 			};
 
 			return await new Promise<RouterTransportResult>((resolve) => {
@@ -529,13 +692,7 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 								return 'cancel';
 							}
 							await runWithViewTransition(options?.viewTransition === true, () => {
-								runtime?.disposeMountsIn?.(targetContainer, false);
-								if (options?.onHtmlShell !== undefined) {
-									options.onHtmlShell(targetContainer, html);
-								} else {
-									targetContainer.innerHTML = toTrustedHtml(html);
-								}
-								syncContainerLayoutAttrs(targetContainer, swapDepth, incomingLayout);
+								applyHtmlShellToContainer(targetContainer, html, swapDepth, incomingLayout, runtime, options);
 							});
 							if (context.signal.aborted) {
 								return 'cancel';
@@ -576,20 +733,13 @@ export function createStreamTransport(options?: StreamTransportOptions): RouterT
 						},
 						onAsyncHtmlSwap(frameId, html) {
 							hasAsyncSlot = true;
-							if (runtime !== undefined) {
-								runtime.swapAsyncSlot(frameId, html);
-							} else {
-								const slot = querySlotElement(frameId);
-								if (slot !== null) {
-									slot.innerHTML = toTrustedHtml(html);
-								}
-							}
+							applyAsyncSlotSwap(frameId, html, runtime);
 							markSlotResolved(frameId);
 							return undefined;
 						},
 						onBoundaryError(frameId, message, chunk) {
 							hasAsyncSlot = true;
-							reportBoundaryError(frameId, message, chunk.payload, querySlotElement(frameId));
+							reportStreamBoundaryError(frameId, message, chunk.payload, querySlotElement(frameId), runtime, options);
 							markSlotResolved(frameId);
 							return undefined;
 						},

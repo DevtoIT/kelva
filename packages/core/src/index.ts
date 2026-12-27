@@ -1,3 +1,4 @@
+export type { FormProps, FormStatus } from './form';
 export type {
 	AnchorHTMLAttributes,
 	AreaHTMLAttributes,
@@ -47,15 +48,32 @@ export type {
 } from './jsx-types';
 export type { Cleanup, EffectCallback, KelvaContext, KelvaContextProviderProps, KelvaGlobal, MountCallback, MountOptions, MountTrigger } from './scope';
 export type { ElementRef, ElementRefTarget, ReadonlySignal, Signal } from './signal';
+export type { RpcAction, RpcActionMeta } from './ssr/rpc';
 export type { StoreOptions } from './store';
 export type { AsyncBoundaryProps, AsyncComponent, Component, ErrorBoundaryProps, KelvaElement, KelvaNode, LazyComponent, PortalProps, ServerHandle, TrustedHtml } from './types';
 
+import { LAZY_EVENT_FLAGS } from './render';
+
+export { Form, useFormStatus } from './form';
 export { mount } from './render';
 export { createContext, effectClient, onCleanup, onMountClient, ScopeRegistry, useContext } from './scope';
 export { batch, computed, createEffect, isSignal, ref, signal, untracked } from './signal';
 export { isStore, store } from './store';
 export { AsyncBoundary, ErrorBoundary, Fragment, f64, i32, i64, isLazyComponent, isTrustedHtml, lazy, Portal, trustedHtml } from './types';
 
-export function lazy$<Args extends unknown[], Result>(fn: (...args: Args) => Result | Promise<Result>): (...args: Args) => Promise<Result> {
-	return async (...args: Args): Promise<Result> => fn(...args);
+export interface LazyEventOptions {
+	readonly preventDefault?: boolean;
+	readonly stopPropagation?: boolean;
+	readonly self?: boolean;
+}
+
+export function lazy$<Args extends unknown[], Result>(fn: (...args: Args) => Result | Promise<Result>, options?: LazyEventOptions): (...args: Args) => Promise<Result> {
+	const wrapped = async (...args: Args): Promise<Result> => fn(...args);
+	if (options !== undefined) {
+		const flags = (options.preventDefault ? 1 : 0) | (options.stopPropagation ? 2 : 0) | (options.self ? 4 : 0);
+		if (flags !== 0) {
+			Object.defineProperty(wrapped, LAZY_EVENT_FLAGS, { value: flags, enumerable: false });
+		}
+	}
+	return wrapped;
 }
