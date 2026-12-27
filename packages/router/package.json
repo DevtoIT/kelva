@@ -1,6 +1,6 @@
 {
 	"name": "@kelva/router",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Client router and streaming navigation transport for Kelva.",
 	"license": "ISC",
 	"homepage": "https://github.com/devtoit/kelva",

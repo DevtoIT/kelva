@@ -6,6 +6,33 @@ canonical: https://kelva.dev/changelog
 
 # Changelog
 
+## v0.2.0 (2026-12-27)
+
+### Added
+
+- Added `createContext`, `useContext`, `createEffect`, `onCleanup`, `ErrorBoundary`, `Portal`, `AsyncBoundaryProps.errorFallback`, and `ChunkPrefetcherOptions.serviceWorkerScope` to `@kelva/core`. Server-streamed `KBP` signals now register dependencies inside client `computed`, `createEffect`, and JSX expressions.
+- Added `SecurityHeaders::with_csp_script_hashes()` to inject SHA-256 hashes for `DocumentHead` inline scripts and the inline loader into `script-src`, and routed `@kelva/core` and `@kelva/router` `innerHTML`, `Worker`, and Service Worker registration sinks through a `kelva` Trusted Types policy.
+- Emit HTTP `Link` preload headers on full document responses for external stylesheets and `DocumentHead` early-hint links so CDNs can send `103 Early Hints`.
+- Added `$prevent`, `$stop`, and `$self` JSX event handler modifiers and `lazy$(fn, { preventDefault, stopPropagation, self })` options across `@kelva/core`, `@kelva/vite`, `kelvac`, and `kelvac-view-rs`. Delegated event handlers in `loader.js` now expose `ctx.currentTarget` on `HandlerContext`, and cached handlers run synchronously without a microtask hop.
+- Added recursive directory discovery for `[view].actions` in `kelva.toml`. Expanded `#[kelva::action]` support across `kelvac`, `kelvac-view-rs`, and `kelvac-transport-rs-hyper` for `()`, `Result<()>`, `u8..u64`, `i8..i16`, `usize`, `isize`, `f32`, `SystemTime`, `HashMap`, `HashSet`, module-scoped types, and nested `ServerHandle<T>` inputs.
+- Added `<Form>` and `useFormStatus()` to `@kelva/core` with progressive `application/x-www-form-urlencoded` `POST /_kv/rpc?id=<hex>` fallback, CSRF origin verification, and `303 See Other` redirects. Added `req.redirect()`, `req.revalidate()`, and `req.revalidate_path()` on `RequestContext` so server actions redirect or stream revalidated route updates in a single HTTP round trip.
+- Added `[inspect.budgets]` in `kelva.toml` along with `kelvac inspect --check` and repeatable `--budget <metric=limit>` CLI flags that exit with code `2` and populate `FlightRecord.budget_violations`. Added `LongTaskEntry` script attribution (`function_name`, `line`, `column`) and quoted selector or text arguments in `kelvac inspect --do`.
+- Added `AsyncComponent<LoadedProps, InputProps>` in `@kelva/core` and parameterized `<AsyncBoundary>` child loaders (`args: <Slot>Args`) in `kelvac`, `kelvac-view-rs`, and `kelvac-transport-rs-hyper`. Populated route parameters into `PageContext` (`ctx.param()`, `ctx.params()`, and `<Layout>Params` on parameterized layouts) and enabled layout `<AsyncBoundary>` streaming during soft navigation and `kelvac dev`.
+- Added `export const cache`, `export const staleTime`, and `export const meta` route and MDX caching directives in `kelvac`, plus `RouteCacheOptions` (`export const cache`) in `@kelva/router`. Added `ResponseCacheConfig` plus `.response_cache(...)` and `.disable_response_cache()` on `kelva_hyper::Server`.
+- Added `Server::route`, `Server::middleware`, and `Server::secure_cookie` to `kelva-hyper`, plus `Cookie`, `seal_cookie`, `open_cookie`, `query_param`, `query_pairs`, `peer_addr`, and `extensions` on `PageContext` and `RequestContext` in `kelva`. Added zero-dependency `#[derive(HandlePayload, VaultPayload)]` macros in `kelva-macros` and built-in `HandlePayload` and `HandleFieldCodec` implementations in `kelva`. Changed `PageContext` sealing and vault minting methods to return `Result<SealedHandle<()>>` for direct prop assignment without `.cast()`.
+- Added `kelvaClientLazy()` automatic `lazy$()` code splitting for Layer 0 MPA and Layer 1 SPA builds and static JSX attribute and child thunk elision in `@kelva/vite`. Updated `<Link>` in `@kelva/router` to accept `MaybeSignal` values for `to`, `href`, `params`, `search`, `hash`, `activeClass`, and `exact`, and exposed unwrapped history state on `RouterLocation.state`.
+
+### Changed
+
+- Stopped emitting `<link rel="modulepreload">` tags for `nav` and its dependencies in `<head>` so deferred navigation scripts do not compete with stylesheets and fonts before First Paint.
+- Upgraded `StaticResponseCache` in `kelva` and `kelva-hyper` to a 16-shard arena LRU cache (`64 MiB` default total budget) with background `br`, `zstd`, and `gzip` precompression.
+
+### Fixed
+
+- Fixed transitive `computed` `KBP` schema tracking, unboxed TypeScript union guard disambiguation, and `E0201` schema overflow or cycle diagnostics in `kelvac`, plus dev tuple prop serialization in `kelvac-transport-rs-hyper`. Fixed catch-all route matching in `kelvac inspect`, plugin diagnostic preservation in `kelvac check` and `kelvac build`, and discovered stylesheet filenames in `AssetManifestSummary`.
+- Fixed stale `[data-kv-stream-head="1"]` cleanup, `<Slot>` error rendering on rejected client navigations, primitive or array `history.state` scroll restoration, `Cache-Control: no-store` and `no-cache` precedence over `x-kelva-cache-ttl`, and HTTP(S) URL validation on stream redirects and fallbacks in `@kelva/router`. Fixed conditional keyed list reconciliation, content-hashed chunk URL query parameters, missing complex `KBP` decoder error reporting, and Trusted Types `createScript` handling (including `<script type="speculationrules">` and existing policy reuse) across `@kelva/core` and `@kelva/router`.
+- Fixed per-route `DocumentHead` inline script SHA-256 hashing when `SecurityHeaders::with_csp_script_hashes()` is active, including `script-src-elem` support, `default-src` fallback when `script-src` is absent, and stripping `'none'` when injecting hashes. Isolated panics in spawned streaming route and `<AsyncBoundary>` tasks into `BoundaryError` chunks via `catch_unwind_future`, merged layout `PageContext` response headers before header flush, and offset `<AsyncBoundary>` frame IDs above deep layout trees in `kelva` and `kelvac-transport-rs-hyper`.
+
 ## v0.1.0 (2026-12-20)
 
 ### Added

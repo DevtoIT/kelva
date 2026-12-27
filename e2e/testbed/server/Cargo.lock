@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "kelva"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brotli",
  "bytes",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "kelva-hyper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http",
  "hyper",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "kelva-kbp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "kelva-macros"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kelva-testbed"

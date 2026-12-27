@@ -1,6 +1,6 @@
 {
 	"name": "@kelva/vite",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Vite plugins for Kelva JSX, MDX, file-based routes, chunk splitting, and resumable SSR.",
 	"license": "ISC",
 	"homepage": "https://github.com/devtoit/kelva",

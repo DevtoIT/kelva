@@ -11,7 +11,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "ISC"
@@ -31,14 +31,14 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
-kelva = { version = "0.1.0", path = "crates/runtime/kelva" }
-kelva-kbp = { version = "0.1.0", path = "crates/runtime/kelva-kbp" }
-kelva-macros = { version = "0.1.0", path = "crates/runtime/kelva-macros" }
-kelvac-frontend = { version = "0.1.0", path = "crates/compiler/kelvac-frontend" }
-kelvac-ir = { version = "0.1.0", path = "crates/compiler/kelvac-ir" }
-kelvac-rs-common = { version = "0.1.0", path = "crates/plugins/rs/kelvac-rs-common" }
-kelvac-transport-rs-hyper = { version = "0.1.0", path = "crates/plugins/rs/kelvac-transport-rs-hyper" }
-kelvac-view-rs = { version = "0.1.0", path = "crates/plugins/rs/kelvac-view-rs" }
+kelva = { version = "0.2.0", path = "crates/runtime/kelva" }
+kelva-kbp = { version = "0.2.0", path = "crates/runtime/kelva-kbp" }
+kelva-macros = { version = "0.2.0", path = "crates/runtime/kelva-macros" }
+kelvac-frontend = { version = "0.2.0", path = "crates/compiler/kelvac-frontend" }
+kelvac-ir = { version = "0.2.0", path = "crates/compiler/kelvac-ir" }
+kelvac-rs-common = { version = "0.2.0", path = "crates/plugins/rs/kelvac-rs-common" }
+kelvac-transport-rs-hyper = { version = "0.2.0", path = "crates/plugins/rs/kelvac-transport-rs-hyper" }
+kelvac-view-rs = { version = "0.2.0", path = "crates/plugins/rs/kelvac-view-rs" }
 notify = "9"
 oxc_allocator = "0.163.0"
 oxc_ast = "0.163.0"
