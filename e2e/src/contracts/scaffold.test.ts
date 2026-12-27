@@ -169,6 +169,7 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 				assert.ok(existsSync(join(appDir, 'web/src/routes/404.tsx')), 'expected web/src/routes/404.tsx in Layer 2');
 
 				const kelvaToml = await readFile(join(appDir, 'kelva.toml'), 'utf8');
+				assert.match(kelvaToml, /actions = \["server\/src"\]/);
 				assert.match(kelvaToml, /css_watch = \["web\/src"\]/);
 
 				const viteConfig = await readFile(join(appDir, 'web/vite.config.ts'), 'utf8');

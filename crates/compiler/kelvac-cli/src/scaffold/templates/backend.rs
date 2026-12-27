@@ -43,7 +43,7 @@ css_watch = ["web/src"]
 
 fn render_rust_hyper_kelva_toml(ctx: &TemplateContext<'_>) -> String {
     let view_section = "plugin = \"rs\"\n\
-         actions = [\"server/src/main.rs\"]\n\
+         actions = [\"server/src\"]\n\
          actions_client_out = \"web/src/rpc.gen.ts\"";
     let transport_section = "plugin = \"rs-hyper\"\n\
          # Set to true in production behind HTTPS\n\
