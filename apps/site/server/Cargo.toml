@@ -11,6 +11,9 @@ kelva = { path = "../../../crates/runtime/kelva" }
 kelva-hyper = { path = "../../../crates/runtime/kelva-hyper" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"

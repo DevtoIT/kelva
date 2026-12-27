@@ -9,6 +9,10 @@ use kelvac_cli::inspect::{InspectArgs, run_inspect};
 use kelvac_cli::scaffold::{NewArgs, run_new};
 use kelvac_cli::{RunOptions, run_build, run_check};
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const DEFAULT_CONFIG_PATH: &str = "kelva.toml";
 
 #[derive(Debug, Parser)]

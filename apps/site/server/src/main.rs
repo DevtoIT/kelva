@@ -1,5 +1,9 @@
 use kelva_hyper::prelude::*;
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 kelva::app!(App);
 
 #[derive(Debug, Default)]

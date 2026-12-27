@@ -39,6 +39,7 @@ kelvac-ir = { version = "0.2.0", path = "crates/compiler/kelvac-ir" }
 kelvac-rs-common = { version = "0.2.0", path = "crates/plugins/rs/kelvac-rs-common" }
 kelvac-transport-rs-hyper = { version = "0.2.0", path = "crates/plugins/rs/kelvac-transport-rs-hyper" }
 kelvac-view-rs = { version = "0.2.0", path = "crates/plugins/rs/kelvac-view-rs" }
+mimalloc = { version = "0.1", default-features = false }
 notify = "9"
 oxc_allocator = "0.163.0"
 oxc_ast = "0.163.0"
