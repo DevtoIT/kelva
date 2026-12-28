@@ -4,8 +4,8 @@
 	"type": "module",
 	"packageManager": "pnpm@12.31.0",
 	"scripts": {
-		"build": "pnpm --filter @kelva/core run build && pnpm --filter @kelva/router exec tsdown && pnpm --filter @kelva/vite exec tsdown && pnpm --filter create-kelva exec tsdown",
-		"typecheck": "pnpm run build && pnpm --filter @kelva/core exec tsc --noEmit && pnpm --filter @kelva/router exec tsc --noEmit && pnpm --filter @kelva/vite exec tsc --noEmit && pnpm --filter create-kelva exec tsc --noEmit && pnpm --filter @kelva/site-web exec tsc --noEmit && pnpm --filter @kelva/e2e exec tsc --noEmit && pnpm --filter @kelva/testbed-web exec tsc --noEmit && pnpm --filter @kelva/testbed-mpa exec tsc --noEmit && pnpm --filter @kelva/testbed-spa exec tsc --noEmit && pnpm exec tsc --noEmit -p tsconfig.json",
+		"build": "pnpm --filter @kelva/core run build && pnpm --filter @kelva/router exec tsdown && pnpm --filter @kelva/vite exec tsdown && pnpm --filter @kelva/kelvac exec tsdown && pnpm --filter create-kelva exec tsdown",
+		"typecheck": "pnpm run build && pnpm --filter @kelva/core exec tsc --noEmit && pnpm --filter @kelva/router exec tsc --noEmit && pnpm --filter @kelva/vite exec tsc --noEmit && pnpm --filter @kelva/kelvac exec tsc --noEmit && pnpm --filter create-kelva exec tsc --noEmit && pnpm --filter @kelva/site-web exec tsc --noEmit && pnpm --filter @kelva/e2e exec tsc --noEmit && pnpm --filter @kelva/testbed-web exec tsc --noEmit && pnpm --filter @kelva/testbed-mpa exec tsc --noEmit && pnpm --filter @kelva/testbed-spa exec tsc --noEmit && pnpm exec tsc --noEmit -p tsconfig.json",
 		"lint": "biome check .",
 		"lint:fix": "biome check --write --unsafe ."
 	},

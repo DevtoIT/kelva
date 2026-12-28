@@ -36,7 +36,7 @@ kelvac new my-app --layer layer2 --assets self-hosted --yes
 | `[project_name]` | directory path | `my-kelva-app` | Target directory for the new project. |
 | `--layer <LAYER>` | `layer0` (`mpa`, `0`), `layer1` (`spa`, `1`), `layer2` (`ssr`, `2`) | `layer0` | Target Kelva layer. |
 | `--pm <PM>` | `pnpm`, `npm`, `yarn`, `bun` | Detected or `pnpm` | Package manager (auto-detected from `npm_config_user_agent`). |
-| `--mise <YES_NO>` | `yes` (`y`, `true`, `1`), `no` (`n`, `false`, `0`) | `yes` | Generate `mise.toml` task runner. |
+| `--tasks <TASKS>` | `mise`, `makefile` (`make`), `package-json` (`pkg`) | `mise` | Task runner (`mise.toml`, `Makefile`, or `package.json` scripts). |
 | `--backend <BACKEND>` | `rust-hyper`, `custom` | `rust-hyper` | Layer 2 backend template. |
 | `--assets <MODE>` | `self-hosted`, `embedded` (`embed`, `single-binary`), `cdn` | `self-hosted` | Layer 2 static asset delivery strategy. |
 | `--linter <LINTER>` | `biome`, `none` | `biome` | Linter and formatter setup. |

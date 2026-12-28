@@ -15,7 +15,7 @@ describe('kelvac dev live reload contract', () => {
 		const appDir = join(tmp, 'dev-demo');
 		try {
 			const kelvac = resolveKelvacBin();
-			const scaffoldRes = await runCmd(kelvac, ['new', appDir, '--layer', 'layer2', '--assets', 'self-hosted', '--pm', 'pnpm', '--mise', 'no', '--styling', 'css', '--yes']);
+			const scaffoldRes = await runCmd(kelvac, ['new', appDir, '--layer', 'layer2', '--assets', 'self-hosted', '--pm', 'pnpm', '--tasks', 'makefile', '--styling', 'css', '--yes']);
 			assert.equal(scaffoldRes.code, 0, `kelvac new failed:\n${scaffoldRes.stderr}\n${scaffoldRes.stdout}`);
 
 			const webDir = join(appDir, 'web');

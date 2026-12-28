@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::scaffold::types::{
     AssetMode, BackendId, LinterChoice, PackageManager, ScaffoldLayer, ScaffoldOptions,
-    StylingChoice, detect_package_manager, versions,
+    StylingChoice, TaskRunner, detect_package_manager, versions,
 };
 use crate::scaffold::{NewArgs, assert_safe_target_dir, resolve_path};
 
@@ -107,10 +107,21 @@ pub(crate) fn run_interactive_wizard(partial: &NewArgs) -> io::Result<ScaffoldOp
             .interact()?
     };
 
-    let mise = match partial.mise {
-        Some(val) => bool::from(val),
-        None => cliclack::confirm("Use mise for tools and task runner (mise.toml)?")
-            .initial_value(true)
+    let tasks = match partial.tasks {
+        Some(tasks) => tasks,
+        None => cliclack::select("Select task runner")
+            .initial_value(TaskRunner::Mise)
+            .item(
+                TaskRunner::Mise,
+                "mise",
+                "mise.toml for tool versions and tasks",
+            )
+            .item(TaskRunner::Makefile, "Makefile", "Makefile task runner")
+            .item(
+                TaskRunner::PackageJson,
+                "package.json",
+                "package.json scripts via your package manager",
+            )
             .interact()?,
     };
 
@@ -150,7 +161,7 @@ pub(crate) fn run_interactive_wizard(partial: &NewArgs) -> io::Result<ScaffoldOp
         target_dir,
         layer: Some(layer),
         pm: Some(pm),
-        mise: Some(mise),
+        tasks: Some(tasks),
         backend,
         assets,
         linter: Some(linter),

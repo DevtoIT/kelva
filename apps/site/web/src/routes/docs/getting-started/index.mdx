@@ -16,7 +16,7 @@ Scaffold a new Kelva project with `create-kelva` (which invokes `kelvac new`) or
 - **Node.js 22+** and a package manager (`pnpm` recommended; `npm`, `yarn`, and `bun` are supported).
 - **Rust toolchain 1.101.0+** (edition 2024) for Layer 2 projects targeting the built-in Rust + Hyper backend. Layer 0 and Layer 1 projects do not require Rust.
 
-In Layer 2 projects, invoke `kelvac` through `mise run` tasks (when `mise.toml` is generated), via `pnpm exec kelvac` (using the prebuilt `@kelva/kelvac-*` package), or by installing `kelvac` on `PATH`.
+In Layer 2 projects, `kelvac` is installed automatically via `mise` (`"npm:@kelva/kelvac"`) when `--tasks mise` is selected, or as a root `devDependency` (`@kelva/kelvac`) when `--tasks makefile` or `--tasks package-json` is selected.
 
 ## Scaffold a project
 
@@ -67,7 +67,7 @@ kelvac new my-app \
   --styling tailwind \
   --pm pnpm \
   --linter biome \
-  --mise yes
+  --tasks mise
 ```
 
 ### Scaffolding flags
@@ -78,7 +78,7 @@ kelvac new my-app \
 | `--pm` | `pnpm`, `npm`, `yarn`, `bun` | Auto-detected or `pnpm` | Package manager |
 | `--styling` | `css`, `tailwind` (`tw`) | `css` | Plain CSS or Tailwind CSS v4 |
 | `--linter` | `biome`, `none` | `biome` | Optional Biome config |
-| `--mise` | `yes` (`y`, `true`, `1`), `no` (`n`, `false`, `0`) | `yes` | Optional `mise.toml` task runner |
+| `--tasks` | `mise`, `makefile` (`make`), `package-json` (`pkg`) | `mise` | Task runner configuration |
 | `--backend` | `rust-hyper`, `custom` | `rust-hyper` | Layer 2 only |
 | `--assets` | `self-hosted`, `embedded` (`embed`, `single-binary`), `cdn` | `self-hosted` | Layer 2 only |
 | `-y`, `--yes` | Flag | Off | Accept defaults without prompts |

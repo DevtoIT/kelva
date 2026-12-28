@@ -9,7 +9,13 @@ interface PackageJson {
 	version: string;
 }
 
-const PACKAGE_JSON_PATHS = ['packages/core/package.json', 'packages/router/package.json', 'packages/vite/package.json', 'packages/create-kelva/package.json'];
+const PACKAGE_JSON_PATHS = [
+	'packages/core/package.json',
+	'packages/router/package.json',
+	'packages/vite/package.json',
+	'packages/kelvac/package.json',
+	'packages/create-kelva/package.json',
+];
 const SITE_SERVER_CARGO_PATH = 'apps/site/server/Cargo.toml';
 const TESTBED_SERVER_CARGO_PATH = 'e2e/testbed/server/Cargo.toml';
 
@@ -111,7 +117,7 @@ if (existsSync(SITE_SERVER_CARGO_PATH)) {
 	plannedWrites.push({ path: SITE_SERVER_CARGO_PATH, content: updateTomlTableVersion(siteCargoToml, 'package', version, SITE_SERVER_CARGO_PATH) });
 }
 
-// create-kelva's @kelva/kelvac-* optionalDependencies are injected at publish time in CI instead of bumped here.
+// @kelva/kelvac and create-kelva's @kelva/kelvac-* optionalDependencies are injected at publish time in CI instead of bumped here.
 for (const pkgPath of PACKAGE_JSON_PATHS) {
 	const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as PackageJson;
 	pkg.version = version;

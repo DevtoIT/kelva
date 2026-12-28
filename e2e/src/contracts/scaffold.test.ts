@@ -11,6 +11,7 @@ import { attachPageErrorCollector, exeName, getFreePort, launchBrowser, REPO_ROO
 import { CARGO_TARGET_DIR, linkLocalWebDeps, patchLocalCargoDeps, VITE_BIN } from '../shared/scaffold.ts';
 
 const CREATE_KELVA_BIN = join(REPO_ROOT, 'packages/create-kelva/dist/index.js');
+const KELVAC_NPM_BIN = join(REPO_ROOT, 'packages/kelvac/dist/index.js');
 const TSC_BIN = join(REPO_ROOT, 'node_modules/.bin/tsc');
 const SITE_WEB_NM = join(REPO_ROOT, 'apps/site/web/node_modules');
 
@@ -74,12 +75,14 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 		const appDir = join(tmp, 'demo-mpa');
 		try {
 			const kelvac = resolveKelvacBin();
-			const scaffoldRes = await runCmd(process.execPath, [CREATE_KELVA_BIN, appDir, '--layer', 'layer0', '--pm', 'pnpm', '--mise', 'no', '--styling', 'css', '--yes'], {
+			const scaffoldRes = await runCmd(process.execPath, [CREATE_KELVA_BIN, appDir, '--layer', 'layer0', '--pm', 'pnpm', '--tasks', 'package-json', '--styling', 'css', '--yes'], {
 				env: { ...process.env, KELVAC_BIN: kelvac },
 			});
 			assert.equal(scaffoldRes.code, 0, `create-kelva layer0 failed:\n${scaffoldRes.stderr}\n${scaffoldRes.stdout}`);
 			assert.ok(existsSync(join(appDir, 'package.json')));
 			assert.ok(existsSync(join(appDir, 'vite.config.ts')));
+			assert.ok(!existsSync(join(appDir, 'mise.toml')));
+			assert.ok(!existsSync(join(appDir, 'Makefile')));
 
 			await linkLocalWebDeps(appDir);
 			await linkExtraWebDeps(appDir);
@@ -115,9 +118,10 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 		const appDir = join(tmp, 'demo-spa');
 		try {
 			const kelvac = resolveKelvacBin();
-			const scaffoldRes = await runCmd(kelvac, ['new', appDir, '--layer', 'layer1', '--pm', 'pnpm', '--mise', 'no', '--styling', 'css', '--yes']);
+			const scaffoldRes = await runCmd(kelvac, ['new', appDir, '--layer', 'layer1', '--pm', 'pnpm', '--tasks', 'makefile', '--styling', 'css', '--yes']);
 			assert.equal(scaffoldRes.code, 0, `kelvac new layer1 failed:\n${scaffoldRes.stderr}\n${scaffoldRes.stdout}`);
 			assert.ok(existsSync(join(appDir, 'package.json')));
+			assert.ok(existsSync(join(appDir, 'Makefile')));
 
 			await linkLocalWebDeps(appDir);
 			await linkExtraWebDeps(appDir);
@@ -161,12 +165,25 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 			const tmp = await mkdtemp(join(tmpdir(), `kelva-scaffold-l2-${assetMode}-`));
 			const appDir = join(tmp, `demo-${assetMode}`);
 			try {
-				const scaffoldRes = await runCmd(kelvac, ['new', appDir, '--layer', 'layer2', '--assets', assetMode, '--pm', 'pnpm', '--mise', 'no', '--styling', 'css', '--yes']);
+				const scaffoldRes = await runCmd(kelvac, ['new', appDir, '--layer', 'layer2', '--assets', assetMode, '--pm', 'pnpm', '--tasks', 'makefile', '--styling', 'css', '--yes']);
 				assert.equal(scaffoldRes.code, 0, `kelvac new layer2 (${assetMode}) failed:\n${scaffoldRes.stderr}\n${scaffoldRes.stdout}`);
 				assert.ok(existsSync(join(appDir, 'kelva.toml')));
+				assert.ok(existsSync(join(appDir, 'package.json')), 'expected root package.json for Layer 2 makefile');
+				assert.ok(existsSync(join(appDir, 'pnpm-workspace.yaml')), 'expected pnpm-workspace.yaml for Layer 2 pnpm');
+				assert.ok(existsSync(join(appDir, 'biome.json')), 'expected root biome.json for Layer 2 makefile');
+				assert.ok(!existsSync(join(appDir, 'web/biome.json')), 'did not expect web/biome.json when using root package.json');
 				assert.ok(existsSync(join(appDir, 'server/Cargo.toml')));
-				assert.ok(existsSync(join(appDir, 'rust-toolchain.toml')), 'expected rust-toolchain.toml even with --mise no');
+				assert.ok(existsSync(join(appDir, 'rust-toolchain.toml')), 'expected rust-toolchain.toml even with --tasks makefile');
 				assert.ok(existsSync(join(appDir, 'web/src/routes/404.tsx')), 'expected web/src/routes/404.tsx in Layer 2');
+
+				const rootPkg = JSON.parse(await readFile(join(appDir, 'package.json'), 'utf8')) as { scripts?: Record<string, string>; devDependencies?: Record<string, string> };
+				assert.equal(rootPkg.scripts, undefined, 'expected no scripts in root package.json for makefile mode');
+				assert.match(rootPkg.devDependencies?.['@kelva/kelvac'] ?? '', /^\^\d+\.\d+\.\d+/);
+				assert.ok(rootPkg.devDependencies?.['@biomejs/biome'], 'expected @biomejs/biome in root package.json');
+
+				const webPkg = JSON.parse(await readFile(join(appDir, 'web/package.json'), 'utf8')) as { devDependencies?: Record<string, string> };
+				assert.equal(webPkg.devDependencies?.['@kelva/kelvac'], undefined, 'did not expect @kelva/kelvac in web/package.json');
+				assert.equal(webPkg.devDependencies?.['@biomejs/biome'], undefined, 'did not expect @biomejs/biome in web/package.json');
 
 				const kelvaToml = await readFile(join(appDir, 'kelva.toml'), 'utf8');
 				assert.match(kelvaToml, /actions = \["server\/src"\]/);
@@ -177,7 +194,8 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 
 				const makefile = await readFile(join(appDir, 'Makefile'), 'utf8');
 				assert.match(makefile, /\.DEFAULT_GOAL := build/);
-				assert.match(makefile, /^kelvac-check:/m);
+				assert.match(makefile, /^kelvac-check:\n\tpnpm exec kelvac check$/m);
+				assert.match(makefile, /^dev:\n\tpnpm exec kelvac dev$/m);
 				assert.match(makefile, /^lint-fix:/m);
 				assert.match(makefile, /^build: client-build server-build$/m);
 
@@ -202,7 +220,7 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 				const kelvacBuild = await runCmd(kelvac, ['--json', 'build'], { cwd: appDir, timeoutMs: 60_000 });
 				assert.equal(kelvacBuild.code, 0, `kelvac build (${assetMode}) failed:\n${kelvacBuild.stderr}\n${kelvacBuild.stdout}`);
 
-				await assertBiomeCheck(join(appDir, 'web'), `layer2-${assetMode}`);
+				await assertBiomeCheck(appDir, `layer2-${assetMode}`);
 				await assertTscCheck(join(appDir, 'web'), `layer2-${assetMode}`);
 
 				const viteBuild = await runCmd(VITE_BIN, ['build'], { cwd: join(appDir, 'web'), timeoutMs: 60_000 });
@@ -265,12 +283,12 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 		}
 	});
 
-	it('scaffolds, lints, and typechecks Tailwind and mise variants', async () => {
+	it('scaffolds, lints, and typechecks Tailwind, mise, and package-json variants', async () => {
 		const kelvac = resolveKelvacBin();
 		const tmp = await mkdtemp(join(tmpdir(), 'kelva-scaffold-variants-'));
 		try {
 			const l0TwDir = join(tmp, 'demo-l0-tw');
-			const l0Res = await runCmd(kelvac, ['new', l0TwDir, '--layer', 'layer0', '--pm', 'pnpm', '--mise', 'yes', '--styling', 'tailwind', '--yes']);
+			const l0Res = await runCmd(kelvac, ['new', l0TwDir, '--layer', 'layer0', '--pm', 'pnpm', '--tasks', 'mise', '--styling', 'tailwind', '--yes']);
 			assert.equal(l0Res.code, 0, `kelvac new layer0 tailwind failed:\n${l0Res.stderr}\n${l0Res.stdout}`);
 			assert.ok(existsSync(join(l0TwDir, 'mise.toml')));
 			await linkLocalWebDeps(l0TwDir);
@@ -279,10 +297,14 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 			await assertTscCheck(l0TwDir, 'layer0-tailwind');
 
 			const l2TwDir = join(tmp, 'demo-l2-tw');
-			const l2Res = await runCmd(kelvac, ['new', l2TwDir, '--layer', 'layer2', '--pm', 'pnpm', '--mise', 'yes', '--styling', 'tailwind', '--yes']);
+			const l2Res = await runCmd(kelvac, ['new', l2TwDir, '--layer', 'layer2', '--pm', 'pnpm', '--tasks', 'mise', '--styling', 'tailwind', '--yes']);
 			assert.equal(l2Res.code, 0, `kelvac new layer2 tailwind failed:\n${l2Res.stderr}\n${l2Res.stdout}`);
 			const miseToml = await readFile(join(l2TwDir, 'mise.toml'), 'utf8');
+			assert.match(miseToml, /npm\.package_manager = "pnpm"/);
+			assert.match(miseToml, /"npm:@kelva\/kelvac" = "\d+\.\d+\.\d+"/);
 			assert.match(miseToml, /depends = \["client:build", "server:build"\]/);
+			assert.ok(!existsSync(join(l2TwDir, 'package.json')), 'did not expect root package.json for Layer 2 mise');
+			assert.ok(existsSync(join(l2TwDir, 'web/biome.json')));
 			assert.ok(existsSync(join(l2TwDir, 'rust-toolchain.toml')));
 
 			await linkLocalWebDeps(join(l2TwDir, 'web'));
@@ -291,6 +313,25 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 			assert.equal(kelvacBuild.code, 0, `kelvac build layer2 tailwind failed:\n${kelvacBuild.stderr}\n${kelvacBuild.stdout}`);
 			await assertBiomeCheck(join(l2TwDir, 'web'), 'layer2-tailwind');
 			await assertTscCheck(join(l2TwDir, 'web'), 'layer2-tailwind');
+
+			const l2PkgDir = join(tmp, 'demo-l2-pkg');
+			const l2PkgRes = await runCmd(kelvac, ['new', l2PkgDir, '--layer', 'layer2', '--pm', 'npm', '--tasks', 'package-json', '--styling', 'css', '--yes']);
+			assert.equal(l2PkgRes.code, 0, `kelvac new layer2 package-json failed:\n${l2PkgRes.stderr}\n${l2PkgRes.stdout}`);
+			assert.ok(!existsSync(join(l2PkgDir, 'mise.toml')));
+			assert.ok(!existsSync(join(l2PkgDir, 'Makefile')));
+			assert.ok(!existsSync(join(l2PkgDir, 'pnpm-workspace.yaml')));
+			assert.ok(existsSync(join(l2PkgDir, 'biome.json')));
+			const rootPkg = JSON.parse(await readFile(join(l2PkgDir, 'package.json'), 'utf8')) as {
+				workspaces?: string[];
+				scripts?: Record<string, string>;
+				devDependencies?: Record<string, string>;
+			};
+			assert.deepEqual(rootPkg.workspaces, ['web']);
+			assert.equal(rootPkg.scripts?.dev, 'kelvac dev');
+			assert.equal(rootPkg.scripts?.['kelvac:build'], 'kelvac build');
+			assert.match(rootPkg.devDependencies?.['@kelva/kelvac'] ?? '', /^\^\d+\.\d+\.\d+/);
+			assert.ok(rootPkg.devDependencies?.['@biomejs/biome']);
+			await assertBiomeCheck(l2PkgDir, 'layer2-package-json');
 		} finally {
 			await rm(tmp, { recursive: true, force: true });
 		}
@@ -311,6 +352,16 @@ describe('kelvac new and create-kelva scaffolding contracts', () => {
 			assert.notEqual(enoentRes.code, 0);
 			assert.ok(enoentRes.stderr.includes(missingBin), `expected binary path in ENOENT stderr: ${enoentRes.stderr}`);
 			assert.ok(enoentRes.stderr.includes('KELVAC_BIN'), `expected KELVAC_BIN hint in ENOENT stderr: ${enoentRes.stderr}`);
+
+			// @kelva/kelvac forwards arguments directly and reports ENOENT with KELVAC_BIN hint.
+			const kelvacNpmVer = await runCmd(process.execPath, [KELVAC_NPM_BIN, '--version'], { env: { ...process.env, KELVAC_BIN: kelvac } });
+			assert.equal(kelvacNpmVer.code, 0, `@kelva/kelvac --version failed:\n${kelvacNpmVer.stderr}\n${kelvacNpmVer.stdout}`);
+			assert.match(kelvacNpmVer.stdout, /kelvac/i);
+
+			const kelvacNpmEnoent = await runCmd(process.execPath, [KELVAC_NPM_BIN, '--version'], { env: { ...process.env, KELVAC_BIN: missingBin } });
+			assert.notEqual(kelvacNpmEnoent.code, 0);
+			assert.ok(kelvacNpmEnoent.stderr.includes(missingBin), `expected binary path in ENOENT stderr: ${kelvacNpmEnoent.stderr}`);
+			assert.ok(kelvacNpmEnoent.stderr.includes('KELVAC_BIN'), `expected KELVAC_BIN hint in ENOENT stderr: ${kelvacNpmEnoent.stderr}`);
 
 			// --backend / --assets without --layer layer2 errors cleanly.
 			const badAssets = await runCmd(kelvac, ['new', join(tmp, 'bad-assets'), '--assets', 'cdn', '--yes']);

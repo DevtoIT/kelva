@@ -21,6 +21,7 @@ RUN mise trust /app/mise.toml \
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY packages/core/package.json packages/core/package.json
+COPY packages/kelvac/package.json packages/kelvac/package.json
 COPY packages/create-kelva/package.json packages/create-kelva/package.json
 COPY packages/vite/package.json packages/vite/package.json
 COPY packages/router/package.json packages/router/package.json

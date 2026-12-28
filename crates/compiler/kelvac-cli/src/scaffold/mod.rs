@@ -21,7 +21,7 @@ use self::templates::{
 };
 use self::types::{
     AssetMode, BackendId, GeneratedFile, LinterChoice, PackageManager, ResolvedScaffoldOptions,
-    ScaffoldLayer, ScaffoldOptions, ScaffoldResult, StylingChoice, TemplateContext, YesNo,
+    ScaffoldLayer, ScaffoldOptions, ScaffoldResult, StylingChoice, TaskRunner, TemplateContext,
     detect_package_manager, format_project_title, to_package_name, to_rust_crate_name,
 };
 
@@ -39,9 +39,9 @@ pub struct NewArgs {
     #[arg(long, value_enum)]
     pub pm: Option<PackageManager>,
 
-    /// Generate mise.toml task runner (default: yes)
+    /// Task runner (default: mise)
     #[arg(long, value_enum)]
-    pub mise: Option<YesNo>,
+    pub tasks: Option<TaskRunner>,
 
     /// Layer 2 backend target (default: rust-hyper)
     #[arg(long, value_enum)]
@@ -80,7 +80,7 @@ impl NewArgs {
     const fn has_explicit_flags(&self) -> bool {
         self.layer.is_some()
             || self.pm.is_some()
-            || self.mise.is_some()
+            || self.tasks.is_some()
             || self.backend.is_some()
             || self.assets.is_some()
             || self.linter.is_some()
@@ -98,7 +98,7 @@ struct ScaffoldReport<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pm: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mise: Option<bool>,
+    tasks: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,7 +121,7 @@ fn emit_json_error(err: String) {
         target_dir: None,
         layer: None,
         pm: None,
-        mise: None,
+        tasks: None,
         backend: None,
         assets: None,
         linter: None,
@@ -185,7 +185,7 @@ pub fn run_new(args: &NewArgs, opts: RunOptions) -> ExitCode {
             target_dir: PathBuf::from(args.project_name.as_deref().unwrap_or("my-kelva-app")),
             layer: args.layer,
             pm: args.pm,
-            mise: args.mise.map(bool::from),
+            tasks: args.tasks,
             backend: args.backend,
             assets: args.assets,
             linter: args.linter,
@@ -203,7 +203,7 @@ pub fn run_new(args: &NewArgs, opts: RunOptions) -> ExitCode {
                     target_dir: Some(&result.target_dir),
                     layer: Some(result.options.layer.as_str()),
                     pm: Some(result.options.pm.as_str()),
-                    mise: Some(result.options.mise),
+                    tasks: Some(result.options.tasks.as_str()),
                     backend: result.options.backend.map(BackendId::as_str),
                     assets: result.options.assets.map(AssetMode::as_str),
                     linter: Some(result.options.linter.as_str()),
@@ -221,7 +221,7 @@ pub fn run_new(args: &NewArgs, opts: RunOptions) -> ExitCode {
                 let mut summary_parts = vec![
                     format!("layer={}", result.options.layer.as_str()),
                     format!("pm={}", result.options.pm.as_str()),
-                    format!("mise={}", if result.options.mise { "yes" } else { "no" }),
+                    format!("tasks={}", result.options.tasks.as_str()),
                 ];
                 if let Some(backend) = result.options.backend {
                     summary_parts.push(format!("backend={}", backend.as_str()));
@@ -298,7 +298,7 @@ fn resolve_scaffold_options(options: &ScaffoldOptions) -> Result<ResolvedScaffol
 
     let layer = options.layer.unwrap_or(ScaffoldLayer::Layer0);
     let pm = options.pm.unwrap_or_else(detect_package_manager);
-    let mise = options.mise.unwrap_or(true);
+    let tasks = options.tasks.unwrap_or(TaskRunner::Mise);
     let linter = options.linter.unwrap_or(LinterChoice::Biome);
     let styling = options.styling.unwrap_or(StylingChoice::Css);
 
@@ -313,7 +313,7 @@ fn resolve_scaffold_options(options: &ScaffoldOptions) -> Result<ResolvedScaffol
         title,
         layer,
         pm,
-        mise,
+        tasks,
         backend: (layer == ScaffoldLayer::Layer2)
             .then_some(options.backend.unwrap_or(BackendId::RustHyper)),
         assets: (layer == ScaffoldLayer::Layer2)
@@ -446,12 +446,16 @@ fn format_next_steps(result: &ScaffoldResult, cwd: &Path) -> Vec<String> {
         }
     }
 
-    if options.mise {
+    if options.tasks == TaskRunner::Mise {
         steps.push("mise install".to_owned());
     }
 
     if options.layer == ScaffoldLayer::Layer2 {
-        steps.push(format!("(cd web && {})", options.pm.install_cmd()));
+        if options.uses_root_package_json() {
+            steps.push(options.pm.install_cmd().to_owned());
+        } else {
+            steps.push(format!("(cd web && {})", options.pm.install_cmd()));
+        }
         if options.backend == Some(BackendId::Custom) {
             steps.push(
                 "# Ensure kelvac-view-custom and kelvac-transport-custom are on PATH (see kelva.toml)"

@@ -70,6 +70,15 @@ impl PackageManager {
         }
     }
 
+    pub(crate) fn dir_exec_cmd(self, dir: &str, cmd: &str) -> String {
+        match self {
+            Self::Pnpm => format!("pnpm --dir {dir} exec {cmd}"),
+            Self::Npm => format!("npm --prefix {dir} exec -- {cmd}"),
+            Self::Yarn => format!("yarn --cwd {dir} {cmd}"),
+            Self::Bun => format!("bun --cwd {dir} x {cmd}"),
+        }
+    }
+
     pub(crate) fn run_cmd(self, script: &str) -> String {
         match self {
             Self::Pnpm => format!("pnpm run {script}"),
@@ -179,16 +188,22 @@ impl StylingChoice {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum YesNo {
-    #[value(name = "yes", alias = "y", alias = "true", alias = "1")]
-    Yes,
-    #[value(name = "no", alias = "n", alias = "false", alias = "0")]
-    No,
+pub enum TaskRunner {
+    #[value(name = "mise")]
+    Mise,
+    #[value(name = "makefile", alias = "make")]
+    Makefile,
+    #[value(name = "package-json", alias = "pkg")]
+    PackageJson,
 }
 
-impl From<YesNo> for bool {
-    fn from(value: YesNo) -> Self {
-        matches!(value, YesNo::Yes)
+impl TaskRunner {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mise => "mise",
+            Self::Makefile => "makefile",
+            Self::PackageJson => "package-json",
+        }
     }
 }
 
@@ -203,7 +218,7 @@ pub(crate) struct ScaffoldOptions {
     pub(crate) target_dir: PathBuf,
     pub(crate) layer: Option<ScaffoldLayer>,
     pub(crate) pm: Option<PackageManager>,
-    pub(crate) mise: Option<bool>,
+    pub(crate) tasks: Option<TaskRunner>,
     pub(crate) backend: Option<BackendId>,
     pub(crate) assets: Option<AssetMode>,
     pub(crate) linter: Option<LinterChoice>,
@@ -220,13 +235,19 @@ pub(crate) struct ResolvedScaffoldOptions {
     pub(crate) title: String,
     pub(crate) layer: ScaffoldLayer,
     pub(crate) pm: PackageManager,
-    pub(crate) mise: bool,
+    pub(crate) tasks: TaskRunner,
     pub(crate) backend: Option<BackendId>,
     pub(crate) assets: Option<AssetMode>,
     pub(crate) linter: LinterChoice,
     pub(crate) styling: StylingChoice,
     pub(crate) git: bool,
     pub(crate) force: bool,
+}
+
+impl ResolvedScaffoldOptions {
+    pub(crate) const fn uses_root_package_json(&self) -> bool {
+        matches!(self.layer, ScaffoldLayer::Layer2) && !matches!(self.tasks, TaskRunner::Mise)
+    }
 }
 
 #[derive(Debug)]

@@ -23,7 +23,7 @@ depends = ["js:build", "rust:build"]
 
 [tasks.typecheck]
 description = "Typecheck JS packages, root configs, site web, e2e, and testbeds"
-depends = ["root:typecheck", "core:typecheck", "router:typecheck", "vite:typecheck", "create-kelva:typecheck", "site:web:typecheck", "e2e:typecheck", "e2e:testbed:web:typecheck", "e2e:testbed:mpa:typecheck", "e2e:testbed:spa:typecheck"]
+depends = ["root:typecheck", "core:typecheck", "router:typecheck", "vite:typecheck", "kelvac:typecheck", "create-kelva:typecheck", "site:web:typecheck", "e2e:typecheck", "e2e:testbed:web:typecheck", "e2e:testbed:mpa:typecheck", "e2e:testbed:spa:typecheck"]
 
 [tasks.lint]
 description = "Lint and format-check JS and Rust"

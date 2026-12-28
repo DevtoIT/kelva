@@ -68,7 +68,11 @@ fn render_biome_config(ctx: &TemplateContext<'_>) -> String {
         "!!**/bun.lock",
     ];
     if ctx.options.layer == ScaffoldLayer::Layer2 {
-        includes.push("!!**/src/rpc.gen.ts");
+        if ctx.options.uses_root_package_json() {
+            includes.extend(["!!**/gen", "!!**/server/target", "!!**/web/src/rpc.gen.ts"]);
+        } else {
+            includes.push("!!**/src/rpc.gen.ts");
+        }
     }
 
     let is_tailwind = ctx.options.styling == StylingChoice::Tailwind;
@@ -311,8 +315,13 @@ pub(crate) fn generate_base_files(ctx: &TemplateContext<'_>) -> Vec<GeneratedFil
     ];
 
     if ctx.options.linter == LinterChoice::Biome {
+        let biome_path = if ctx.options.uses_root_package_json() {
+            "biome.json".to_owned()
+        } else {
+            format!("{}biome.json", ctx.web_prefix)
+        };
         files.push(GeneratedFile {
-            path: format!("{}biome.json", ctx.web_prefix),
+            path: biome_path,
             content: render_biome_config(ctx),
         });
     }

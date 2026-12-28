@@ -1,0 +1,36 @@
+{
+	"name": "@kelva/kelvac",
+	"version": "0.2.0",
+	"description": "Kelva compiler CLI, dev server, profiler, and project scaffolder.",
+	"license": "ISC",
+	"homepage": "https://github.com/devtoit/kelva",
+	"bugs": {
+		"url": "https://github.com/devtoit/kelva/issues"
+	},
+	"keywords": [
+		"kelva",
+		"kelvac",
+		"compiler",
+		"cli",
+		"ssr"
+	],
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/devtoit/kelva.git",
+		"directory": "packages/kelvac"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"engines": {
+		"node": ">=22"
+	},
+	"type": "module",
+	"bin": {
+		"kelvac": "./dist/index.js"
+	},
+	"files": [
+		"dist",
+		"LICENSE"
+	]
+}
