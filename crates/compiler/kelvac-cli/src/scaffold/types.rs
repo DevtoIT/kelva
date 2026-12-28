@@ -7,16 +7,16 @@ use serde::Serialize;
 pub(crate) const KELVA_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) mod versions {
-    pub(crate) const BIOME: &str = "2.6.11";
+    pub(crate) const BIOME: &str = "2.6.12";
     pub(crate) const MISE_MIN: &str = "2026.12.0";
     pub(crate) const NODE: &str = "26.15.1";
-    pub(crate) const PNPM: &str = "12.30.1";
-    pub(crate) const RUST: &str = "1.100.1";
+    pub(crate) const PNPM: &str = "12.31.0";
+    pub(crate) const RUST: &str = "1.101.0";
     pub(crate) const TAILWIND: &str = "^4.3.5";
     pub(crate) const TOKIO: &str = "1";
     pub(crate) const TYPES_NODE: &str = "^26.6.12";
     pub(crate) const TYPESCRIPT: &str = "^7.1.2";
-    pub(crate) const VITE: &str = "^8.4.4";
+    pub(crate) const VITE: &str = "^8.4.6";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

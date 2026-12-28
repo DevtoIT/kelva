@@ -25,7 +25,7 @@
 			"Development loop",
 			"Production build"
 		],
-		"excerpt": "Scaffold a new Kelva project with create-kelva (which invokes kelvac new) or run kelvac new directly. Node.js 22+ and a package manager (pnpm recommended; npm, yarn, and bun are supported). Rust toolchain 1.100.1+ (edition 2024) for Layer 2 projects targeti..."
+		"excerpt": "Scaffold a new Kelva project with create-kelva (which invokes kelvac new) or run kelvac new directly. Node.js 22+ and a package manager (pnpm recommended; npm, yarn, and bun are supported). Rust toolchain 1.101.0+ (edition 2024) for Layer 2 projects targeti..."
 	},
 	{
 		"to": "/docs/layers",

@@ -217,13 +217,8 @@ pub fn build_reval_stream_headers(orig: &HeaderMap, rpc_resp_headers: &HeaderMap
                 return false;
             };
             let (ak, av) = (ak.trim(), av.trim());
-            if ak.eq_ignore_ascii_case("max-age") {
-                av.parse::<i64>().is_ok_and(|n| n <= 0)
-            } else if ak.eq_ignore_ascii_case("expires") {
-                is_http_date_expired(av)
-            } else {
-                false
-            }
+            (ak.eq_ignore_ascii_case("max-age") && av.parse::<i64>().is_ok_and(|n| n <= 0))
+                || (ak.eq_ignore_ascii_case("expires") && is_http_date_expired(av))
         });
         if removed {
             cookies.retain(|(ek, _)| ek != name);

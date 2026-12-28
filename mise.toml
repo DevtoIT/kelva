@@ -6,9 +6,9 @@ experimental = true
 idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
-biome = "2.6.11"
+biome = "2.6.12"
 node = "26.15.1"
-pnpm = "12.30.1"
+pnpm = "12.31.0"
 
 [task_config]
 includes = [

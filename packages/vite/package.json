@@ -34,8 +34,8 @@
 		"LICENSE"
 	],
 	"dependencies": {
-		"magic-string": "^1.5.1",
-		"rolldown": "^1.5.1"
+		"magic-string": "^1.5.3",
+		"rolldown": "^1.6.0"
 	},
 	"peerDependencies": {
 		"@kelva/core": "workspace:^",
@@ -64,7 +64,7 @@
 		"@mdx-js/mdx": "^3.1.1",
 		"remark-gfm": "^4.0.1",
 		"source-map": "^0.8.0",
-		"vite": "^8.4.4"
+		"vite": "^8.4.6"
 	},
 	"exports": {
 		".": {
