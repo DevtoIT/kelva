@@ -607,11 +607,25 @@ export function kelvaSsr(options: KelvaSsrOptions = {}): Plugin[] {
 
 				const manifestSource = JSON.stringify(assetManifest);
 				this.emitFile({ type: 'asset', fileName: 'asset-manifest.json', source: manifestSource });
+				const prefetchManifest = {
+					buildHash: manifest.build_hash,
+					chunkBase: manifest.chunk_base,
+					...(prefetchWorkerFile !== undefined ? { prefetchWorker: prefetchWorkerFile } : {}),
+					chunks,
+					deps,
+					routes,
+				};
+				const prefetchManifestSource = JSON.stringify(prefetchManifest);
+				this.emitFile({ type: 'asset', fileName: 'prefetch-manifest.json', source: prefetchManifestSource });
 				if (shouldPrecompress) {
 					const compressibleOutputs = collectCompressibleOutputs(bundle);
 					const manifestBuf = Buffer.from(manifestSource, 'utf8');
 					if (manifestBuf.byteLength >= MIN_COMPRESS_BYTES) {
 						compressibleOutputs.push({ fileName: 'asset-manifest.json', raw: manifestBuf });
+					}
+					const prefetchManifestBuf = Buffer.from(prefetchManifestSource, 'utf8');
+					if (prefetchManifestBuf.byteLength >= MIN_COMPRESS_BYTES) {
+						compressibleOutputs.push({ fileName: 'prefetch-manifest.json', raw: prefetchManifestBuf });
 					}
 
 					emitPrecompressedAssets((file) => this.emitFile(file), compressibleOutputs, bundle);

@@ -14,7 +14,7 @@ const workerScope = globalThis as unknown as WorkerScopeLike;
 let chunkBase = '/_kv/';
 let activeBuildHash: number | undefined;
 let hasExplicitBuildHash = false;
-let manifestUrl = '/_kv/asset-manifest.json';
+let manifestUrl = '/_kv/prefetch-manifest.json';
 let manifest: PrefetchManifest | null = null;
 let manifestPromise: Promise<void> | null = null;
 let dynamicRoutes: CompiledRoutePattern[] = [];
@@ -129,7 +129,7 @@ function loadManifest(force = false): void {
 	}
 	const targetUrl = activeBuildHash !== undefined ? `${manifestUrl}?v=${activeBuildHash}` : manifestUrl;
 	manifestPromise = globalThis
-		.fetch(targetUrl, { credentials: 'same-origin', cache: activeBuildHash !== undefined ? 'force-cache' : 'no-cache' })
+		.fetch(targetUrl, { credentials: 'same-origin', cache: activeBuildHash !== undefined ? 'force-cache' : 'no-cache', priority: 'low' } as RequestInit)
 		.then((res) => (res.ok ? (res.json() as Promise<PrefetchManifest>) : null))
 		.then((parsed) => {
 			if (parsed !== null && typeof parsed === 'object') {
@@ -149,7 +149,7 @@ workerScope.addEventListener('message', (event: MessageEvent<WorkerInMessage>) =
 	}
 	if (msg.type === 'init') {
 		chunkBase = normalizeChunkBase(msg.chunkBase);
-		manifestUrl = msg.manifestUrl ?? `${chunkBase}asset-manifest.json`;
+		manifestUrl = msg.manifestUrl ?? `${chunkBase}prefetch-manifest.json`;
 		if (msg.buildHash !== undefined) {
 			hasExplicitBuildHash = true;
 			const nextHash = msg.buildHash !== 0 ? msg.buildHash : undefined;

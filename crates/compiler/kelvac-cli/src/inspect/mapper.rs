@@ -241,6 +241,8 @@ impl ProjectMapper {
                 "prefetch-worker"
             } else if file.starts_with("prefetch-sw") {
                 "prefetch-sw"
+            } else if file == "prefetch-manifest.json" {
+                "prefetch-manifest"
             } else if file.starts_with("prefetch") {
                 "prefetch"
             } else {

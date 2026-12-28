@@ -143,18 +143,18 @@ function isNonLocalHttps(): boolean {
 }
 
 export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPrefetcher {
-	const preloaded = new Set<string>();
+	const preloaded = new Map<string, 'prefetch' | 'modulepreload'>();
 	if (typeof document !== 'undefined' && document.head !== null) {
-		for (const link of document.head.querySelectorAll('link[rel="modulepreload"]')) {
+		for (const link of document.head.querySelectorAll('link[rel="modulepreload"], link[rel="prefetch"]')) {
 			const href = link.getAttribute('href');
 			if (href !== null && href.length > 0) {
-				preloaded.add(href);
+				preloaded.set(href, link.getAttribute('rel') === 'modulepreload' ? 'modulepreload' : 'prefetch');
 			}
 		}
 	}
 	const scannedFrames = new WeakSet<KbpFrameView>();
 	const chunkBase = getChunkBase(options?.chunkBase);
-	const manifestUrl = options?.manifestUrl ?? `${chunkBase}asset-manifest.json`;
+	const manifestUrl = options?.manifestUrl ?? `${chunkBase}prefetch-manifest.json`;
 	const useWorker = options?.useWorker !== false;
 	let disposed = false;
 	let worker: Worker | null = null;
@@ -185,22 +185,30 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		target.postMessage({ type: 'warm', urls, buildHash: getKelvaRuntime()?.buildHash || undefined, chunkBase });
 	}
 
-	function preloadUrl(href: string): boolean {
-		if (disposed || preloaded.has(href) || typeof document === 'undefined' || document.head === null) {
+	function preloadUrl(href: string, priority: PrefetchPriority): boolean {
+		if (disposed || typeof document === 'undefined' || document.head === null) {
 			return false;
 		}
-		preloaded.add(href);
+		const mode = priority === 0 ? 'modulepreload' : 'prefetch';
+		const existing = preloaded.get(href);
+		if (existing === 'modulepreload' || (existing === 'prefetch' && mode === 'prefetch')) {
+			return false;
+		}
+		preloaded.set(href, mode);
 		const link = document.createElement('link');
-		link.rel = 'modulepreload';
+		link.rel = mode;
+		if (mode === 'prefetch') {
+			link.as = 'script';
+		}
 		link.href = href;
 		document.head.appendChild(link);
 		return true;
 	}
 
-	function preloadBatch(urls: readonly string[]): void {
+	function preloadBatch(urls: readonly string[], priority: PrefetchPriority): void {
 		const added: string[] = [];
 		for (const href of urls) {
-			if (preloadUrl(href)) {
+			if (preloadUrl(href, priority)) {
 				added.push(href);
 			}
 		}
@@ -275,7 +283,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 				}
 				const data = event.data;
 				if (data !== null && typeof data === 'object' && data.type === 'preload' && Array.isArray(data.urls)) {
-					preloadBatch(data.urls);
+					preloadBatch(data.urls, data.priority);
 				}
 			});
 			w.addEventListener('error', () => {
@@ -300,7 +308,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		const targetUrl = hasHash ? `${manifestUrl}?v=${buildHash}` : manifestUrl;
 		manifestBuildHash = buildHash;
 		manifestPromise = globalThis
-			.fetch(targetUrl, { credentials: 'same-origin', cache: hasHash ? 'force-cache' : 'no-cache' })
+			.fetch(targetUrl, { credentials: 'same-origin', cache: hasHash ? 'force-cache' : 'no-cache', priority: 'low' } as RequestInit)
 			.then((res) => (res.ok ? (res.json() as Promise<PrefetchManifest>) : null))
 			.then((parsed) => {
 				if (disposed || parsed === null || typeof parsed !== 'object') {
@@ -315,19 +323,23 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 					}
 				}
 				const constrained = isConstrainedNetwork();
-				const urls: string[] = [];
+				const eagerUrls: string[] = [];
+				const bgUrls: string[] = [];
 				for (const item of deferredSymbols.splice(0)) {
 					if (!constrained || item.priority < 2) {
-						expandChunkIdMain(item.chunkId, urls);
+						expandChunkIdMain(item.chunkId, item.priority === 0 ? eagerUrls : bgUrls);
 					}
 				}
 				for (const item of deferredRoutes.splice(0)) {
 					if (!constrained || item.priority < 2) {
-						expandRouteMain(item.route, urls);
+						expandRouteMain(item.route, item.priority === 0 ? eagerUrls : bgUrls);
 					}
 				}
-				if (urls.length > 0) {
-					preloadBatch(urls);
+				if (eagerUrls.length > 0) {
+					preloadBatch(eagerUrls, 0);
+				}
+				if (bgUrls.length > 0) {
+					preloadBatch(bgUrls, 1);
 				}
 			})
 			.catch(() => {})
@@ -358,7 +370,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 				}
 				swRegistration = reg;
 				if (preloaded.size > 0) {
-					warmServiceWorker(Array.from(preloaded));
+					warmServiceWorker(Array.from(preloaded.keys()));
 				}
 			})
 			.catch(() => {});
@@ -394,7 +406,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 			}
 		}
 		if (urls.length > 0) {
-			preloadBatch(urls);
+			preloadBatch(urls, priority);
 		}
 	}
 
@@ -448,7 +460,7 @@ export function initChunkPrefetcher(options?: ChunkPrefetcherOptions): ChunkPref
 		const urls: string[] = [];
 		expandRouteMain(routePath, urls);
 		if (urls.length > 0) {
-			preloadBatch(urls);
+			preloadBatch(urls, priority);
 		}
 	}
 

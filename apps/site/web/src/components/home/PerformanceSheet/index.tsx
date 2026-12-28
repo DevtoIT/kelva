@@ -81,18 +81,18 @@ export const PerformanceSheet: Component = () => {
 			<div class="mb-7 grid grid-cols-2 border border-ink md:grid-cols-5">
 				<div class="border-r border-b border-rule px-3 py-2.5 md:border-b-0">
 					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">LCP</span>
-					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.4 s</strong>
-					<span class="text-xs text-dim">Desktop · 1.2 s mobile</span>
+					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.3 s</strong>
+					<span class="text-xs text-dim">Desktop · 1.0 s mobile</span>
 				</div>
 				<div class="border-b border-rule px-3 py-2.5 md:border-r md:border-b-0">
 					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">FCP</span>
-					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.4 s</strong>
-					<span class="text-xs text-dim">Desktop · 1.2 s mobile</span>
+					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.3 s</strong>
+					<span class="text-xs text-dim">Desktop · 1.0 s mobile</span>
 				</div>
 				<div class="border-r border-b border-rule px-3 py-2.5 md:border-b-0">
 					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">Speed Index</span>
-					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.7 s</strong>
-					<span class="text-xs text-dim">Desktop · 1.6 s mobile</span>
+					<strong class="my-0.5 block font-mono text-lg font-semibold text-accent">0.4 s</strong>
+					<span class="text-xs text-dim">Desktop · 1.0 s mobile</span>
 				</div>
 				<div class="border-b border-rule px-3 py-2.5 md:border-r md:border-b-0">
 					<span class="block text-[0.6875rem] font-semibold uppercase tracking-[0.07em] text-dim">CLS</span>
@@ -265,7 +265,7 @@ export const PerformanceSheet: Component = () => {
 
 `}
 					<span class="font-semibold text-sy-fn">VITALS &amp; MAIN THREAD</span>
-					{'\n  TTFB          612.0 ms   (HTTP 200, br)\n  FP / FCP      1140.0 ms / 1140.0 ms\n  LCP           1140.0 ms   h1.m-0.max-w-[16em]\n  CLS              '}
+					{'\n  TTFB           77.8 ms   (HTTP 200, zstd)\n  FP / FCP      560.0 ms / 560.0 ms\n  LCP           560.0 ms   h1.m-0.max-w-[16em]\n  CLS              '}
 					<span class="font-semibold text-ok">0.000</span>
 					{'\n  TBT             '}
 					<span class="font-semibold text-ok">0.0 ms</span>
@@ -273,36 +273,35 @@ export const PerformanceSheet: Component = () => {
 					<span class="font-semibold text-ok">0 errors, 0 warnings, 0 CSP reports</span>
 					{'\n\n'}
 					<span class="font-semibold text-sy-fn">PHASE TRAFFIC</span>
-					{'\n  Phase                   Origin reqs  Cache/SW  Wire bytes  Ext JS  JS used\n  1. Navigation -> FCP              7         0     91.5 KB  13.0 KB   '}
-					<span class="font-semibold text-ok">100.0%</span>
-					{'\n  2. FCP -> window.load             '}
+					{'\n  Phase                   Origin reqs  Cache/SW  Wire bytes  Ext JS  JS used\n  1. Navigation -> FCP              4         0     79.1 KB     '}
+					<span class="font-semibold text-ok">0 B</span>
+					{'        -\n  2. FCP -> window.load             '}
 					<span class="font-semibold text-ok">0</span>
 					{'         0         '}
 					<span class="font-semibold text-ok">0 B</span>
 					{
-						'      0 B        -\n  3. Post-load idle                 3         0         0 B      0 B        -\n  Total                            10         0     91.5 KB  13.0 KB   100.0%\n\n'
+						'      0 B        -\n  3. Post-load idle                 5         0     10.2 KB  10.2 KB        -\n  Total                             9         0     89.3 KB  10.2 KB        -\n\n'
 					}
 					<span class="font-semibold text-sy-fn">RESOURCES &amp; DUPLICATES</span>
-					{'\n  Unique URLs: 10 | Duplicate origin fetches: '}
+					{'\n  Unique URLs: 9 | Duplicate origin fetches: '}
 					<span class="font-semibold text-ok">0</span>
-					{'\n  Memory at end: 798.1 KB JS heap | 1450 DOM nodes | 27 JS listeners'}
+					{'\n  Memory at end: 731.6 KB JS heap | 1467 DOM nodes | 19 JS listeners'}
 				</pre>
 
 				<pre id="inspect-panel-timeline" role="tabpanel" hidden={tab.value !== 'timeline'} class="m-0 overflow-x-auto px-4 py-3.5 font-mono text-xs leading-relaxed text-body">
 					<span class="font-semibold text-sy-fn">TIMELINE</span>
 					{` (fast · 1280x800)
-  [    1.7 ms] GET / -> 200 (20335 B wire, br)
-  [  636.4 ms] GET /_kv/geist-latin-wght-normal.BgDaEnEv.woff2 -> 200 (29500 B)
-  [  636.5 ms] GET /_kv/style.CSR-pCLw.css -> 200 (7356 B wire, br)
-  [  636.5 ms] GET /_kv/nav.TjHBAg9e.js -> 200 (9640 B wire, br)  `}
-					<span class="text-dim">kelva: nav</span>
+  [    3.1 ms] GET / -> 200 (22886 B wire, zstd)
+  [   84.6 ms] GET /_kv/style.D3c__kmR.css -> 200 (7417 B wire, br)  `}
+					<span class="text-dim">kelva: stylesheet</span>
 					{
-						'\n  [  636.6 ms] GET /_kv/chunk-BZXvNvJm.js -> 200 (1936 B wire, br)\n  [ 1102.1 ms] GET /_kv/geist-mono-latin-wght-normal.XN7g48iV.woff2 -> 200 (23233 B)\n  [ 1124.7 ms] GET /_kv/cmp_docssear_5bc9b6dd.js -> 200 (1733 B wire, br)  '
+						'\n  [   84.7 ms] GET /_kv/geist-latin-wght-normal.BQdwXu15.woff2 -> 200 (28475 B)\n  [  520.4 ms] GET /_kv/geist-mono-latin-wght-normal.E5rQOB5N.woff2 -> 200 (22258 B)\n  [  560.0 ms] '
 					}
-					<span class="text-dim">kelva: mount_hook (i)</span>
-					{'\n  [ 1140.0 ms] '}
 					<span class="font-semibold text-ok">PAINT FP, FCP, LCP (h1.m-0.max-w-[16em])</span>
-					{'\n  [ 1272.1 ms] EVENT window.load'}
+					{'\n  [  610.2 ms] EVENT window.load\n  [  619.2 ms] GET /_kv/nav.BZ1jT8gk.js -> 200 (10455 B wire, br)  '}
+					<span class="text-dim">kelva: nav (post-load)</span>
+					{'\n  [  645.1 ms] GET /_kv/prefetch-manifest.json -> 200 (705 B wire, br)  '}
+					<span class="text-dim">kelva: prefetch-manifest</span>
 				</pre>
 
 				<pre id="inspect-panel-ci" role="tabpanel" hidden={tab.value !== 'ci'} class="m-0 overflow-x-auto px-4 py-3.5 font-mono text-xs leading-relaxed text-body">
@@ -327,17 +326,21 @@ export const PerformanceSheet: Component = () => {
 					<span class="text-accent select-none">$</span>
 					{' kelvac inspect diff before.json after.json\n\n'}
 					<span class="font-semibold text-sy-fn">DIFF</span>
-					{'  before.json  ->  after.json   (fast · 1280x800)\n  TTFB              716.8 ms  ->  612.0 ms   '}
-					<span class="font-semibold text-ok">-104.8 ms</span>
-					{'\n  nav.js start     1120.6 ms  ->  636.5 ms   '}
-					<span class="font-semibold text-ok">-484.1 ms</span>
+					{'  before.json  ->  after.json   (fast · 1280x800)\n  Ext JS -> FCP      10.6 KB  ->     0 B     '}
+					<span class="font-semibold text-ok">-10.6 KB</span>
 					{'  '}
-					<span class="text-dim">(modulepreload)</span>
-					{'\n  FCP -> load reqs         1  ->         0          '}
-					<span class="font-semibold text-ok">-1</span>
-					{'\n  window.load      1395.3 ms  -> 1272.1 ms   '}
-					<span class="font-semibold text-ok">-123.2 ms</span>
-					{'\n  CLS                  0.000  ->     0.000       0.000\n  TBT                 0.0 ms  ->    0.0 ms      0.0 ms'}
+					<span class="text-dim">(nav deferred post-load)</span>
+					{'\n  FCP -> load reqs         5  ->       0     '}
+					<span class="font-semibold text-ok">-5</span>
+					{'\n  Prefetch manifest   5.0 KB  ->   705 B     '}
+					<span class="font-semibold text-ok">-86%</span>
+					{'  '}
+					<span class="text-dim">(prefetch-manifest.json)</span>
+					{'\n  Critical chain          18  ->       7     '}
+					<span class="font-semibold text-ok">-11 reqs</span>
+					{'\n  CLS                  0.001  ->   0.000     '}
+					<span class="font-semibold text-ok">-0.001</span>
+					{'\n  TBT                 0.0 ms  ->  0.0 ms      0.0 ms'}
 				</pre>
 			</div>
 		</Sheet>

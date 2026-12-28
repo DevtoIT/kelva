@@ -848,7 +848,10 @@ fn is_hash_segment(seg: &str, allow_base64url: bool) -> bool {
 }
 
 fn is_hashed_asset(file_name: &str) -> bool {
-    if file_name == "prefetch-sw.js" || file_name == "asset-manifest.json" {
+    if file_name == "prefetch-sw.js"
+        || file_name == "asset-manifest.json"
+        || file_name == "prefetch-manifest.json"
+    {
         return false;
     }
     if file_name.starts_with("chunk-") {

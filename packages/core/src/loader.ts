@@ -335,7 +335,7 @@ if (ex?.pushFrame) {
 			}
 		}
 		if (added) scan();
-		if (rt._pt?.length || rt._pi?.length) loadNav?.();
+		if (rt._pi?.length || rt._pt?.some(([, t]) => t !== 'i' && t !== 'idle' && t !== 'v' && t !== 'visible')) loadNav?.();
 	};
 
 	const setQ = (el: KelvaEl, p: Promise<unknown>): void => {
