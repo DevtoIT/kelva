@@ -1,6 +1,6 @@
 {
 	"name": "@kelva/core",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"description": "Core reactive signals, JSX runtime, and resumable SSR loader for Kelva.",
 	"license": "ISC",
 	"homepage": "https://github.com/devtoit/kelva",

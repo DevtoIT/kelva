@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "kelva"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "brotli",
  "bytes",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "kelva-hyper"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "http",
  "hyper",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "kelva-kbp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -927,11 +927,11 @@ dependencies = [
 
 [[package]]
 name = "kelva-macros"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "kelvac-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "clap",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "kelvac-frontend"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "kelva-kbp",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "kelvac-ir"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "kelva-kbp",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "kelvac-rs-common"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "kelvac-ir",
  "serde",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "kelvac-transport-rs-hyper"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "kelvac-ir",
  "kelvac-rs-common",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "kelvac-view-rs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "kelva-kbp",
  "kelvac-ir",

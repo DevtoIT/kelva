@@ -1,6 +1,6 @@
 {
 	"name": "@kelva/kelvac",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"description": "Kelva compiler CLI, dev server, profiler, and project scaffolder.",
 	"license": "ISC",
 	"homepage": "https://github.com/devtoit/kelva",

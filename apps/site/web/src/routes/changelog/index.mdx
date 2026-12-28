@@ -6,6 +6,22 @@ canonical: https://kelva.dev/changelog
 
 # Changelog
 
+## v0.2.1 (2026-12-28)
+
+### Breaking
+
+- Replaced `--mise yes|no` in `kelvac new` and `create-kelva` with `--tasks mise|makefile|package-json`. Non-mise Layer 2 projects now use a root workspace `package.json` for `@kelva/kelvac`, `@biomejs/biome`, and `biome.json` instead of placing them in `web/`.
+
+### Added
+
+- Added the `@kelva/kelvac` npm CLI wrapper package backed by prebuilt `@kelva/kelvac-*` platform binaries, and wired Layer 2 scaffolding to install `kelvac` automatically via `mise` (`"npm:@kelva/kelvac"` with `npm.package_manager`) or a root workspace `package.json`.
+- Emit a slim, precompressed `prefetch-manifest.json` alongside `asset-manifest.json` in `@kelva/vite` (`kelvaSsr()`) containing only client prefetch metadata (`buildHash`, `chunkBase`, `prefetchWorker`, `chunks`, `deps`, and `routes`), exclude it from immutable hashed-asset caching in `kelva`, and attribute it as `prefetch-manifest` in `kelvac inspect`.
+
+### Changed
+
+- Defer `nav.js` loading in `@kelva/core` `loader.js` until `window.load` and `requestIdleCallback` when only `idle` or `visible` mount triggers are queued, keeping navigation scripts out of the pre-load critical path.
+- Lower speculative chunk prefetch priority in `@kelva/core/prefetch` and `@kelva/core/prefetch-worker`: fetch `prefetch-manifest.json` with `priority: 'low'`, use `<link rel="prefetch" as="script">` for visibility, idle, and route sweeps, and reserve `<link rel="modulepreload">` for direct pointer, focus, or touch intent.
+
 ## v0.2.0 (2026-12-27)
 
 ### Added
